@@ -215,9 +215,6 @@
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
 #endif
-#if defined(__linux__)
-#include <sys/prctl.h>
-#endif
 #endif
 
 #include <cuda_runtime.h>
@@ -3933,11 +3930,6 @@ static bool g_deterministic = false;
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
 int main(int argc, char** argv) {
-#endif
-#if defined(__linux__)
-    // SEABRAID_STRATA_PTRACER=1 (diagnostic): let any process of this user attach a debugger (Yama ptrace_scope 1 otherwise
-    // allows only the parent), so a stall's thread stacks can be read while the engine is still alive
-    if (const char* pt = std::getenv("SEABRAID_STRATA_PTRACER"); pt != nullptr && pt[0] == '1') (void) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
 #endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
