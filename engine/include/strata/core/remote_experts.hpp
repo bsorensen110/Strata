@@ -51,11 +51,17 @@ public:
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const {
-        if (bl_) return layer >= 0 && expert >= 0 && expert < n_expert_ &&
+        if (bl_) return bl_closed_.load(std::memory_order_relaxed) == 0 && layer >= 0 && expert >= 0 && expert < n_expert_ &&
                         (size_t) layer * (size_t) n_expert_ + (size_t) expert < bl_held_.size() &&
                         bl_held_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != 0;
-        return cache_.slot_of(layer, expert) >= 0;
+        return cache_.slot_of(layer, expert) >= 0 && !tier_suspect(layer, expert);
     }
+    /// A failed tier copy leaves the slot quarantined until the session ends.
+    bool tier_suspect(int64_t layer, int64_t expert) const {
+        const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        return layer >= 0 && expert >= 0 && expert < n_expert_ && i < tier_suspect_.size() && tier_suspect_[i] != 0;
+    }
+    int seabraid_closed() const { return bl_closed_.load(std::memory_order_relaxed); }
     /// seabraid: this tier is served by a helper process of another GPU vendor over shared memory.
     bool seabraid() const { return bl_ != nullptr; }
 #if defined(STRATA_HYBRID)
@@ -157,8 +163,13 @@ private:
     bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                        const int32_t* kind, const int32_t* primary_res, std::string& err);
     bool seabraid_helper_finish(float* out, std::string& err);
+    void seabraid_close(int why, const std::string& msg);
+    void tier_quarantine(int64_t layer, int64_t expert);
     std::unique_ptr<seabraid::Channel> bl_;
     std::vector<uint8_t> bl_held_;
+    std::atomic<int> bl_closed_{0};        ///< see seabraid_closed(); atomic: the prompt path's stager reads holds() off-thread
+    std::vector<uint8_t> tier_suspect_;    ///< HELPER SIDE: quarantined cells, see tier_suspect()
+    std::vector<std::pair<int32_t, int32_t>> tier_written_;   ///< HELPER SIDE: cells this round's fills wrote
     /// Swaps whose replace() is waiting on tier_sync().  Residency must not move until the copy
     /// lands, or a lookup in between reads the slot while it still holds the old expert's bytes.
     std::vector<seabraid::TierWireOp> tier_queued_;

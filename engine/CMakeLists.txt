@@ -531,6 +531,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(seabraid_hot_share_test PRIVATE include)
   add_test(NAME seabraid_hot_share_test COMMAND seabraid_hot_share_test)
 
+  # N-card ladder M3: the expert ownership map and its prepare/commit/abort transition on fake cards (host only, no GPU)
+  add_executable(ownership_map_test tests/core/ownership_map_test.cpp src/core/ownership_map.cpp)
+  target_include_directories(ownership_map_test PRIVATE include)
+  add_test(NAME ownership_map_test COMMAND ownership_map_test)
+
   # the layer split's spill walk (header-only arithmetic: who is short, which step comes next)
   add_executable(split_walk_test tests/program/split_walk_test.cpp)
   target_include_directories(split_walk_test PRIVATE include)

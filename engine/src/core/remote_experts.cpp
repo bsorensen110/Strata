@@ -335,7 +335,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         const int32_t e = ids[i];
         if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
             (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
-        const int32_t slot = cache_.slot_of(layer, e);
+        const int32_t slot = tier_suspect(layer, e) ? -1 : cache_.slot_of(layer, e);
 #if defined(STRATA_HYBRID)
         const uint8_t* weight = slot >= 0 ? cache_.device_slot(slot) : nullptr;
         bool from_pin = false;
@@ -505,6 +505,7 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
         }
         slot = cache_.slot_of(op.layer_old, op.expert_old);
         if (slot < 0) { err = "tier_apply: SWAP but the displaced expert is not resident here"; return false; }
+        if (tier_suspect(op.layer_old, op.expert_old)) { err = "tier_apply: SWAP into a quarantined slot (an earlier copy into it failed)"; return false; }
     } else {
         err = "tier_apply: unknown op kind " + std::to_string((int) op.kind);
         return false;
@@ -526,7 +527,15 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
               std::to_string(op.expert_new);
         return false;
     }
-    if (!cache_.fill_slot(slot, blob, stream_, err, need)) return false;
+    // The cell whose slot this op writes: a SWAP writes the displaced expert's slot, a LOAD the one admit() just mapped.
+    const int32_t wl = op.kind == seabraid::kTierSwap ? op.layer_old : op.layer_new;
+    const int32_t we = op.kind == seabraid::kTierSwap ? op.expert_old : op.expert_new;
+    if (!cache_.fill_slot(slot, blob, stream_, err, need)) {
+        // The copy may have started: from here the slot is torn until proven otherwise (N-card ladder, fail closed).
+        tier_quarantine(wl, we);
+        return false;
+    }
+    tier_written_.emplace_back(wl, we);
     source.note_async_read(blob, stream_);   // #1237: the source must not free the host buffer mid-DMA
     // A LOAD's residency is already published by admit().  A SWAP's is not, and must not be until the bytes
     // have landed: a lookup in between would find the slot still holding the displaced expert's data.
@@ -534,19 +543,33 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
     return true;
 }
 
+void RemoteExperts::tier_quarantine(int64_t layer, int64_t expert) {
+    if (layer < 0 || expert < 0 || expert >= n_expert_ || cache_.slot_of(layer, expert) < 0) return;
+    const size_t cells = layers_present_.size() * (size_t) n_expert_;
+    if (tier_suspect_.size() != cells) tier_suspect_.assign(cells, 0);
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (i < tier_suspect_.size()) tier_suspect_[i] = 1;
+}
+
 bool RemoteExperts::tier_sync(std::string& err) {
     DeviceScope scope(device_);
-    if (!scope.ok) { err = scope.error(device_); tier_queued_.clear(); return false; }
-    // Always drain, even with nothing queued: a LOAD leaves a fill in flight with no deferred replace, and
-    // acking before it lands lets the main engine route to an expert whose bytes have not arrived.
-    if (!check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize", err, device_)) {
-        // The copies did not complete, so publishing would point residency at bytes that may never arrive.
-        // Leaving the displaced experts resident is the safe side: their data is still there.
+    // The copies did not complete (or could not be waited for), so every slot this round wrote may hold neither expert
+    // whole.  The old code left the displaced experts published as resident on the ground that their data was still
+    // there -- but a SWAP's fill writes into THAT slot (tier_apply), so after a failed copy it was not.  Quarantine each
+    // written slot instead: published as holding nothing, never written again (N-card ladder, fail closed).
+    auto fail = [&] {
+        for (const auto& c : tier_written_) tier_quarantine(c.first, c.second);
+        tier_written_.clear();
         tier_queued_.clear();
         return false;
-    }
+    };
+    if (!scope.ok) { err = scope.error(device_); return fail(); }
+    // Always drain, even with nothing queued: a LOAD leaves a fill in flight with no deferred replace, and
+    // acking before it lands lets the main engine route to an expert whose bytes have not arrived.
+    if (!check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize", err, device_)) return fail();
     for (const auto& op : tier_queued_) cache_.replace(op.layer_old, op.expert_old, op.expert_new);
     tier_queued_.clear();
+    tier_written_.clear();
     return true;
 }
 
@@ -745,6 +768,7 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
         return false;
     }
     if (bl_fenced_) { err = "seabraid retier: re-entered while a tier round was already open"; return false; }
+    if (bl_closed_.load(std::memory_order_relaxed) != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out or tore a slot)"; return false; }
 
     // (1) Drain.  A request still in flight would be answered out of a slot that is about to move, and that
     // reply is well-formed and numerically wrong -- nothing in the protocol can detect it.
@@ -759,6 +783,10 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
     if (!seabraid::Channel::wait([&] { return bl_->tier_done(seq); }, 60)) {
         err = "seabraid retier: the helper did not finish tier round " +
               std::to_string((unsigned long long) seq) + " within 60 s";
+        // FAIL CLOSED.  The Reopen above reopens admission on this return, and before this line it did so with
+        // bl_held_ unchanged while the helper might still be applying the round: the next request routed from a
+        // stale view and a well-formed wrong row was the result (N-card ladder review).  Now the card routes nothing.
+        seabraid_close(1, err);
         return false;
     }
 
@@ -802,10 +830,19 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
         for (int32_t i = 0; i < n; ++i) rr[i] = i < got ? hd->tier_res[i] : (uint8_t) seabraid::kTierPending;
         std::string why2;
         if (!seabraid::tier_residency_consistent(bl_held_.data(), (int64_t) layers_present_.size(), n_expert_, ops, rr, n, why2)) {
-            bl_->bump_epoch();
             err = "seabraid retier: helper residency is STALE after an applied round (" + why2 + ")";
+            seabraid_close(2, err);   // fail closed: routing from a view known to be wrong is the bug this check exists for
             return false;
         }
+        // A FAILED op (as opposed to REJECTED) started a copy into a slot that did not complete: the helper has
+        // quarantined it and published it as holding nothing, but which other rows it may have shared a sync with is
+        // not known here, so the card closes (N-card ladder contract: a failed sync fails CLOSED).
+        for (int32_t i = 0; i < got; ++i)
+            if (hd->tier_res[i] == (uint8_t) seabraid::kTierFailed) {
+                err = "seabraid retier: op " + std::to_string(i) + " FAILED after its copy started" + (why.empty() ? std::string() : ": " + why);
+                seabraid_close(2, err);
+                return false;
+            }
     }
 
     // (5) Only now move the epoch.  It advertises a placement this engine has already adopted, so a request
@@ -820,6 +857,17 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
     return true;
 }
 
+void RemoteExperts::seabraid_close(int why, const std::string& msg) {
+    if (bl_closed_.exchange(why) != 0) return;
+    // Nothing is routed to this card from here on: holds() says no, no layer is present, the prompt path lends
+    // nothing, seabraid_retier refuses.  Its experts are served from RAM / the drive -- slower, never wrong.
+    std::fill(bl_held_.begin(), bl_held_.end(), 0);
+    std::fill(layers_present_.begin(), layers_present_.end(), 0);
+    if (bl_) bl_->bump_epoch();
+    std::fprintf(stderr, "seabraid: card CLOSED (%s): %s; its experts now come from RAM / the drive for the rest of this session\n",
+                 why == 1 ? "tier round timed out" : "torn slot or stale residency", msg.c_str());
+}
+
 int64_t RemoteExperts::seabraid_free_slots() const {
     int64_t held = 0;
     for (const uint8_t v : bl_held_) held += v != 0;
@@ -830,6 +878,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
                                       size_t n, uint8_t* hit, std::string& err) {
     std::fill(hit, hit + n, 0);
     if (bl_) {   // seabraid: ask the helper process to copy them from its VRAM into the channel, 16 at a time
+        if (bl_closed_.load(std::memory_order_relaxed) != 0) return true;   // a closed card lends nothing: all misses
         std::lock_guard<std::mutex> lock(read_mu_);
         seabraid::Header* hd = bl_->header();
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -868,7 +917,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     for (size_t i = 0; i < n; ++i) {
         if (dst[i] == nullptr) continue;
         const int32_t slot = cache_.slot_of(layers[i], experts[i]);
-        if (slot < 0) continue;
+        if (slot < 0 || tier_suspect(layers[i], experts[i])) continue;   // a quarantined slot is never lent
         const size_t bytes = (size_t) lay.blob_bytes(layers[i]);
         if (!check(cudaMemcpyAsync(dst[i], cache_.device_slot(slot), bytes, cudaMemcpyDeviceToHost, read_stream_),
                    "cache read", err, device_)) {
