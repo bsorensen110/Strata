@@ -638,17 +638,10 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         err = "seabraid: the helper on " + name + " is not ready (state 0 after 120 s); restart seabraid-helper";
         device_ = -1; return false;
     }
-    uint32_t st = 0;
-    {   // kHelperUp: fresh.  kLoaded / kFailed: an earlier engine died without kShutdown; the helper reloads on a new plan.
-        st = hd->state.load(std::memory_order_acquire);   // the acquire: helper_pid/helper_start below are complete after it (D9)
-        if (st != seabraid::kHelperUp && st != seabraid::kLoaded && st != seabraid::kFailed) {
-            err = "seabraid: the helper is not ready for a plan (state " + std::to_string(st) + "); restart seabraid-helper";
-            device_ = -1; return false;
-        }
-    }
-    // D7 (a stale channel opens as a closed card, it does not refuse the start): a helper that is dead at start is the same
-    // fact as one lost a second after start, and refusing would turn a dead helper into a dead engine - routine, because
-    // systemd's RestartSec=5 leaves the old channel behind.  D9b: the identity is bound to a process, not trusted as a pid.
+    // D7 + D9b (liveness BEFORE state): the identity is bound to a process before the state word is read, because a helper that
+    // is dead at start is the same fact as one lost a second after start whatever state its last engine left (kShutdown after a
+    // graceful stop, kLoaded or kFailed after a SIGKILL), and refusing on the state first turned that fact into a dead engine (live run S9a).
+    auto fail = [&](const std::string& msg) { err = msg; device_ = -1; watch_.reset(); return false; };
     {
         auto w = std::make_unique<seabraid::PeerWatch>();
         std::string why;
@@ -656,7 +649,17 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
             return seabraid_open_closed(std::move(ch), layers, experts, why);
         watch_ = std::move(w);
     }
-    auto fail = [&](const std::string& msg) { err = msg; device_ = -1; watch_.reset(); return false; };
+    uint32_t st = hd->state.load(std::memory_order_acquire);   // the acquire: helper_pid/helper_start above are complete after it (D9)
+    if (st == seabraid::kShutdown) {
+        // A LIVE helper reads kShutdown for as long as its plan_over() takes to put kHelperUp back (helper_serve.cpp), so it is
+        // waited for, bounded; a helper that dies meanwhile ends the wait through bl_wait and opens closed like any dead one.
+        bl_wait([&] { return hd->state.load(std::memory_order_acquire) != seabraid::kShutdown; }, 30);
+        if (bl_loss_code() != 0) { watch_.reset(); return seabraid_open_closed(std::move(ch), layers, experts, "it exited while the last engine's session was ending"); }
+        st = hd->state.load(std::memory_order_acquire);
+    }
+    // kHelperUp: fresh.  kLoaded / kFailed: an earlier engine died without kShutdown; the helper reloads on a new plan.
+    if (st != seabraid::kHelperUp && st != seabraid::kLoaded && st != seabraid::kFailed)
+        return fail("seabraid: the helper is not ready for a plan (state " + std::to_string(st) + "); restart seabraid-helper");
     if (st != seabraid::kHelperUp) std::fprintf(stderr, "seabraid: the helper still held an earlier engine's plan; replacing it\n");
     // The same selection as the in-process tier: ranked order, nothing the primary or another tier holds.
     const auto& lay = strata::kernels::cpu::expert_layout();

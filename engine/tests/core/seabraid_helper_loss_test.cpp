@@ -1,4 +1,4 @@
-// seabraid_helper_loss_test (L1-L9): a helper PROCESS that exits, goes mute or answers wrongly closes its card instead of
+// seabraid_helper_loss_test (L1-L9, L11, L12): a helper PROCESS that exits, goes mute or answers wrongly closes its card instead of
 // ending the engine, and a stale or recycled helper identity opens as a closed card (HL-FIX design, Piece B).
 //
 // REAL helpers: each card's helper is a forked child that runs the fake-helper serve loop on a real POSIX shm channel and dies
@@ -45,13 +45,17 @@ static double now_s() { return std::chrono::duration<double>(std::chrono::steady
 static float expert_val(int e, float xj) { return (float) (e + 1) * xj; }
 
 // The child: the fake helper of remote_experts_seabraid_opt_test (per-pick answers) plus the ways to die.  Never returns.
-[[noreturn]] static void child_main(bl::Channel& ch, Ctl* ctl, int announce_delay_ms, bool announce, bool exit_after_announce) {
+[[noreturn]] static void child_main(bl::Channel& ch, Ctl* ctl, int announce_delay_ms, bool announce, bool exit_after_announce, int bounce_ms) {
     bl::Header* hd = ch.header();
     if (announce_delay_ms > 0) usleep((useconds_t) announce_delay_ms * 1000);
     hd->free_gib = 8.0;
     std::strcpy(hd->helper_name, "fake-helper");
     if (announce) {
         bl::announce_identity(*hd);   // NEWAPI: pid + start time BEFORE kHelperUp
+        if (bounce_ms > 0) {   // a LIVE helper that has just seen a graceful engine stop: kShutdown, then back to kHelperUp (helper_serve.cpp plan_over)
+            hd->state.store(bl::kShutdown, std::memory_order_release);
+            usleep((useconds_t) bounce_ms * 1000);
+        }
         hd->state.store(bl::kHelperUp, std::memory_order_release);
     }
     if (exit_after_announce) _exit(0);
@@ -95,7 +99,7 @@ static float expert_val(int e, float xj) { return (float) (e + 1) * xj; }
     _exit(0);
 }
 
-struct Opts { int announce_delay_ms = 0; bool announce = true, exit_after_announce = false, prefill = false; };
+struct Opts { int announce_delay_ms = 0; bool announce = true, exit_after_announce = false, prefill = false; int bounce_ms = 0; };
 
 // N cards, each with a channel made here and a forked helper.  Fork happens before any engine thread exists.
 struct Rig {
@@ -118,7 +122,7 @@ struct Rig {
             cd->ctl = (Ctl*) mmap(nullptr, sizeof(Ctl), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
             cd->ctl->cmd = kRun;
             cd->pid = fork();
-            if (cd->pid == 0) child_main(cd->ch, cd->ctl, o.announce_delay_ms, o.announce, o.exit_after_announce);
+            if (cd->pid == 0) child_main(cd->ch, cd->ctl, o.announce_delay_ms, o.announce, o.exit_after_announce, o.bounce_ms);
             list += (c ? "," : "") + name;
             cards.push_back(std::move(cd));
         }
@@ -333,6 +337,50 @@ int main(int argc, char** argv) {
         CHECK(!r.re(0).prefill_end(sums.data(), err));
         CHECK(now_s() - t0 < 1.0);
         CHECK(!r.re(0).prefill_usable());
+        alarm(0);
+    }
+    // ---- L11 (live run S9a): a graceful engine stop leaves the channel in kShutdown; the helper then dies and is reaped, and the
+    //      engine restarts.  open() is true within 1 s with ONE warning and a closed card (6), whatever the state word says.
+    //      (Before: "the helper is not ready for a plan (state 5)", open() false, and generate exited with code 1.)
+    if (want("L11")) {
+        alarm(10);
+        Opts o; o.exit_after_announce = true;
+        Rig r(1, "k", o);
+        r.wait_state(0, bl::kHelperUp);
+        r.reap(0);
+        r.cards[0]->ch.header()->state.store(bl::kShutdown, std::memory_order_release);   // what RemoteExperts::close() wrote before the engine exited
+        Capture cap;
+        const double t0 = now_s();
+        const bool ok = r.open(0, {2, 3, 5});
+        const std::string log = cap.finish();
+        if (!ok) std::printf("L11: open refused: %s\n", r.err.c_str());
+        CHECK(ok);
+        CHECK(now_s() - t0 < 1.0);
+        CHECK(r.re(0).seabraid_closed() == 6);
+        CHECK(!r.re(0).holds(LAYER, 2) && r.re(0).resident() == 0);
+        CHECK(r.cards[0]->ch.header()->state.load() != bl::kPlanReady);   // nothing was published
+        CHECK(count_of(log, "is gone") == 1);
+        CHECK(count_of(log, "starts closed") == 1);
+        alarm(0);
+    }
+    // ---- L12: the same state word with a LIVE helper: kShutdown is transient (the helper takes it back to kHelperUp), so open()
+    //      waits for it and the card opens normally, with no warning.  A live helper must never be read as a dead one.
+    if (want("L12")) {
+        alarm(20);
+        {
+            Opts o; o.bounce_ms = 400;
+            Rig r(1, "m", o);
+            Capture cap;
+            const double t0 = now_s();
+            const bool ok = r.open(0, {2, 3, 5, 7, 9});
+            const std::string log = cap.finish();
+            if (!ok) std::printf("L12: open refused: %s\n", r.err.c_str());
+            CHECK(ok);
+            CHECK(now_s() - t0 >= 0.3 && now_s() - t0 < 5.0);
+            CHECK(r.re(0).seabraid_closed() == 0 && r.re(0).holds(LAYER, 2));
+            CHECK(count_of(log, "is gone") == 0);
+            while (now_s() - t0 < 0.6) usleep(1000);   // let the helper finish its bounce even after a refused open, so ~Rig's kShutdown ends it
+        }
         alarm(0);
     }
     if (g_fail == 0) { std::printf("ALL OK\n"); return 0; }
