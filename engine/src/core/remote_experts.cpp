@@ -1,6 +1,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/route_hist.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -311,8 +312,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
                           std::string& err) {
     // cumulative host time in here (staging and launches), reported per request by the driver
-    struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
+    struct Timer { double& acc; std::chrono::steady_clock::time_point& end; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Timer() { end = std::chrono::steady_clock::now(); acc += std::chrono::duration<double, std::milli>(end - t0).count(); } } timer{ms_begin_, begin_end_};
     if (bl_) return seabraid_helper_begin(layer, x, ids, n_tok, k, kind, primary_res, err);
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
@@ -434,6 +435,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto w0 = std::chrono::steady_clock::now();
+    if (RouteHist::get().on()) ms_own_ += std::chrono::duration<double, std::milli>(w0 - begin_end_).count();
     // Spin on the stream like PeerExperts::finish instead of the blocking sync: the layer waits for this helper
     // on the CPU pool's critical path, and a blocking sync's wake-up costs more than the helper's small batch
     // takes - on HIP especially, where the CUDA branch's cudaInitDevice(ScheduleSpin) does not exist and the
@@ -691,6 +693,7 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
 bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
     if (!bl_pending_) return true;
     const auto w0 = std::chrono::steady_clock::now();
+    if (RouteHist::get().on()) ms_own_ += std::chrono::duration<double, std::milli>(w0 - begin_end_).count();
     seabraid::Header* hd = bl_->header();
     if (!seabraid::Channel::wait([&] { return hd->resp_seq.load(std::memory_order_acquire) == bl_seq_; }, 30)) {
         err = "seabraid: the helper did not answer layer " + std::to_string(hd->layer) + " within 30 s";

@@ -9,6 +9,7 @@
 #include <memory>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <thread>
@@ -73,6 +74,7 @@ public:
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
     double ms_begin() const { return ms_begin_; }
     double ms_wait() const { return ms_wait_; }
+    double ms_own() const { return ms_own_; }
 #if defined(STRATA_HYBRID)
     /// After the RAM pin exists: rows this helper's cache does not hold are read from that pin.
     void use_pinned(const FileExpertSource* src) { pinned_src_ = src; }
@@ -179,7 +181,8 @@ private:
     int64_t launched_layers_ = 0;
     uint64_t returned_bytes_ = 0;
     uint64_t full_row_bytes_ = 0;
-    double ms_begin_ = 0, ms_wait_ = 0;
+    double ms_begin_ = 0, ms_wait_ = 0, ms_own_ = 0;
+    std::chrono::steady_clock::time_point begin_end_{};   // when the last begin() returned (STRATA_ROUTE_HIST)
     ExpertCache cache_;
     cudaStream_t stream_ = nullptr;
     cudaStream_t read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies

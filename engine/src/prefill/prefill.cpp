@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/route_hist.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -5768,6 +5769,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    if (core::RouteHist::get().on()) {   // STRATA_ROUTE_HIST: opt-in, syncs the stream once per layer chunk
+                        std::vector<int32_t> rh((size_t) (T * K));
+                        cudaError_t e = cudaMemcpyAsync(rh.data(), m.ids, rh.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, m.cs);
+                        if (e == cudaSuccess) e = cudaStreamSynchronize(m.cs);
+                        if (e != cudaSuccess) { err = std::string("prefill route-hist: ") + cudaGetErrorString(e); return false; }
+                        core::RouteHist::get().note(l, rh.data(), (int64_t) rh.size());
+                    }
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
@@ -9889,6 +9897,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+                        if (core::RouteHist::get().on()) {   // STRATA_ROUTE_HIST (layer-major walk): same as the walk above
+                            std::vector<int32_t> rh((size_t) (T * K));
+                            cudaError_t e = cudaMemcpyAsync(rh.data(), lb.ids + t0 * K, rh.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cs);
+                            if (e == cudaSuccess) e = cudaStreamSynchronize(cs);
+                            if (e != cudaSuccess) { err = std::string("prefill route-hist: ") + cudaGetErrorString(e); return false; }
+                            core::RouteHist::get().note(l, rh.data(), (int64_t) rh.size());
+                        }
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);

@@ -85,6 +85,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/route_hist.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
@@ -20894,6 +20895,7 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
+            strata::core::RouteHist::get().begin(g.n_layers, g.n_expert);
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
@@ -24001,6 +24003,8 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+            // the prompt/decode split of STRATA_ROUTE_HIST is this instant: what routes from here on belongs to the answer
+            strata::core::RouteHist::get().set_phase(strata::core::RouteHist::kDecode);
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -24013,6 +24017,14 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
+            std::array<double, 3> rh_own0{}, rh_wait0{};   // STRATA_ROUTE_HIST: cards 2-4 own-work and wait clocks at decode start
+            std::array<int64_t, 3> rh_n0{};
+            if (strata::core::RouteHist::get().on())
+                for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
+                    rh_own0[(size_t) r] = remote_experts[(size_t) r].ms_own();
+                    rh_wait0[(size_t) r] = remote_experts[(size_t) r].ms_wait();
+                    rh_n0[(size_t) r] = remote_experts[(size_t) r].launched_layers();
+                }
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
@@ -25845,8 +25857,22 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (strata::core::RouteHist::get().on()) {   // write this request histogram; the holder is each expert tier as the request ended
+                strata::core::RouteHist::get().dump(n, produced_n, [&](int64_t l, int64_t e) -> char {
+                    if (drive.d.host_res != nullptr && drive.d.host_res[(size_t) (l * g.n_expert + e)] >= 0) return '1';
+                    for (int r = 0; r < drive.d.remote_count; ++r) if (drive.d.remote[r]->holds(l, (int32_t) e)) return '2';
+                    if (drive.d.peer != nullptr && drive.d.peer->has(l, e)) return 'p';
+                    return '0';
+                });
+            }
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
+                std::string rh_sfx;   // STRATA_ROUTE_HIST: card 1 own work vs the wait past it, per layer request; empty when unset
+                if (strata::core::RouteHist::get().on())
+                    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
+                        rh_sfx += strata::core::route_hist_card_split(true, r + 2, remote_experts[(size_t) r].launched_layers() - rh_n0[(size_t) r],
+                                                                      remote_experts[(size_t) r].ms_own() - rh_own0[(size_t) r],
+                                                                      remote_experts[(size_t) r].ms_wait() - rh_wait0[(size_t) r]);
                 const double w = (double) dec_windows, L = (double) g.n_layers;
                 if (!pl_ran) {
                     const double dt_other = decode_ms - dt_adapt_wait - dt_run - dt_commit - dt_draft - dt_adapt_join;
@@ -25855,25 +25881,25 @@ int main(int argc, char** argv) {
                                  "adapt wait %.2f + verify %.2f (GPU-reach wait %.2f + per-layer host %.2f "
                                  "[plan %.2f actq %.2f jobs %.2f CPU %.2f] + stage %.2f) + commit/emit %.2f + "
                                  "draft %.2f + adapt join %.2f + other %.2f; per layer-window: CPU experts "
-                                 "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; %.1f swaps/window\n",
+                                 "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; %.1f swaps/window%s\n",
                                  (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_adapt_wait / w,
                                  dt_run / w, (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w,
                                  (d1.plan - ds0.plan) / w, (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w,
                                  (d1.run - ds0.run) / w, (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w,
                                  dt_adapt_join / w, dt_other / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L),
-                                 (d1.pcie - ds0.pcie) / (w * L), (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                                 (d1.pcie - ds0.pcie) / (w * L), (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w, rh_sfx.c_str());
                 } else {   // Keep the pipeline's existing timing format.
                     std::fprintf(stderr, "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                          "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                                          "CPU %.2f] + stage %.2f) + commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
-                                         "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; adapt wait %.2f join %.2f, %.1f swaps/window\n",
+                                         "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; adapt wait %.2f join %.2f, %.1f swaps/window%s\n",
                                  (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_run / w,
                                  (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w, (d1.plan - ds0.plan) / w,
                                  (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                                  (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
-                                 dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                                 dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w, rh_sfx.c_str());
                 }
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
