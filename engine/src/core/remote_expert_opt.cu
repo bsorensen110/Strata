@@ -54,6 +54,14 @@ void RemoteExpertOpt::attach(RemoteExperts& remote) {
     peers_.push_back({&remote});
 }
 
+void RemoteExpertOpt::init_host_only(float* mem) {
+    h_sum_ = mem;
+    h_mask_ = reinterpret_cast<int32_t*>(mem + MAXT * H);
+    host_only_ = true;
+}
+
+const float* RemoteExpertOpt::sum_rows() const { return h_sum_ + token_begin_ * H; }
+
 bool RemoteExpertOpt::init(std::string& err) {
     void* mapped = nullptr;
     if (!check(cudaHostAlloc((void**) &h_sum_, MAXT * (H + K) * sizeof(float),
@@ -63,6 +71,9 @@ bool RemoteExpertOpt::init(std::string& err) {
     h_mask_ = reinterpret_cast<int32_t*>(h_sum_ + MAXT * H);
     m_mask_ = reinterpret_cast<int32_t*>(m_sum_ + MAXT * H);
     for (auto& p : peers_) {
+        // WHY skip: a seabraid remote has no GPU in this process; its helper reduces on its own card and the rows come
+        // back through the channel (RemoteExperts::seabraid_helper_finish -> accumulate), so there is no device buffer to size.
+        if (p.remote->bl_) continue;
         const OnDevice on(p.remote->device_);
         if (!check(cudaMalloc((void**) &p.sum, MAXT * H * sizeof(float)), err)) return false;
     }
@@ -71,12 +82,14 @@ bool RemoteExpertOpt::init(std::string& err) {
 
 RemoteExpertOpt::~RemoteExpertOpt() {
     for (auto& p : peers_) {
-        const OnDevice on(p.remote->device_);
-        if (p.remote->stream_) cudaStreamSynchronize(p.remote->stream_);
-        if (p.sum) cudaFree(p.sum);
+        if (!p.remote->bl_) {   // (no device to enter for a helper process)
+            const OnDevice on(p.remote->device_);
+            if (p.remote->stream_) cudaStreamSynchronize(p.remote->stream_);
+            if (p.sum) cudaFree(p.sum);
+        }
         p.remote->remote_opt_ = nullptr;
     }
-    if (h_sum_) cudaFreeHost(h_sum_);
+    if (h_sum_ && !host_only_) cudaFreeHost(h_sum_);
 }
 
 size_t RemoteExpertOpt::metadata_bytes() { return sizeof(ReduceMeta); }
@@ -109,8 +122,10 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
                                   cudaMemcpyDeviceToHost, remote.stream_), err);
 }
 
-void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
-    for (int64_t i = 0; i < tokens_ * H; ++i) h_sum_[token_begin_ * H + i] += remote.h_out_[i];
+void RemoteExpertOpt::accumulate(const RemoteExperts& remote) { accumulate(remote.h_out_, remote); }
+
+void RemoteExpertOpt::accumulate(const float* rows, const RemoteExperts& remote) {
+    for (int64_t i = 0; i < tokens_ * H; ++i) h_sum_[token_begin_ * H + i] += rows[i];
     for (int i = 0; i < tokens_ * K; ++i)
         h_mask_[token_begin_ * K + i] |= remote.owned_[(size_t) i] != 0;
 }
@@ -134,7 +149,7 @@ void RemoteExpertOpt::combine(float* dst, float* scratch, int token_begin, int t
 
 bool RemoteExpertOpt::owns(int64_t layer, int32_t expert) const {
     for (const auto& p : peers_)
-        if (p.remote->cache_.slot_of(layer, expert) >= 0) return true;
+        if (p.remote->holds(layer, expert)) return true;   // (holds() also answers for a seabraid remote, whose cache_ is unopened)
     return false;
 }
 
@@ -148,6 +163,7 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     for (const auto& [i, slot] : pending) resident[(size_t) i] = 1;
     for (const auto& p : peers_) {
         const auto& r = *p.remote;
+        if (r.bl_) continue;   // a helper process: the caller's helper_holds() already keeps its experts out of the candidates
         for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l)
             for (int32_t e = 0; e < r.n_expert_; ++e)
                 if (r.cache_.slot_of(l, e) >= 0) resident[(size_t) l * r.n_expert_ + e] = 1;
@@ -156,6 +172,7 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     std::string err;
     for (auto& p : peers_) {
         auto& r = *p.remote;
+        if (r.bl_) continue;   // (the helper's tier moves by D7 --retier, not by this local swap)
         std::vector<Swap> swaps;
         std::vector<std::pair<float, int32_t>> candidates, victims;
         for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l) {

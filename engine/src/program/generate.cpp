@@ -9930,7 +9930,6 @@ int main(int argc, char** argv) {
                           : o.peer_device >= 1 ? "not with --peer-device"
                           : o.expert_cache_per_layer ? "not with --expert-cache-per-layer"
                           : o.expert_cache_quota_auto ? "not with --expert-cache-quota auto"
-                          : o.remote_expert_opt ? "not with --remote-expert-opt"
                           : profile.empty() ? "it needs --expert-profile (the ranking)"
                           : o.expert_cache <= 0 ? "it needs the CUDA0 expert cache"
                           : nib::any_on() ? "not with STRATA_EXPERT_NIBBLE"

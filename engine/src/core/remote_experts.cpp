@@ -552,7 +552,6 @@ bool RemoteExperts::tier_sync(std::string& err) {
 bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
                                  const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
                                  std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
-    if (remote_opt_) { err = "seabraid: --remote-expert-opt is not supported with a helper process"; device_ = -1; return false; }
     if (slots <= 0 || ranked.empty() || layers <= 0 || experts <= 0 ||
         claimed.size() != (size_t) layers * (size_t) experts) {
         err = "seabraid: need ranked experts and a positive slot count"; device_ = -1; return false;
@@ -659,6 +658,26 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
     if (original_row_.empty()) return true;
     std::memcpy(bl_->x(), x, (size_t) n_tok * H * sizeof(float));
     seabraid::Header* hd = bl_->header();
+    // --remote-expert-opt: ask the helper for ONE weighted row per token instead of one row per pick.  WHY here: the
+    // reducer of record stays RemoteExpertOpt (accumulate/combine), exactly as for an in-process helper GPU; only where the
+    // weighted sum is computed moves, to the helper's card, so the PCIe return and the shm copies shrink by ~k/owned-per-token.
+    // The weights are the router's own (verify.cpp publishes h_w_ = the w_ that moe_combine applies to the primary's rows),
+    // so helper-side sum(w * row) is the sum the primary would have formed.  Inactive (prefill, no begin()): per-pick, as before.
+    bl_per_token_ = remote_opt_ != nullptr && remote_opt_->active();
+    if (bl_per_token_) {
+        if (remote_opt_->tokens_ != n_tok) {   // accumulate() sums remote_opt_->tokens_ rows; a different n_tok would mis-add
+            err = "seabraid experts: --remote-expert-opt window of " + std::to_string(remote_opt_->tokens_) +
+                  " tokens but a request for " + std::to_string(n_tok);
+            bl_per_token_ = false;
+            return false;
+        }
+        float* wt = bl_->weights();
+        for (int64_t i = 0; i < n; ++i) wt[i] = sid[i] >= 0 ? remote_opt_->weights_[i] : 0.0f;   // (0 for the picks that are not the helper's)
+        bl_ntok_ = n_tok;
+    }
+    hd->out_mode = bl_per_token_ ? seabraid::kOutPerToken : seabraid::kOutPerPick;
+    hd->out_rows = -1;   // a stale count from the previous request must never pass the check in seabraid_helper_finish()
+    bl_npick_ = n;
     hd->layer = layer; hd->n_tok = n_tok; hd->k = k;
     hd->req_seq.store(++bl_seq_, std::memory_order_release);
     bl_pending_ = true;
@@ -681,6 +700,26 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     if (!hd->ok) { err = std::string("seabraid helper: ") + hd->err; return false; }
     if (out == nullptr) return true;
+    if (bl_per_token_) {
+        // The helper must echo what it did.  A per-pick answer to a per-token request, or a different row count, means
+        // the rows in `out` are not the n_tok weighted sums accumulate() expects: an error (like any helper error),
+        // never partial or mixed data.
+        if (hd->out_mode != seabraid::kOutPerToken || hd->out_rows != (int32_t) bl_ntok_) {
+            err = "seabraid helper: answered out_mode " + std::to_string(hd->out_mode) + ", " + std::to_string(hd->out_rows) +
+                  " rows to a per-token request of " + std::to_string((long long) bl_ntok_) + " tokens";
+            return false;
+        }
+        remote_opt_->accumulate(bl_->out(), *this);   // h_sum_ / h_mask_ filled exactly as for an in-process remote
+        return true;
+    }
+    // The per-pick echo, checked like the per-token one above: the helper writes one row per pick at its pick index
+    // and must report n_tok * k rows in kOutPerPick.  Any other answer means `out` is not laid out the way the copy
+    // below reads it, so it is an error, never a silent mix of rows.
+    if (hd->out_mode != seabraid::kOutPerPick || hd->out_rows != (int32_t) bl_npick_) {
+        err = "seabraid helper: answered out_mode " + std::to_string(hd->out_mode) + ", " + std::to_string(hd->out_rows) +
+              " rows to a per-pick request of " + std::to_string((long long) bl_npick_) + " picks";
+        return false;
+    }
     const float* src = bl_->out();
     for (const int32_t row : original_row_)
         std::memcpy(out + (size_t) row * H, src + (size_t) row * H, (size_t) H * sizeof(float));

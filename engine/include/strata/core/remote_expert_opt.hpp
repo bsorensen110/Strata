@@ -20,6 +20,12 @@ public:
 
     void attach(RemoteExperts& remote); // before RemoteExperts::open
     bool init(std::string& err);        // after all helper caches are open
+    /// CPU tests only: take caller-owned host memory (kWindowMaxT * (H + 10) floats) for the sums instead of init()'s
+    /// pinned allocation, so no CUDA context is created.  combine()/copy_rows() read the device mapping and are not usable.
+    void init_host_only(float* mem);
+    /// The helper process (seabraid-helper) reads the window's reduced rows here after RemoteExperts::finish():
+    /// tokens x H floats, the first token being the one begin() was given.  Valid until the next begin().
+    const float* sum_rows() const;
     bool owns(int64_t layer, int32_t expert) const;
     bool adapt(const std::vector<float>& usage, const std::vector<int32_t>& primary,
                const std::vector<std::pair<int32_t, int32_t>>& pending, int max_swaps,
@@ -40,6 +46,8 @@ private:
     void prepare(const RemoteExperts& remote, void* metadata) const;
     bool reduce(RemoteExperts& remote, const void* metadata, std::string& err);
     void accumulate(const RemoteExperts& remote);
+    /// `rows` = this window's tokens x H reduced rows: the in-process remote's h_out_, or a seabraid helper's channel `out`.
+    void accumulate(const float* rows, const RemoteExperts& remote);
 
     struct Peer { RemoteExperts* remote; float* sum = nullptr; };
     std::vector<Peer> peers_;
@@ -49,5 +57,6 @@ private:
     int32_t* m_mask_ = nullptr;
     const float* weights_ = nullptr;
     int token_begin_ = 0, tokens_ = 0;
+    bool host_only_ = false;   // h_sum_ is caller-owned (init_host_only): never cudaFreeHost it
 };
 } // namespace strata::core

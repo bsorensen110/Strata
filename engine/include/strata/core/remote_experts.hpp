@@ -166,6 +166,9 @@ private:
     int64_t bl_resident_ = 0;
     double bl_gib_ = 0;
     bool bl_pending_ = false;
+    bool bl_per_token_ = false;            ///< the request in flight asked for kOutPerToken (--remote-expert-opt): finish() checks the echo
+    int64_t bl_ntok_ = 0;                  ///< its n_tok: the rows the helper must report
+    int64_t bl_npick_ = 0;                 ///< n_tok * k: the rows a per-pick answer must report
     uint64_t bl_seq_ = 0;
     uint64_t bl_blob_seq_ = 0;
     RemoteExpertOpt* remote_opt_ = nullptr;
