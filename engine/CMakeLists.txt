@@ -525,6 +525,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(stage_reserve_test PRIVATE include)
   add_test(NAME stage_reserve_test COMMAND stage_reserve_test)
 
+  # The helper-written text fields (msg, helper_name, err, tier_err, pf_err) are read only through seabraid::bounded_text: a helper
+  # that omits the NUL must not make the engine over-read, and its text must not carry terminal escapes.  Header-only, no GPU.
+  add_executable(seabraid_bounded_text_test tests/core/seabraid_bounded_text_test.cpp)
+  target_include_directories(seabraid_bounded_text_test PRIVATE include)
+  add_test(NAME seabraid_bounded_text_test COMMAND seabraid_bounded_text_test)
+
   # SEABRAID_STRATA_HOT_SHARE: the f-paced interleave of the expert ranking between the primary and the helper (header-only;
   # re-enacts the primary's sized-slot loop and seabraid_open's walk, checks them disjoint and on plan)
   add_executable(seabraid_hot_share_test tests/program/seabraid_hot_share_test.cpp)

@@ -92,7 +92,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         }
         if (!ok) { if (err.empty()) err = "seabraid helper did not come up"; return false; }
         free_gib = ch.header()->free_gib;
-        std::fprintf(stderr, "seabraid: helper %s on channel %s, %.2f GiB free\n", ch.header()->helper_name,
+        std::fprintf(stderr, "seabraid: helper %s on channel %s, %.2f GiB free\n", seabraid::bounded_text(ch.header()->helper_name, sizeof ch.header()->helper_name).c_str(),
                      name ? name : "/seabraid0", free_gib);
         return true;
     }
@@ -624,12 +624,12 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
     hd->plan_auto = auto_size ? 1 : 0;
     hd->state.store(seabraid::kPlanReady, std::memory_order_release);
     std::fprintf(stderr, "seabraid: sent a plan of %lld experts (%.2f GiB) to %s; waiting for it to load\n",
-                 (long long) count, (double) needed / 1073741824.0, hd->helper_name);
+                 (long long) count, (double) needed / 1073741824.0, seabraid::bounded_text(hd->helper_name, sizeof hd->helper_name).c_str());
     if (!seabraid::Channel::wait([&] { const uint32_t st = hd->state.load(std::memory_order_acquire);
                                        return st == seabraid::kLoaded || st == seabraid::kFailed; }, 1800)) {
         err = "seabraid: the helper did not finish loading in 30 minutes"; device_ = -1; return false;
     }
-    if (hd->state.load() == seabraid::kFailed) { err = std::string("seabraid helper: ") + hd->msg; device_ = -1; return false; }
+    if (hd->state.load() == seabraid::kFailed) { err = "seabraid helper: " + seabraid::bounded_text(hd->msg, sizeof hd->msg); device_ = -1; return false; }
     bl_held_.assign(ch->held(), ch->held() + (size_t) layers * (size_t) experts);
     bl_resident_ = hd->resident;
     bl_gib_ = hd->gib;
@@ -727,7 +727,7 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
     }
     bl_pending_ = false;
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
-    if (!hd->ok) { err = std::string("seabraid helper: ") + hd->err; return false; }
+    if (!hd->ok) { err = "seabraid helper: " + seabraid::bounded_text(hd->err, sizeof hd->err); return false; }
     if (out == nullptr) return true;
     if (bl_per_token_) {
         // The helper must echo what it did.  A per-pick answer to a per-token request, or a different row count, means
@@ -803,8 +803,7 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
     }
     if (res != nullptr) std::copy_n(hd->tier_res, n, res);
     const bool ok = hd->tier_ok != 0;
-    hd->tier_err[sizeof(hd->tier_err) - 1] = '\0';
-    const std::string why = ok ? std::string() : std::string(hd->tier_err);
+    const std::string why = ok ? std::string() : seabraid::bounded_text(hd->tier_err, sizeof hd->tier_err);
 
     // (4) Refresh the local view from the helper's, WHATEVER the outcome: a partly applied round still moved
     // experts, so bailing out early would leave this engine routing to slots that no longer hold them.

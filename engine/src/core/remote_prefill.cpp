@@ -256,7 +256,7 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
     pf_open_ = true;
     std::fprintf(stderr, "D4: prompt reading computes the experts %s holds on that card (%s): region %lld tokens/request "
                          "(%.1f MiB), lend %.2f GB/s, wire %.2f GB/s, %.0f picks/s, %.0f us/layer\n",
-                 h->helper_name, pf_mode_ == 2 ? "every eligible chunk" : "per-chunk byte/time model", (long long) limits.pf_tokens,
+                 seabraid::bounded_text(h->helper_name, sizeof h->helper_name).c_str(), pf_mode_ == 2 ? "every eligible chunk" : "per-chunk byte/time model", (long long) limits.pf_tokens,
                  (double) bl_->prefill_region().bytes / 1048576.0, pf_lend_Bps_ / 1e9, pf_wire_Bps_ / 1e9, pf_rate_, pf_layer_s_ * 1e6);
     return true;
 }
@@ -347,8 +347,7 @@ bool RemoteExperts::prefill_end(uint16_t* sums16, std::string& err) {
                     return fail("the expert process (pid " + std::to_string(pid) + ") died");
                 if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) return fail("no answer within 60 s");
             }
-            h->pf_err[sizeof(h->pf_err) - 1] = '\0';
-            if (!h->pf_ok) return fail(std::string("the expert process: ") + h->pf_err);
+            if (!h->pf_ok) return fail("the expert process: " + seabraid::bounded_text(h->pf_err, sizeof h->pf_err));
             // The echo: the picks it computed must be the picks asked, or a contribution would be silently missing.
             if (h->pf_picks != (int32_t) pf_asked_)
                 return fail("asked " + std::to_string((long long) pf_asked_) + " picks, the expert process computed " +
