@@ -207,15 +207,16 @@ struct GpuBackend {
 } // namespace
 
 bool RemoteExperts::prefill_serve(const seabraid::Channel& ch, std::string& err) {
-    const seabraid::Header* h = ch.header();
+    const auto& limits = ch.limits();
+    if (limits.pf_tokens == 0) { err = "D4: this channel has no prefill region"; return false; }
     if (bl_ || device_ < 0) { err = "D4: prefill_serve runs in the expert process, on its own cache"; return false; }
     int prev = -1;
     if (!ok_cuda(cudaGetDevice(&prev), "cudaGetDevice", err) || !ok_cuda(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
     struct Back { int d; ~Back() { cudaSetDevice(d); } } back{prev};
-    if (!pf_gpu_ || pf_gpu_->tokens < h->pf_tokens || pf_gpu_->k != h->pf_k) {   // first request: size by the region's TOKENS
+    if (!pf_gpu_ || pf_gpu_->tokens < limits.pf_tokens || pf_gpu_->k != limits.pf_k) {   // first request: size by the region's TOKENS
         pf_gpu_.reset(new PrefillGpu);
         PrefillGpu& g = *pf_gpu_;
-        g.tokens = h->pf_tokens; g.k = h->pf_k;
+        g.tokens = limits.pf_tokens; g.k = limits.pf_k;
         const size_t T = (size_t) g.tokens, K = (size_t) g.k;
         if (!ok_cuda(cudaMalloc((void**) &g.x16, T * H * 2), "rows", err) || !ok_cuda(cudaMalloc((void**) &g.out16, T * H * 2), "sums", err) ||
             !ok_cuda(cudaMalloc((void**) &g.x, T * H * 4), "rows f32", err) ||
@@ -232,15 +233,16 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
     pf_open_ = pf_dead_ = pf_pending_ = false;
     if (!bl_) { err = "D4: the expert tier is not a seabraid expert process"; return false; }
     const seabraid::Header* h = bl_->header();
+    const auto& limits = bl_->limits();
     // Open-time mismatch fails fast, naming both sides: a region of another width or format would be read as shifted
     // picks or as the wrong number type - wrong sums, never a crash.
-    if (h->pf_tokens <= 0) {
+    if (limits.pf_tokens <= 0) {
         err = "D4: the expert process offers no prefill region (pf_tokens 0, channel v" + std::to_string(h->version) +
               "); card 1 wants k " + std::to_string((long long) k) + " fp16 rows: start seabraid-helper with --prefill-tokens N";
         return false;
     }
-    if (h->pf_k != k || h->pf_format != seabraid::kPfFp16) {
-        err = "D4: prefill region mismatch: expert process k " + std::to_string(h->pf_k) + " format " + std::to_string(h->pf_format) +
+    if (limits.pf_k != k || h->pf_format != seabraid::kPfFp16) {
+        err = "D4: prefill region mismatch: expert process k " + std::to_string(limits.pf_k) + " format " + std::to_string(h->pf_format) +
               ", card 1 k " + std::to_string((long long) k) + " format " + std::to_string((int) seabraid::kPfFp16) + " (fp16)";
         return false;
     }
@@ -254,7 +256,7 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
     pf_open_ = true;
     std::fprintf(stderr, "D4: prompt reading computes the experts %s holds on that card (%s): region %lld tokens/request "
                          "(%.1f MiB), lend %.2f GB/s, wire %.2f GB/s, %.0f picks/s, %.0f us/layer\n",
-                 h->helper_name, pf_mode_ == 2 ? "every eligible chunk" : "per-chunk byte/time model", (long long) h->pf_tokens,
+                 h->helper_name, pf_mode_ == 2 ? "every eligible chunk" : "per-chunk byte/time model", (long long) limits.pf_tokens,
                  (double) bl_->prefill_region().bytes / 1048576.0, pf_lend_Bps_ / 1e9, pf_wire_Bps_ / 1e9, pf_rate_, pf_layer_s_ * 1e6);
     return true;
 }
@@ -302,7 +304,7 @@ PrefillChoice RemoteExperts::prefill_choose(int64_t tokens, bool stream_all, int
 }
 
 bool RemoteExperts::pf_range(std::string& err) {
-    pf_tn_ = std::min<int64_t>(pf_ntok_ - pf_t0_, bl_->header()->pf_tokens);
+    pf_tn_ = std::min<int64_t>(pf_ntok_ - pf_t0_, bl_->limits().pf_tokens);
     pf_asked_ = seabraid::pack_prefill_request(*bl_, (int32_t) pf_layer_, pf_t0_, pf_tn_, H, pf_k_, pf_rows_, pf_row_bytes_, pf_w_, pf_ids_,
                                               pf_mask_, n_expert_);
     if (pf_asked_ < 0) { err = "D4: the request does not fit the prefill region"; return false; }

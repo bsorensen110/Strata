@@ -31,7 +31,9 @@ inline int64_t pack_prefill_request(const Channel& ch, int32_t layer, int64_t t0
                                     const void* rows, int32_t row_bytes, const float* w, const int32_t* ids,
                                     const uint8_t* remote_e, int64_t n_expert) {
     Header* h = ch.header();
-    if (n <= 0 || n > h->pf_tokens || k != h->pf_k || hidden != h->hidden || (row_bytes != kPfRowsF16 && row_bytes != kPfRowsF32)) return -1;
+    const auto& limits = ch.limits();
+    if (n <= 0 || n > limits.pf_tokens || k != limits.pf_k || hidden != limits.hidden ||
+        (row_bytes != kPfRowsF16 && row_bytes != kPfRowsF32)) return -1;
     std::memcpy(ch.pf_rows(), (const uint8_t*) rows + (size_t) (t0 * hidden) * (size_t) row_bytes, (size_t) (n * hidden) * (size_t) row_bytes);
     h->pf_row_bytes = row_bytes;
     int32_t* pick = ch.pf_pick();
@@ -139,11 +141,13 @@ inline bool serve_prefill(const Channel& ch, Backend& be, int64_t n_expert, int6
     Header* h = ch.header();
     const auto t_start = std::chrono::steady_clock::now();
     const int32_t layer = h->pf_layer;
-    const int64_t n = h->pf_ntok, k = h->pf_k;
-    bool ok = n >= 1 && n <= h->pf_tokens && layer >= 0 && layer < h->n_layers && h->pf_format == kPfFp16 &&
-              (h->pf_row_bytes == kPfRowsF16 || h->pf_row_bytes == kPfRowsF32);
+    const auto& limits = ch.limits();
+    const int64_t n = h->pf_ntok, k = limits.pf_k;
+    const int32_t row_bytes = h->pf_row_bytes;
+    bool ok = n >= 1 && n <= limits.pf_tokens && layer >= 0 && layer < limits.layers && h->pf_format == kPfFp16 &&
+              (row_bytes == kPfRowsF16 || row_bytes == kPfRowsF32);
     if (!ok) err = "prefill request: layer " + std::to_string(layer) + ", " + std::to_string((long long) n) + " tokens (region holds " +
-                   std::to_string((long long) h->pf_tokens) + ")";
+                   std::to_string((long long) limits.pf_tokens) + ")";
     int64_t picks = 0;
     std::vector<PrefillBatch> plan;
     if (ok) {
@@ -158,7 +162,7 @@ inline bool serve_prefill(const Channel& ch, Backend& be, int64_t n_expert, int6
         }
         ok = ok && plan_prefill_batches(pick, n, k, n_expert, max_entries, plan, err);
     }
-    ok = ok && be.begin(layer, ch.pf_rows(), h->pf_row_bytes, n, err);
+    ok = ok && be.begin(layer, ch.pf_rows(), row_bytes, n, err);
     for (size_t i = 0; ok && i < plan.size(); ++i) ok = be.batch(layer, plan[i], ch.pf_wt(), err);
     ok = ok && be.end(ch.pf_out16(), n, err);
     h->pf_picks = ok ? (int32_t) picks : -1;
