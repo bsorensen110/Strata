@@ -138,6 +138,7 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/program/seabraid_hot_share.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -5897,6 +5898,9 @@ int main(int argc, char** argv) {
     // and a new context then fails with cudaErrorMemoryAllocation (CUDA2: "cudaSetDevice(2) failed: out of memory").
     const char* early_env = std::getenv("STRATA_EARLY_REMOTE_CONTEXTS");
     const bool early_remote = early_env && early_env[0] == '1';
+    // SEABRAID_STRATA_HOT_SHARE: the helper's free figure as its preflight read it - the same header field seabraid_open sizes
+    // the helper's plan from later, so the primary's fill can be decided against the helper's real capacity first
+    double seabraid_helper_free_gib = -1.0;
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote)) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
@@ -5905,6 +5909,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (r == 0 && remote_dev[0] >= seabraid::kDeviceBase) seabraid_helper_free_gib = free_gib;
         std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
@@ -9903,6 +9908,67 @@ int main(int argc, char** argv) {
     }();
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    // SEABRAID_STRATA_HOT_SHARE interleaves the hottest ranks between the primary and helper.
+    std::vector<std::pair<int32_t, int32_t>> hot_order;
+    int64_t hot_primary = -1, hot_helper = -1;
+    const char* hot_env = std::getenv("SEABRAID_STRATA_HOT_SHARE");
+    const bool hot_asked = hot_env != nullptr && hot_env[0] != '\0';
+    double hot_f = -1.0;
+    bool hot_auto = false;
+    if (hot_asked) {
+        std::string why;
+        if (!strata::program::hot_share_parse(hot_env, hot_f, hot_auto, why)) {
+            std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+            return 2;
+        }
+        const char* off = remote_dev[0] < seabraid::kDeviceBase || o.expert_cache_remote[0] <= 0
+                              ? "it needs a seabraid helper (SEABRAID_STRATA_SHM and --expert-cache-device1)"
+                          : seabraid_helper_free_gib <= 0.0 ? "the helper's free memory was not read at its preflight"
+                          : o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0
+                              ? "not with more than one helper tier"
+                          : multi_gpu || !stages.empty() ? "not with a layer split"
+                          : o.peer_device >= 1 ? "not with --peer-device"
+                          : o.expert_cache_per_layer ? "not with --expert-cache-per-layer"
+                          : o.expert_cache_quota_auto ? "not with --expert-cache-quota auto"
+                          : o.remote_expert_opt ? "not with --remote-expert-opt"
+                          : profile.empty() ? "it needs --expert-profile (the ranking)"
+                          : o.expert_cache <= 0 ? "it needs the CUDA0 expert cache"
+                          : nib::any_on() ? "not with STRATA_EXPERT_NIBBLE"
+                          : nullptr;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        if (off == nullptr && o.retier.mode != seabraid::RetierMode::kOff)
+            off = "not with --retier (D7 moves experts by its own policy)";
+#endif
+        if (off != nullptr) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SHARE=%s: %s\n", hot_env, off);
+            return 2;
+        }
+    }
+    auto hot_share_plan = [&](auto primary_cost, uint64_t primary_cap, int64_t primary_slots) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const uint64_t hfree = (uint64_t) (seabraid_helper_free_gib * 1073741824.0);
+        const bool h_auto = o.expert_cache_remote_auto[0];
+        const uint64_t hcap = !h_auto ? UINT64_MAX : hfree > (512ull << 20) ? hfree - (512ull << 20) : 0;
+        auto helper_cost = [&](int32_t l) -> uint64_t {
+            return lay.native ? (lay.blob_bytes(l) + 255) / 256 * 256 : (uint64_t) lay.max_blob;
+        };
+        double f = hot_f;
+        if (hot_auto) {
+            const double hc = h_auto ? (double) hcap : (double) o.expert_cache_remote[0] * (double) lay.max_blob;
+            const double pc = (double) primary_cap;
+            f = hc + pc > 0.0 ? hc / (hc + pc) : 0.0;
+        }
+        const auto sp = strata::program::hot_share_split(profile, g.n_layers, g.n_expert, f, primary_cost,
+                                                         primary_cap, primary_slots, helper_cost, hcap,
+                                                         (int64_t) o.expert_cache_remote[0]);
+        hot_order = sp.order;
+        hot_primary = sp.n_primary;
+        hot_helper = sp.n_helper;
+        std::fprintf(stderr, "seabraid: hot-share %.3f%s: primary %lld experts (%.2f GiB), helper %lld (%.2f GiB)\n",
+                     f, hot_auto ? " (auto)" : "", (long long) hot_primary,
+                     (double) sp.primary_bytes / 1073741824.0, (long long) hot_helper,
+                     (double) sp.helper_bytes / 1073741824.0);
+    };
     if (!o.expert_profile_save.empty()) {
         const strata::core::ExpertHeatBootstrapResult boot = strata::core::bootstrap_expert_profile_heat(
             o.expert_profile_save, o.expert_profile, profile_loaded, g.n_layers, g.n_expert);
@@ -10045,9 +10111,14 @@ int main(int argc, char** argv) {
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
-        for (const auto& pr : profile) {
+        if (hot_asked)
+            hot_share_plan([&](int32_t l) -> uint64_t {
+                return (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
+            }, cap, INT64_MAX);
+        for (const auto& pr : hot_asked ? hot_order : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
+            if (hot_asked && (int64_t) sized_slots.size() >= hot_primary) break;
             used += b;
             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
         }
@@ -10093,6 +10164,10 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+    }
+    if (hot_asked && hot_primary < 0) {   // uniform slots (not a native pack): o.expert_cache slots of the largest blob
+        const uint64_t mb = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+        hot_share_plan([mb](int32_t) -> uint64_t { return mb; }, (uint64_t) o.expert_cache * mb, (int64_t) o.expert_cache);
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // LEND (kfd_quiet.hpp), integrated gfx11 under Linux: the prompt path keeps its own buffers instead of lending cache slots, the
@@ -10387,21 +10462,25 @@ int main(int argc, char** argv) {
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
-    if (!profile.empty() && srcp != nullptr) {
+    // SEABRAID_STRATA_HOT_SHARE: the primary's share of the interleave (its picks first, then the helper's, which it never
+    // reaches: its slots were sized to its picks).  Unset: the profile, as before.
+    const std::vector<std::pair<int32_t, int32_t>>& fill_order = hot_order.empty() ? profile : hot_order;
+    if (!fill_order.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
         const bool per_layer = xcache.per_layer_admission();
-        const int64_t want = per_layer ? (int64_t) profile.size()
-                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+        const int64_t want = per_layer ? (int64_t) fill_order.size()
+                                       : std::min<int64_t>(hot_primary >= 0 ? hot_primary : (int64_t) fill_order.size(),
+                                                           xcache.slots());   // (hot share: never into the helper's picks)
         // #286: an unbuffered file tier reads the pairs in batches of 64, the next batch while this one is copied
         std::future<void> ahead;
-        auto read_batch = [&](int64_t at) { src.prefetch_pairs(profile.data() + at, std::min<int64_t>(64, want - at)); };
+        auto read_batch = [&](int64_t at) { src.prefetch_pairs(fill_order.data() + at, std::min<int64_t>(64, want - at)); };
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
         if (!per_layer && srcp == &src && !src.unbuffered()) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : std::max(0, std::atoi(v));
-            if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
+            if (fill_ahead > 0 && !src.advise_pairs(fill_order.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
@@ -10409,7 +10488,7 @@ int main(int argc, char** argv) {
         uint64_t fill_bytes = 0;
         if (nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the converted layers' pairs go through the 4-bit fill instead
             int64_t conv = 0;
-            for (int64_t i = 0; i < want; ++i) conv += nib::layer(profile[(size_t) i].first).on ? 1 : 0;
+            for (int64_t i = 0; i < want; ++i) conv += nib::layer(fill_order[(size_t) i].first).on ? 1 : 0;
             if (conv > 0 && !nib_x.begin(xcache, conv, err)) {
                 std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: %s\n", err.c_str());
                 return 1;
@@ -10421,22 +10500,22 @@ int main(int argc, char** argv) {
                 else read_batch(i);
                 if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
             }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(fill_order.data() + i + fill_ahead, 1);
+            const int32_t slot = xcache.admit(fill_order[(size_t) i].first, fill_order[(size_t) i].second);
             if (slot == strata::core::kNotResident) {
                 if (per_layer) continue;
                 break;
             }
-            const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
-            const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
-            if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
+            const uint8_t* b = srcp->blob_stable(fill_order[(size_t) i].first, fill_order[(size_t) i].second);
+            const bool nib_pair = nib_x.active() && nib::layer(fill_order[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
+            if (b == nullptr || !(nib_pair ? nib_x.add(fill_order[(size_t) i].first, fill_order[(size_t) i].second, slot, b, err)
                                            : xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
+                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fill_order[(size_t) i].first)))) {
                 std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(fill_order[(size_t) i].first);
             ++prefilled;
         }
         if (nib_x.active() && !nib_x.finish(err)) {
@@ -10448,10 +10527,10 @@ int main(int argc, char** argv) {
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
         // (STRATA_EXPERT_NIBBLE: a converted slot holds 4-bit codes, not the blob's bytes - the 4-bit check below is its check)
-        if (prefilled > 0 && !nib::layer(profile[0].first).on &&
-            !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                srcp->blob_stable(profile[0].first, profile[0].second), err,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
+        if (prefilled > 0 && !nib::layer(fill_order[0].first).on &&
+            !xcache.verify_slot(xcache.slot_of(fill_order[0].first, fill_order[0].second),
+                                srcp->blob_stable(fill_order[0].first, fill_order[0].second), err,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fill_order[0].first))) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -10459,8 +10538,8 @@ int main(int argc, char** argv) {
             // STRATA_EXPERT_NIBBLE: the hottest converted pair read back (its hash, its down rows); every item and every
             // rebuilt GGUF block of every converted slot was already checked on the device
             size_t c = 0;
-            while (c < (size_t) want && !nib::layer(profile[c].first).on) ++c;
-            if (!nib_x.check(profile[c].first, profile[c].second, srcp->blob_stable(profile[c].first, profile[c].second),
+            while (c < (size_t) want && !nib::layer(fill_order[c].first).on) ++c;
+            if (!nib_x.check(fill_order[c].first, fill_order[c].second, srcp->blob_stable(fill_order[c].first, fill_order[c].second),
                              err)) {
                 std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
                 return 1;
@@ -10470,7 +10549,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %lld slots of %zu layers transcoded to 4-bit "
                                  "codes (%.2f s; every item round-tripped, every slot's GGUF blocks rebuilt and compared, "
                                  "slot hashes recorded); layer %d expert %d read back\n", (long long) nib_x.n, ls.size(),
-                         nib_x.seconds, (int) profile[c].first, (int) profile[c].second);
+                         nib_x.seconds, (int) fill_order[c].first, (int) fill_order[c].second);
         }
         mem_mark("the profile fill");
         std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
@@ -10838,6 +10917,29 @@ int main(int argc, char** argv) {
                                  "results return through pinned host rows\n", remote_dev[r],
                          (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
         }
+        if (hot_primary >= 0) {   // SEABRAID_STRATA_HOT_SHARE: what really landed, and the two caches checked disjoint
+            const strata::core::RemoteExperts& hre = remote_experts[0];
+            int64_t both = 0, p_all = 0, p_top = 0, h_top = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const bool in_p = xcache.slot_of(l, (int32_t) e) >= 0;
+                    p_all += in_p ? 1 : 0;
+                    both += (in_p && hre.holds(l, (int32_t) e)) ? 1 : 0;
+                }
+            const size_t top = std::min<size_t>(profile.size(), 2000);   // the hottest ranks: who holds them
+            for (size_t i = 0; i < top; ++i) {
+                p_top += xcache.slot_of(profile[i].first, profile[i].second) >= 0 ? 1 : 0;
+                h_top += hre.holds(profile[i].first, profile[i].second) ? 1 : 0;
+            }
+            std::fprintf(stderr, "seabraid: hot-share: primary holds %lld (planned %lld), helper %lld (planned %lld); "
+                                 "of the %zu hottest ranks the primary holds %lld, the helper %lld; %lld held by both\n",
+                         (long long) p_all, (long long) hot_primary, (long long) hre.resident(),
+                         (long long) hot_helper, top, (long long) p_top, (long long) h_top, (long long) both);
+            if (both != 0) {
+                std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SHARE: %lld experts are in both caches\n", (long long) both);
+                return 1;
+            }
+        }
     }
 
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
@@ -10868,7 +10970,13 @@ int main(int argc, char** argv) {
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
-    const bool disjoint_adapt = [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
+    // SEABRAID_STRATA_HOT_SHARE forces it on: the helper then holds hot experts, which the adaptive tier would otherwise promote
+    // into the primary (a copy in both caches, and the split undone one swap at a time).
+    const bool disjoint_adapt = hot_primary >= 0 ||
+        [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
+    if (hot_primary >= 0)
+        std::fprintf(stderr, "seabraid: hot-share: the adaptive tiers keep the helper's experts out of the primary "
+                             "(STRATA_DISJOINT_ADAPT on)\n");
     auto helper_holds = [&](int64_t l, int32_t e) -> bool {
         if (!disjoint_adapt) return false;
         for (int r = 0; r < drive.d.remote_count; ++r)

@@ -525,6 +525,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(stage_reserve_test PRIVATE include)
   add_test(NAME stage_reserve_test COMMAND stage_reserve_test)
 
+  # SEABRAID_STRATA_HOT_SHARE: the f-paced interleave of the expert ranking between the primary and the helper (header-only;
+  # re-enacts the primary's sized-slot loop and seabraid_open's walk, checks them disjoint and on plan)
+  add_executable(seabraid_hot_share_test tests/program/seabraid_hot_share_test.cpp)
+  target_include_directories(seabraid_hot_share_test PRIVATE include)
+  add_test(NAME seabraid_hot_share_test COMMAND seabraid_hot_share_test)
+
   # the layer split's spill walk (header-only arithmetic: who is short, which step comes next)
   add_executable(split_walk_test tests/program/split_walk_test.cpp)
   target_include_directories(split_walk_test PRIVATE include)
