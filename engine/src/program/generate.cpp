@@ -209,6 +209,9 @@
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
 #endif
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 #include <cuda_runtime.h>
@@ -3919,6 +3922,11 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+#if defined(__linux__)
+    // SEABRAID_STRATA_PTRACER=1 (diagnostic): let any process of this user attach a debugger (Yama ptrace_scope 1 otherwise
+    // allows only the parent), so a stall's thread stacks can be read while the engine is still alive
+    if (const char* pt = std::getenv("SEABRAID_STRATA_PTRACER"); pt != nullptr && pt[0] == '1') (void) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -5316,6 +5324,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
+    // seabraid: with SEABRAID_STRATA_SHM set, the first helper tier (--expert-cache-device1) is a helper PROCESS of another GPU
+    // vendor reached over shared memory (src/seabraid/helper.cpp), not a GPU this process can see.
+    if (std::getenv("SEABRAID_STRATA_SHM") != nullptr && o.expert_cache_remote[0] > 0) {
+        remote_dev[0] = seabraid::kDeviceBase;
+        std::fprintf(stderr, "strata generate: seabraid: helper tier 1 is the process on %s\n", std::getenv("SEABRAID_STRATA_SHM"));
+    }
 #if defined(STRATA_USE_HIP)
     {
         // every GPU this run uses must be an architecture the binary has code for (a gfx1100 build on a gfx1201
@@ -5325,6 +5339,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < 3; ++r)
             if (o.expert_cache_remote[(size_t) r] > 0) used.push_back(remote_dev[r]);
         for (const int d : used) {
+            if (d >= seabraid::kDeviceBase) continue;   // seabraid helper process: not a GPU of this process
             if (const std::string why = strata::core::gpu_arch_problem(d); !why.empty()) {
                 std::fprintf(stderr, "strata generate: %s\n", why.c_str());
                 return 1;
@@ -12603,8 +12618,13 @@ int main(int argc, char** argv) {
                     if (st->cache.slot_of(l, e) >= 0) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
         // A helper GPU's experts are left out of the RAM copy as a stage's are - the RAM
         // that duplication would take goes to colder experts instead.
+        // seabraid: a helper PROCESS cannot hand its blobs back to this engine's prompt path or PCIe share, so leaving
+        // them out of the RAM copy sends every such read to the drive (measured: 31.7 GB read in one 1.2K-token request,
+        // then a verify timeout).  Its experts stay in the RAM copy unless SEABRAID_STRATA_EXCLUDE_HELPER_RAM=1.
+        static const bool bl_exclude = [] { const char* v = std::getenv("SEABRAID_STRATA_EXCLUDE_HELPER_RAM"); return v && v[0] == '1'; }();
         for (int r = 0; r < 3; ++r) {
             if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+            if (remote_experts[(size_t) r].seabraid() && !bl_exclude) continue;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (remote_experts[(size_t) r].holds(l, (int32_t) e)) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
@@ -20705,8 +20725,12 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HYBRID)
             std::array<int64_t, 3> pinned_before{};
 #endif
+            std::array<uint64_t, 3> svc_n_before{};
+            std::array<double, 3> svc_ms_before{}, svc_begin_before{};
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             {
+                remote_experts[(size_t) r].helper_service(svc_n_before[(size_t) r], svc_ms_before[(size_t) r],
+                                                          svc_begin_before[(size_t) r]);
                 remote_before[(size_t) r] = remote_experts[(size_t) r].computed();
                 launches_before[(size_t) r] = remote_experts[(size_t) r].launched_layers();
                 compact_before[(size_t) r] = remote_experts[(size_t) r].returned_bytes();
@@ -26323,6 +26347,17 @@ int main(int argc, char** argv) {
                                  remote_dev[r], (long long) pin_rows);
             }
 #endif
+            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].seabraid()) {
+                uint64_t sn = 0; double sms = 0, sbeg = 0;
+                remote_experts[(size_t) r].helper_service(sn, sms, sbeg);
+                const uint64_t dn = sn - svc_n_before[(size_t) r];
+                if (dn > 0)
+                    std::fprintf(stderr, "strata serve: seabraid helper: %llu layer requests, %.1f us each on average in the "
+                                         "helper (%.1f us staging+launching, %.1f us waiting for its GPU)\n",
+                                 (unsigned long long) dn, 1000.0 * (sms - svc_ms_before[(size_t) r]) / (double) dn,
+                                 1000.0 * (sbeg - svc_begin_before[(size_t) r]) / (double) dn,
+                                 1000.0 * ((sms - svc_ms_before[(size_t) r]) - (sbeg - svc_begin_before[(size_t) r])) / (double) dn);
+            }
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "

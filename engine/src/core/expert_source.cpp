@@ -5883,7 +5883,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int draft_tail_rank = draft_tail_skip_rank();
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
-        if ((tail_rank > 0 || batch_tail_rank > 0 || draft_tail_rank > 0) && d.peer == nullptr && d.remote_count == 0) {
+        bool seabraid_helper = false;
+        for (int r = 0; r < d.remote_count; ++r) seabraid_helper = seabraid_helper || d.remote[r]->seabraid();
+        if ((tail_rank > 0 || batch_tail_rank > 0 || draft_tail_rank > 0) && d.peer == nullptr &&
+            (d.remote_count == 0 || seabraid_helper)) {
             for (int q = 0; q < nd; ++q) {
                 const int64_t i0 = distinct[q];
                 const int32_t e = lid[i0];
@@ -5892,6 +5895,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                            tail_rank, batch_tail_rank, draft_tail_rank))
                     continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
+                if (helper_holds(e)) continue;                                                       // a helper's expert
                 skip_d[q] = true;
                 any_tail_skip = true;
                 --nmiss;

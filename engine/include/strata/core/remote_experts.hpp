@@ -2,12 +2,16 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/seabraid/channel.hpp"
 
 #include <cuda_runtime.h>
+
+#include <memory>
 
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,8 +48,15 @@ public:
                int64_t k, const int32_t* kind, const int32_t* primary_res,
                std::string& err);
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
-    /// This helper's cache holds (layer, expert).
-    bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
+    /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
+    bool holds(int64_t layer, int32_t expert) const {
+        if (bl_) return layer >= 0 && expert >= 0 && expert < n_expert_ &&
+                        (size_t) layer * (size_t) n_expert_ + (size_t) expert < bl_held_.size() &&
+                        bl_held_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != 0;
+        return cache_.slot_of(layer, expert) >= 0;
+    }
+    /// seabraid: this tier is served by a helper process of another GPU vendor over shared memory.
+    bool seabraid() const { return bl_ != nullptr; }
 #if defined(STRATA_HYBRID)
     /// Cache membership, or a pinned row this HIP device can read. Decode uses this
     /// so the CPU and PCIe path leave the row. holds() stays the cache.
@@ -53,10 +64,10 @@ public:
 #endif
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
-    int64_t resident() const { return cache_.resident(); }
+    int64_t resident() const { return bl_ ? bl_resident_ : cache_.resident(); }
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
-    double gib() const { return cache_.gib(); }
+    double gib() const { return bl_ ? bl_gib_ : cache_.gib(); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
@@ -67,7 +78,15 @@ public:
     void use_pinned(const FileExpertSource* src) { pinned_src_ = src; }
     int64_t pinned_rows() const { return pinned_rows_; }
 #endif
-
+    /// seabraid only: the helper's own cumulative service (requests, ms total, ms in its begin()); zeros otherwise
+    void helper_service(uint64_t& n, double& ms, double& ms_begin) const {
+        n = 0; ms = ms_begin = 0;
+        if (!bl_) return;
+        const auto* h = bl_->header();
+        n = h->svc_n.load(std::memory_order_relaxed);
+        ms = (double) h->svc_ns.load(std::memory_order_relaxed) / 1e6;
+        ms_begin = (double) h->svc_begin_ns.load(std::memory_order_relaxed) / 1e6;
+    }
     /// STRATA_PREFILL_HELPER_SOURCE (opt-in): copy up to `n` cached blobs into the host buffers `dst[i]`
     /// on this helper's own stream and wait.  `hit[i]` is set where this helper held (layer, expert); the
     /// bytes are the ones open() filled from the same source, so the prompt path gets identical bytes.
@@ -77,8 +96,70 @@ public:
     bool copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n,
                            uint8_t* hit, std::string& err);
 
+    // ---- v4 live re-tiering (D7).  HELPER SIDE ONLY: this is the process that OWNS the cache, not the main
+    // engine, which drives these over the channel.
+    //
+    // Queue one op.  This does NOT publish the residency change and does NOT synchronise.  The caller applies
+    // a batch, calls `tier_sync()` ONCE, and only then acks the channel round.  That ordering is the point:
+    // the ack is a CPU release-store and says nothing about an outstanding device copy, so a main engine that
+    // saw the ack early could route to an expert whose bytes are still in flight.  The sequence mirrors the
+    // one already proven in remote_expert_opt.cu on this same tier type -- queue the fills, tell the source
+    // each blob is in async use (#1237, or it may free the host buffer mid-DMA), one stream sync for the
+    // batch, then publish.
+    //
+    //   kTierLoad - admit (layer_new, expert_new) into UNCLAIMED capacity and queue its blob.  Fails when the
+    //               cache is full: ExpertCache never evicts, so there is no slot to take.
+    //   kTierSwap - queue expert_new's blob into the slot held by (layer_old, expert_old).
+    //
+    // Swaps are size-checked against the DESTINATION SLOT, never the cache's largest.  With `open_sized`
+    // each slot is the blob size of the layer that claimed it, so a bigger layer's expert written into a
+    // smaller layer's slot overruns the next slot's weights -- silent corruption, not a fault.  That is also
+    // why replace() is same-layer, and why cross-layer is refused here.
+    bool tier_apply(const seabraid::TierWireOp& op, ExpertSource& source, std::string& err);
+    /// Drain the queued fills, then publish the residency changes.  Once per round, before the ack.
+    bool tier_sync(std::string& err);
+
+    // ---- v4 live re-tiering (D7).  MAIN SIDE: the engine drives a batch of tier ops at the helper and does
+    // not let a layer request cross them.
+    //
+    // The fence is the whole feature.  A layer request names an expert by (layer, expert) and the helper
+    // answers from whatever its slot holds NOW, so a request that overlaps a swap can be answered out of a
+    // slot that is between two experts.  Nothing in the wire protocol detects that: the reply is well-formed
+    // and numerically wrong.  So the ops are applied with NO request outstanding and none admitted until the
+    // helper has acked, the local residency view has been refreshed, and the epoch has moved.
+    //
+    // ENGINE THREAD ONLY.  `bl_pending_` is a plain bool with no synchronisation, and this reads and clears
+    // it; the assert is there because a comment saying so has no way to fail.
+    //
+    // `claimed` is the same array that was handed to `seabraid_open`.  It is updated in place, because the
+    // adaptive layer decides what the PRIMARY may hold from it and was written when the helper plan was
+    // static -- leaving it stale would let both cards claim the same expert after the first swap.  Passing
+    // the caller's own array keeps one owner for that state instead of caching a second copy here.
+    bool seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, uint8_t* res,
+                        std::vector<uint8_t>* claimed, std::string& err);
+
 private:
     friend class RemoteExpertOpt;
+    // seabraid (device >= seabraid::kDeviceBase): the helper process's channel, what it holds, and a pending request
+    bool seabraid_open(int slots, int64_t layers, int64_t experts,
+                      const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
+                      std::vector<uint8_t>& claimed, std::string& err, bool auto_size);
+    bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+                       const int32_t* kind, const int32_t* primary_res, std::string& err);
+    bool seabraid_helper_finish(float* out, std::string& err);
+    std::unique_ptr<seabraid::Channel> bl_;
+    std::vector<uint8_t> bl_held_;
+    /// Swaps whose replace() is waiting on tier_sync().  Residency must not move until the copy
+    /// lands, or a lookup in between reads the slot while it still holds the old expert's bytes.
+    std::vector<seabraid::TierWireOp> tier_queued_;
+    uint64_t bl_tier_seq_ = 0;             ///< the tier round this engine last published
+    bool bl_fenced_ = false;               ///< inside seabraid_retier: no layer request may be published
+    std::thread::id bl_thread_{};          ///< the engine thread, captured when the channel opened
+    int64_t bl_resident_ = 0;
+    double bl_gib_ = 0;
+    bool bl_pending_ = false;
+    uint64_t bl_seq_ = 0;
+    uint64_t bl_blob_seq_ = 0;
     RemoteExpertOpt* remote_opt_ = nullptr;
     int device_ = -1;
     int64_t n_expert_ = 0;
