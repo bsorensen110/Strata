@@ -753,6 +753,19 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
         }
     }
 
+    // (4b) The bitmap just adopted must show what the round reported applied.  If it does not, the helper's held[]
+    // is stale and this engine is now routing experts to slots that no longer hold them -- say so loudly.
+    if (cells > 0 && bl_held_.size() == cells) {
+        uint8_t rr[seabraid::kTierMaxOps];
+        for (int32_t i = 0; i < n; ++i) rr[i] = i < got ? hd->tier_res[i] : (uint8_t) seabraid::kTierPending;
+        std::string why2;
+        if (!seabraid::tier_residency_consistent(bl_held_.data(), (int64_t) layers_present_.size(), n_expert_, ops, rr, n, why2)) {
+            bl_->bump_epoch();
+            err = "seabraid retier: helper residency is STALE after an applied round (" + why2 + ")";
+            return false;
+        }
+    }
+
     // (5) Only now move the epoch.  It advertises a placement this engine has already adopted, so a request
     // published after it cannot be describing the old one.
     bl_->bump_epoch();
