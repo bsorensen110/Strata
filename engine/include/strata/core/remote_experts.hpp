@@ -154,6 +154,15 @@ public:
     /// reads them back before it acks, so "from RAM / the pack to a card" is literally true.  `op` is a kTierSwap (or
     /// kTierSwapBlob) shape; same fence, same residency adoption, same fail-closed rules as seabraid_retier.  ENGINE THREAD ONLY.
     bool seabraid_retier_blob(const seabraid::TierWireOp& op, const uint8_t* bytes, size_t n, uint8_t& res, std::string& err);
+    /// seabraid_retier_blob for a swap whose new bytes the HELPER reads itself from the model file (wire v9 kTierSwapFile): the
+    /// FileRef (up to 3 extents + the manifest's XXH3-64 of the blob) goes through channel blob slot 0 and nothing else crosses.
+    /// `file_size[0..file_count)` are the sizes of the files MAIN believes the helper opened (the manifest's), so main refuses a
+    /// ref the helper would refuse (file_ref_valid, the one shared validation) before it submits.  A refused ref, or a helper
+    /// that announced file_io == 0, returns false with `res` untouched and nothing sent.  Otherwise `res` is the helper's result:
+    /// kTierApplied, kTierRejected (bytes are the way), kTierBadSum (the helper read other bytes than the manifest: stop using
+    /// file moves for it) or kTierFailed (closes the card, as for seabraid_retier_blob).  ENGINE THREAD ONLY.
+    bool seabraid_retier_file(const seabraid::TierWireOp& op, const seabraid::FileRef& ref, const uint64_t* file_size,
+                             int32_t file_count, uint8_t& res, std::string& err);
 
     // ---- D4 (STRATA_PREFILL_REMOTE_COMPUTE): while a prompt is read, the expert process computes the experts it holds
     // (remote_prefill.cpp).  CARD 1 SIDE (a seabraid tier):

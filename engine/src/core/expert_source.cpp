@@ -1169,15 +1169,26 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
             const uint64_t per = role_bytes_[i];
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
             const size_t f = (size_t) role_file_[i];
-            out[r] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at};
+            out[r] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at, f};
             at += per;
         }
         return 3;
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return 0;
-    out[0] = {b, layer_blob_bytes_[(size_t) layer], io_fds_.empty() ? -1 : io_fds_[0], (uint64_t) (b - base_), 0};
+    out[0] = {b, layer_blob_bytes_[(size_t) layer], io_fds_.empty() ? -1 : io_fds_[0], (uint64_t) (b - base_), 0, 0};
     return 1;
+}
+
+bool FileExpertSource::file_extents(int64_t layer, int64_t expert, FileExtent out[3], int& n) const {
+    n = 0;
+    Span sp[3];
+    const int ns = out != nullptr ? spans(layer, expert, sp) : 0;
+    for (int i = 0; i < ns; ++i)   // refuse the whole blob if any piece cannot be named (a FileExtent length is 32 bits)
+        if (sp[i].n == 0 || sp[i].n > 0xFFFFFFFFull || sp[i].file >= paths_.size()) return false;
+    for (int i = 0; i < ns; ++i) out[i] = {(uint32_t) sp[i].file, (uint32_t) sp[i].n, sp[i].off};
+    n = ns;
+    return ns > 0;
 }
 
 uint64_t FileExpertSource::cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact) const {
