@@ -343,6 +343,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err,
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
+    // Drafts never change the output (the target verifies every token), so this trades acceptance for drafter time.
+    if (const char* w = std::getenv("STRATA_DF2_WINDOW"); w != nullptr && w[0] != '\0') {
+        const int v = std::atoi(w);
+        if (v >= 16 && v < window_) {
+            std::fprintf(stderr, "strata dflash2: STRATA_DF2_WINDOW=%d: the drafter attends the last %d context rows (pack: %d)\n", v, v, window_);
+            window_ = v;
+        }
+    }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
