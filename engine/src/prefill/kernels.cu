@@ -3526,6 +3526,37 @@ __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const in
     }
     bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
 }
+// D4 diagnostic (STRATA_D4_CHECK): token t's weighted sum of the Dm rows at or after `from` (the handed-over picks' rows), in the
+// combine's own order (k ascending, fmaf from 0) - the f32 product the expert process's fp16 sums are judged against.
+__global__ void d4_ref_sum_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot, const float* __restrict__ w,
+                                  int64_t from, float* __restrict__ out, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {
+        const int32_t r = slot[t * KU + k];
+        if (r >= from) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
+    }
+    out[i] = s;
+}
+// D4 on a fused layer: the grouping saw the ids with the handed-over picks masked to -1, so those picks got no row; their slot
+// becomes `sentinel` (>= the combine's rows_local), which the combine reads as "the expert card's sum", never as a Dm row.
+__global__ void d4_mark_remote_kernel(int32_t* __restrict__ slot, const int32_t* __restrict__ ids_local, int64_t n, int32_t sentinel) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && ids_local[i] < 0) slot[i] = sentinel;
+}
+// D4 failure path on a fused layer: the picks card 1 computed itself sit in the Dm rows `rslot` names; point their slots there.
+__global__ void d4_apply_remote_kernel(int32_t* __restrict__ slot, const int32_t* __restrict__ rslot, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && rslot[i] >= 0) slot[i] = rslot[i];
+}
+// D4 diagnostic: the combine's exact fp16 decode expression, run on its own so a wrong decode on this device shows up
+__global__ void d4_decode_kernel(const uint16_t* __restrict__ p, float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(__ushort_as_half(p[i]));
+}
 __global__ void peer_gather_add_kernel(float* __restrict__ sum, const float* __restrict__ rows, int64_t r0,
                                        const float* __restrict__ wk, const int32_t* __restrict__ pair,
                                        const int32_t* __restrict__ tok, const int32_t* __restrict__ start,
@@ -3560,6 +3591,22 @@ void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, co
     moe_combine_peer16_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer16,
                                                                                       rows_local, bo, T);
     check("moe_combine_peer16");
+}
+void d4_ref_sum(const float* Dm, const int32_t* slot, const float* w, int64_t from, float* out, int64_t T, void* stream) {
+    d4_ref_sum_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, from, out, T);
+    check("d4_ref_sum");
+}
+void d4_mark_remote(int32_t* slot, const int32_t* ids_local, int64_t n, int32_t sentinel, void* stream) {
+    d4_mark_remote_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(slot, ids_local, n, sentinel);
+    check("d4_mark_remote");
+}
+void d4_apply_remote(int32_t* slot, const int32_t* rslot, int64_t n, void* stream) {
+    d4_apply_remote_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(slot, rslot, n);
+    check("d4_apply_remote");
+}
+void d4_decode_f16(const uint16_t* p, float* out, int64_t n, void* stream) {
+    d4_decode_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(p, out, n);
+    check("d4_decode_f16");
 }
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream) {

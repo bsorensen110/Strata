@@ -13172,6 +13172,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
+        // D4 (STRATA_PREFILL_REMOTE_COMPUTE=1: per-chunk model, =2: every eligible chunk): the seabraid expert process computes
+        // the experts it holds while a prompt is read (core/remote_prefill.cpp, prefill.cpp).  A hook only; unset: nothing
+        // here runs.  Open-time mismatch (no region, another width or format) stops the engine with both sides' values.
+        strata::core::RemoteExperts* d4_remote = nullptr;
+        if (const char* dv = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE"); dv != nullptr && std::atoi(dv) != 0) {
+            for (strata::core::RemoteExperts* r : prefill_helpers)
+                if (r->seabraid()) d4_remote = r;
+            std::string d4err;
+            if (d4_remote == nullptr || srcp == nullptr || multi_gpu || !stages.empty() || o.batch > 0)
+                d4err = "needs a seabraid expert process, an expert source and a serial single-GPU prompt path";
+            else
+                (void) d4_remote->prefill_open(K, d4err);
+            if (!d4err.empty()) {
+                std::fprintf(stderr, "strata serve: STRATA_PREFILL_REMOTE_COMPUTE: %s\n", d4err.c_str());
+                return 2;
+            }
+        }
         strata::prefill::Prefill sp;
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
@@ -13876,6 +13893,7 @@ int main(int argc, char** argv) {
             }
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
             if (share_pool) sp.set_cpu_pool(&pool);
+            sp.set_remote_compute(d4_remote, srcp);
             int cur_dev = 0;
             if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void) cudaGetLastError(); cur_dev = 0; }   // the device this path is about to run on (dev -1: the current one)
             const bool room_here = mtp_room_slots > 0 && mtp.device() == cur_dev;

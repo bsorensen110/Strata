@@ -319,7 +319,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/ownership_map.cpp src/core/ownership_rungs.cpp
-    src/core/remote_expert_opt.cu
+    src/core/remote_expert_opt.cu src/core/remote_prefill.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
@@ -396,6 +396,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(remote_experts_seabraid_opt_test PRIVATE strata_engine)
     add_test(NAME remote_experts_seabraid_opt_test COMMAND remote_experts_seabraid_opt_test)
     set_tests_properties(remote_experts_seabraid_opt_test PROPERTIES TIMEOUT 60)
+    # D4: card 1's real prefill request path (RemoteExperts::prefill_*) against an in-process expert process running the real
+    # serve_prefill with CPU experts, on a real shm channel: remote sums + card 1's own picks == card 1 computing them all,
+    # the region sized by tokens, the failure contract, the cost model.  CPU only.
+    add_executable(remote_prefill_test tests/core/remote_prefill_test.cpp)
+    target_link_libraries(remote_prefill_test PRIVATE strata_engine)
+    add_test(NAME remote_prefill_test COMMAND remote_prefill_test)
+    set_tests_properties(remote_prefill_test PROPERTIES TIMEOUT 120)
+    # D4's host-side layer plan (include/strata/prefill/d4_plan.hpp): D4 never changes card 1's own expert path; the split of a
+    # layer's picks.  CPU only.
+    add_executable(d4_plan_test tests/prefill/d4_plan_test.cpp)
+    target_include_directories(d4_plan_test PRIVATE include)
+    add_test(NAME d4_plan_test COMMAND d4_plan_test)
+    set_tests_properties(d4_plan_test PROPERTIES TIMEOUT 60)
   endif()
   # STRATA_ROUTE_HIST: the per-request routed-pair histogram.  The same binary twice: env set (counts and file) / unset (inert).
   add_executable(route_hist_test tests/core/route_hist_test.cpp)
@@ -539,7 +552,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp src/prefill/d4_check.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)

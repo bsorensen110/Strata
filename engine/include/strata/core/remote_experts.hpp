@@ -3,6 +3,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/seabraid/channel.hpp"
+#include "strata/core/remote_prefill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -146,6 +147,29 @@ public:
     bool seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, uint8_t* res,
                         std::vector<uint8_t>* claimed, std::string& err);
 
+    // ---- D4 (STRATA_PREFILL_REMOTE_COMPUTE): while a prompt is read, the expert process computes the experts it holds
+    // (remote_prefill.cpp).  CARD 1 SIDE (a seabraid tier):
+    /// Checks the expert process offers a prefill region this engine can use (fp16 rows, `k` picks per token) and sets the
+    /// cost model's rates.  False with an error naming both sides' values; the caller then reads prompts as before.
+    bool prefill_open(int64_t k, std::string& err);
+    bool prefill_usable() const { return bl_ != nullptr && pf_open_ && !pf_dead_; }
+    /// The per-chunk choice (byte/time model, remote_prefill.hpp), logged once per prompt.  Never compute when unusable.
+    /// `row_bytes`: the row element size the chunk's layers will send (4 on a fused-path engine, else 2).
+    PrefillChoice prefill_choose(int64_t tokens, bool stream_all, int64_t layers, int64_t hidden, int64_t k, int row_bytes = 2);
+    /// Publishes this layer's request (its first token range).  `x16` T x H fp16, `w`/`ids` T x k, `remote_e[e]` the
+    /// experts handed over (the mask the caller's grouping used).  Host buffers must stay untouched until prefill_end.
+    bool prefill_begin(int64_t layer, const void* rows, int32_t row_bytes, const float* w, const int32_t* ids, int64_t n_tok,
+                       int64_t k, const uint8_t* remote_e, std::string& err);
+    /// Waits for the answer(s): T x H fp16 sums into `sums16` (a longer chunk is sent range by range).  False on a
+    /// timeout, a dead process, an error reply, a wrong echo or a non-finite sum - and the tier is then marked dead for
+    /// prompt reading (prefill_usable() false) so later chunks lend; the caller computes this layer's picks itself.
+    bool prefill_end(uint16_t* sums16, std::string& err);
+    // EXPERT PROCESS SIDE (a local cache): serve the request in `ch`'s prefill region on this card.
+    bool prefill_serve(const seabraid::Channel& ch, std::string& err);
+    /// Opaque: the serving buffers, defined in remote_prefill.cpp with their deleter (so ~RemoteExperts needs neither).
+    struct PrefillGpu;
+    struct PrefillGpuDel { void operator()(PrefillGpu* p) const; };
+
     /// D7 call site (seabraid/retier_loop.hpp) reads these at a window boundary to snapshot the helper's residency for
     /// the planner.  ENGINE THREAD ONLY: seabraid_retier rewrites bl_held_ on that thread, unsynchronised.
     /// What the helper holds as this engine last adopted it: n_layers * n_expert, layer-major, nonzero = held.
@@ -185,6 +209,21 @@ private:
     uint64_t bl_seq_ = 0;
     uint64_t bl_blob_seq_ = 0;
     RemoteExpertOpt* remote_opt_ = nullptr;
+    // D4 card 1 side: the request in flight (ranges of at most pf_tokens tokens) and the model's measured inputs
+    bool pf_open_ = false, pf_dead_ = false, pf_pending_ = false;
+    const void* pf_rows_ = nullptr;
+    int32_t pf_row_bytes_ = 2;
+    const float* pf_w_ = nullptr;
+    const int32_t* pf_ids_ = nullptr;
+    const uint8_t* pf_mask_ = nullptr;
+    int64_t pf_layer_ = 0, pf_ntok_ = 0, pf_k_ = 0, pf_t0_ = 0, pf_tn_ = 0, pf_asked_ = 0;
+    uint64_t pf_seq_ = 0;
+    double pf_share_ = -1, pf_rate_ = 0, pf_lend_Bps_ = 0, pf_wire_Bps_ = 0, pf_layer_s_ = 0;
+    int pf_mode_ = 0;                           ///< 1: the model decides per chunk; 2: compute every eligible chunk (arms)
+    int64_t pf_picks_ = 0, pf_slots_ = 0;       ///< measured share: picks asked / pick slots offered, all requests
+    bool pf_range(std::string& err);            ///< pack + publish the range starting at pf_t0_
+    // D4 expert process side: device buffers for serving (remote_prefill.cpp), made on the first request
+    std::unique_ptr<PrefillGpu, PrefillGpuDel> pf_gpu_;
     int device_ = -1;
     int64_t n_expert_ = 0;
     int32_t groups_ = 0;

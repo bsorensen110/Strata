@@ -134,6 +134,7 @@ void RemoteExperts::close() {
         bl_.reset();
         bl_held_.clear();
         bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
+        pf_open_ = pf_dead_ = pf_pending_ = false;   // D4: a reopened channel is checked again by prefill_open
         device_ = -1;
         original_row_.clear();
         layers_present_.clear();
@@ -144,6 +145,7 @@ void RemoteExperts::close() {
     if (scope.ok) {
         if (stream_) cudaStreamSynchronize(stream_);
         if (read_stream_) cudaStreamSynchronize(read_stream_);
+        pf_gpu_.reset();   // D4 serving buffers (this device's), before the cache they point into
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);

@@ -10,6 +10,15 @@ namespace strata::core {
 class RemoteExperts;
 class ExpertSource;
 
+/// D4 (prompt reading in the expert process): the chunk-scale form of the reduction this file owns ("sum of w * expert(x)
+/// per token").  out16[t] = fp16(sum over k with row_of[t, k] >= 0 of wt[t, k] * rows[row_of[t, k]], fmaf in k order from
+/// 0) for n_tok tokens; *bad is set to 1 (device int) when a sum is not finite in fp16.  seabraid::prefill_reduce_ref
+/// (prefill_wire.hpp) is the same arithmetic on the CPU, which the host test checks against card 1's own sum.
+void prefill_reduce_f16(const float* rows, const int32_t* row_of, const float* wt, int64_t n_tok, int64_t k,
+                        uint16_t* out16, int32_t* bad, void* stream);
+/// x[i] = f32 of the fp16 bits x16[i] (exact): the request's rows on the expert process's device.
+void prefill_f16_to_f32(const uint16_t* x16, float* x, int64_t n, void* stream);
+
 // Remote Expert Decode Optimization v1 on existing helper caches. One instance per serial engine.
 class RemoteExpertOpt {
 public:

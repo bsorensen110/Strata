@@ -43,6 +43,9 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
+#include "strata/core/remote_experts.hpp"   // D4 (set_remote_compute)
+#include "strata/prefill/d4_check.hpp"       // D4 diagnostic (STRATA_D4_CHECK)
+#include "strata/prefill/d4_plan.hpp"        // D4: the layer's split of picks, and "D4 never changes card 1's expert path"
 #include "strata/platform/aux_cpus.hpp"
 
 #include "strata/core/layout.hpp"
@@ -790,6 +793,8 @@ inline bool fused_ring() {
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
+    // (D4, STRATA_PREFILL_REMOTE_COMPUTE, does not appear here: it must not change card 1's own expert path or the layout that path
+    // sizes.  Its layers run on the fused kernels like any other layer of the chunk - see "D4 on a fused layer" below.)
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     // the Q2_0 pack: fused::enabled().  A native pack: native_supported() alone - it implies enabled() wherever the Q2_0
     // kernels exist, and on gfx12 (the native kernels only) enabled() is false while the native layers do run fused.
@@ -1729,6 +1734,46 @@ struct Prefill::Impl {
     // (nullptr: identity signs or not folded), resolved once in init so a prompt chunk reads a pointer
     std::vector<const float*> had_sx, had_sh;
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
+    // D4 (set_remote_compute): card 1's host ends of a request, sized by TOKENS on the first chunk that computes remotely:
+    // x16 / w are the D2H targets of mixed_h / w, sum16 is mapped so the combine reads the expert process's sums in place
+    // (as PeerPrefill's host_sum16).  `mask` is the layer's handed-over experts: the grouping AND the request read it.
+    struct D4Host {
+        uint8_t* rows = nullptr;             // pinned: the request's rows, fp16 (mixed_h) or f32 (mixed) as the expert process offers
+        uint16_t* sum16 = nullptr;
+        float* w = nullptr;
+        int32_t* ids = nullptr;              // pinned: the router's ids of the layer (the fused path has no host copy of its own)
+        int32_t *ids_dev = nullptr, *rslot_dev = nullptr;   // fused layer: the masked ids the grouping sees; the failure path's slots
+        D4Split split;                       // fused layer: this layer's plan (d4_plan.hpp)
+        size_t cap = 0;
+        std::vector<uint8_t> mask;
+        std::vector<char> ok_layer;          // layers it may apply to: MMQ host grouping, no NVFP4 tail (empty: not yet known)
+        core::Card1Rows fallback;            // the failure path's runner on this device
+        D4Check check;                       // STRATA_D4_CHECK: the per-layer comparison with this card's own product
+        bool grow(size_t tokens) {
+            if (tokens <= cap) return true;
+            release();
+            const bool ok = cudaHostAlloc((void**) &rows, tokens * N * 4, cudaHostAllocDefault) == cudaSuccess &&
+                            cudaHostAlloc((void**) &sum16, tokens * N * 2, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+                            cudaHostAlloc((void**) &w, tokens * K * 4, cudaHostAllocDefault) == cudaSuccess &&
+                            cudaHostAlloc((void**) &ids, tokens * K * 4, cudaHostAllocDefault) == cudaSuccess &&
+                            cudaMalloc((void**) &ids_dev, tokens * K * 4) == cudaSuccess &&
+                            cudaMalloc((void**) &rslot_dev, tokens * K * 4) == cudaSuccess;
+            if (ok) cap = tokens; else (void) cudaGetLastError();
+            return ok;
+        }
+        void release() {
+            for (void* p : {(void*) rows, (void*) sum16, (void*) w, (void*) ids}) if (p) cudaFreeHost(p);
+            for (void* p : {(void*) ids_dev, (void*) rslot_dev}) if (p) cudaFree(p);
+            rows = nullptr; sum16 = nullptr; w = nullptr; ids = nullptr; ids_dev = rslot_dev = nullptr; cap = 0;
+        }
+        // The request's rows, down from the device in the expert process's row type.  ONE place for the choice, so the two layer
+        // branches (fused and MMQ) cannot disagree about it.
+        void fetch_rows(const float* mixed, const uint16_t* mixed_h, size_t T, size_t N, int row_bytes, cudaStream_t s) {
+            if (row_bytes == 4) cudaMemcpyAsync(rows, mixed, T * N * 4, cudaMemcpyDeviceToHost, s);
+            else cudaMemcpyAsync(rows, mixed_h, T * N * 2, cudaMemcpyDeviceToHost, s);
+        }
+        ~D4Host() { release(); }
+    } d4;
     // layer split: the next stage's GPU as a stream-only peer (set_stage_helper); its buffers are that stage's own
     // prompt buffers, bound per prompt, and it takes the place of `pp` for a run it helps
     std::unique_ptr<PeerPrefill> help_pp;
@@ -4776,13 +4821,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
         const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        // D4: compute or lend, decided HERE, per chunk, because the streamed walk below plans (and starts issuing) every
+        // layer's copies before any layer is routed - an expert handed to the expert process must never enter that plan.
+        // The choice is RemoteExperts' byte/time model (remote_prefill.hpp).  Only on a single-stage path without a peer.
+        bool d4 = false;
+        if (rc_ != nullptr && !m.pp && next_ == nullptr && stage_lb_ == 0 && helper_ == nullptr && m.src != nullptr &&
+            rc_files_ != nullptr && lay0.native && stream_all && m.fused_bufs && m.cache && m.host_res &&
+            !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild)) {
+            m.d4.ok_layer.assign((size_t) g.n_layers, 0);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const auto& f = lay0.fmt[(size_t) l];
+                const bool fp4 = f.gu_type == (int) strata::quant::Type::NVFP4 &&
+                                 f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
+                const bool fp8 = fp8_mxf_tc::wanted(f.gu_type, f.d_type);
+                m.d4.ok_layer[(size_t) l] = mmq_plan().any &&
+                    (mmq_plan().layer[(size_t) l] || mmq_plan().fo[(size_t) l]) &&
+                    !f.tail_off && !f.had_gu && !f.had_d && !fp4 && !fp8 &&
+                    fused::native_supported(f.gu_type, f.d_type);
+            }
+            d4 = rc_->prefill_choose(T, stream_all, g.n_layers, N, K, seabraid::kPfRowsF32).compute;
+            if (d4 && !m.d4.grow((size_t) m.T_max)) {
+                std::fprintf(stderr, "D4: the host could not give the request buffers (RAM is short); this chunk lends\n");
+                d4 = false;
+            }
+            if (d4) m.d4.mask.assign((size_t) m.g->n_expert, 0);
+        }
+        // Fixed for the whole chunk, even after a failure: the streamed plan already left these experts out, so a failed
+        // layer's picks are computed by card 1 (Card1Rows), never silently dropped and never looked for in the ring.
+        auto d4_layer = [&](int64_t l) { return d4 && m.d4.ok_layer[(size_t) l] != 0; };
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
             bool held = false;
             ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_hold;
-        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked &&
+        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked && !d4 &&
             !g_share_blocked.load(std::memory_order_acquire)) {
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -4841,6 +4914,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                    if (d4_layer(l) && rc_->holds(l, e)) continue;   // D4: computed by the expert process, never copied
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
@@ -5929,6 +6003,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+                    // D4: this layer handed rows [rem_at, T*K) to the expert process (rem_now); rem_sent: its request is out
+                    bool rem_now = false, rem_sent = false;
+                    int64_t rem_at = 0;
+                    const int32_t* rem_tok = nullptr;     // the row -> token table (src_h) the failure path reads
+                    const int32_t *rem_off = nullptr, *rem_cnt = nullptr;   // ...and the handed-over experts' row blocks (offset, count)
+                    bool rem_fused = false;               // this layer ran on the fused kernels: the handed-over picks have a sentinel slot
+                    std::string rem_err;
                     // set_cpu_pool: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm), computed on a thread
                     // that reads on_cpu: declared first, so the future (which waits for the thread) goes first
                     std::vector<char> on_cpu;
@@ -5982,7 +6063,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
-                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        const int32_t* grp_ids = m.ids;
+                        if (d4_layer(l) && fused_nat && !fp4_nat && !fp8_nat) {
+                            cudaMemcpyAsync(m.d4.ids, m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
+                            m.d4.fetch_rows(m.mixed, m.mixed_h, (size_t) T, (size_t) N, seabraid::kPfRowsF32, m.cs);
+                            cudaMemcpyAsync(m.d4.w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
+                            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                                err = "prefill: the routed ids' download failed (D4, fused layer)";
+                                return false;
+                            }
+                            const int64_t E = m.g->n_expert;
+                            d4_split(m.d4.ids, T, K, (int32_t) E, [&](int32_t e) { return rc_->holds(l, e); },
+                                     [&](int32_t e) { return m.host_res[(size_t) l * E + e] >= 0; }, m.d4.split);
+                            if (m.d4.split.rows_rem > 0) {
+                                m.d4.mask = m.d4.split.mask;
+                                rem_now = rem_fused = true;
+                                rem_at = T * K;
+                                rem_tok = m.d4.split.row_tok.data();
+                                rem_off = m.d4.split.off.data(); rem_cnt = m.d4.split.cnt.data();
+                                cudaMemcpyAsync(m.d4.ids_dev, m.d4.split.ids_local.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
+                                cudaMemcpyAsync(m.d4.rslot_dev, m.d4.split.remote_slot.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
+                                grp_ids = m.d4.ids_dev;
+                                if (rc_->prefill_usable())
+                                    rem_sent = rc_->prefill_begin(l, m.d4.rows, seabraid::kPfRowsF32, m.d4.w, m.d4.ids, T, K, m.d4.mask.data(), rem_err);
+                            }
+                        }
+                        fused::group(grp_ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        if (rem_fused) d4_mark_remote(m.slot_dev, grp_ids, T * K, (int32_t) (T * K), m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -6012,6 +6119,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (k - k0 == per) break;
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
+                                } else if (d4_layer(l) && rc_->holds(l, e) && m.host_res[(size_t) l * m.g->n_expert + e] < 0) {
+                                    blob[e - b.e0] = nullptr;
                                 } else {                  // not streamed: resident (the walk streams all others)
                                     blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
@@ -6036,7 +6145,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             } else if (fused_nat) {
-                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && !rem_fused && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {
@@ -6095,7 +6204,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill: the routed ids' download failed";   // #1996
                             return false;
                         }
-                        bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
+                        bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead && !d4_layer(l) &&
                                          lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
@@ -8003,6 +8112,35 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.pend_wall_bucket = cpu_bkt;
                         m.pend_wall_n = n_stream;
                     }
+                    bool rem_sums = false;
+                    if (rem_now) {
+                        rem_sums = rem_sent && rc_->prefill_end(m.d4.sum16, rem_err);
+                        if (rem_sums && D4Check::enabled()) {
+                            D4CheckIn ci;
+                            ci.layer = l; ci.T = T; ci.x = m.mixed; ci.x16 = m.mixed_h; ci.w = m.w; ci.Dm = m.Dm;
+                            ci.sum16 = m.d4.sum16; ci.row_tok = rem_tok; ci.off = rem_off; ci.cnt = rem_cnt; ci.stream = m.cs;
+                            ci.slot = rem_fused ? m.d4.rslot_dev : m.slot_dev;
+                            ci.from = rem_fused ? 0 : rem_at;
+                            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                if (m.d4.mask[(size_t) e]) ci.experts.push_back(e);
+                            std::string cerr;
+                            if (!m.d4.check.run(m.d4.fallback, *rc_files_, ci, cerr)) std::fprintf(stderr, "D4CHECK layer=%lld failed: %s\n", (long long) l, cerr.c_str());
+                        }
+                        if (rem_sums && D4Check::use_reference()) { rem_sums = false; rem_err = "STRATA_D4_CHECK=2: control"; }
+                        if (!rem_sums) {
+                            std::fprintf(stderr, "D4: layer %lld computed on card 1 (%s)\n", (long long) l,
+                                         rem_err.empty() ? "the expert process is off for prompts" : rem_err.c_str());
+                            std::vector<int32_t> ex;
+                            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                if (m.d4.mask[(size_t) e]) ex.push_back(e);
+                            if (!m.d4.fallback.run(l, m.mixed, T, ex.data(), (int) ex.size(), rem_off, rem_cnt, rem_tok,
+                                                   m.Dm, *rc_files_, m.cs, err)) {
+                                err = "prefill: D4 failed and card 1 could not compute those experts either: " + err;
+                                return false;
+                            }
+                            if (rem_fused) d4_apply_remote(m.slot_dev, m.d4.rslot_dev, T * K, m.cs);
+                        }
+                    }
                     if (peer_now) {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
                         cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0);
                         if (!m.pp->p2p && !m.pp->sums)
@@ -8012,6 +8150,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                     else if (peer_now && m.pp->sums)
                         moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                    else if (rem_sums)   // D4: rows below rem_at are this card's, the rest arrive as the expert card's sums
+                        moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.d4.sum16, rem_at, m.bo, T, m.cs);
                     else if (dm16_used && rows_cpu == 0)
                         moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                     else
@@ -8593,6 +8733,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
     if (m.pp || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
+    if (rc_ != nullptr) { why = "D4 (the expert process computes its experts; no layer-major form)"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
     if (split && m.ss->ple.ready() && stage_lb_ <= 1 && !(stage_lb_ == 0 && stage_le_ >= 2)) {
