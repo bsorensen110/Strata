@@ -37,6 +37,23 @@ namespace strata::core {
 /// in the two places that use it.
 inline constexpr int32_t kNotResident = -1;
 
+/// How many bytes a fill may write into a slot with `room` bytes, given a request of `bytes` and a cache whose
+/// LARGEST slot is `blob_max`.  Returns -1 when the request does not fit.
+///
+/// Free and dependency-free so the arithmetic can be tested without a GPU toolchain, because the arithmetic is
+/// what was wrong: every fill used to clamp to `blob_max`, which with `open_sized` is the biggest slot and not
+/// this one, so a caller could write a large layer's blob into a small layer's slot and overrun into the next
+/// slot's weights.  Silent corruption, surfacing much later as nondeterministic quality loss.
+///
+/// `bytes <= 0` means "a whole slot".  That used to be `blob_max`, so the DEFAULT ARGUMENT alone could overrun
+/// a smaller slot; `min(blob_max, room)` keeps the uniform case bit-identical (there `room == blob_max`) and
+/// makes the sized case this slot's own size.
+inline int64_t fill_bytes_for(int64_t room, int64_t blob_max, int64_t bytes) {
+    if (room <= 0) return -1;
+    if (bytes > room) return -1;
+    return bytes > 0 ? bytes : (blob_max < room ? blob_max : room);
+}
+
 /// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**
 ///
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
@@ -374,6 +391,16 @@ private:
     void* stage_ring_ev_[kAsyncStageMax] = {};
     bool stage_ring_pending_[kAsyncStageMax] = {};
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
+    /// How many bytes a fill may write into `slot`.  Thin wrapper over `fill_bytes_for` so the error string
+    /// can name the slot; the arithmetic lives in the free function so it is testable without a GPU toolchain.
+    /// **The clamp must be per slot, not `blob_`.** With
+    /// `open_sized`, `blob_` is the LARGEST slot (`blob_ = mx`), not this one, so clamping a copy to it lets a
+    /// caller write a big layer's blob into a small layer's slot and overrun into the next slot's weights -
+    /// silent corruption, surfacing much later as nondeterministic quality loss rather than as a failure.
+    /// `slot_room(s)` is the per-slot truth and is correct for the uniform case too (`slot_offset` falls back
+    /// to `s * blob_`), so uniform callers are bit-identical.  Call only after the slot index is known good.
+    /// Returns 0 with `err` set when the request does not fit; 0 is never a legal fill size.
+    size_t fill_bytes(int32_t slot, int64_t bytes, const char* who, std::string& err) const;
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
     uint8_t* base_ = nullptr;

@@ -864,9 +864,20 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
+size_t ExpertCache::fill_bytes(int32_t slot, int64_t bytes, const char* who, std::string& err) const {
+    const int64_t room = (int64_t) slot_room(slot);
+    const int64_t n = fill_bytes_for(room, blob_, bytes);
+    if (n <= 0) {
+        err = std::string("ExpertCache::") + who + ": " + std::to_string(bytes) + " bytes into slot " +
+              std::to_string(slot) + ", which has room for " + std::to_string(room) +
+              " (sized slots are not interchangeable: each is the blob size of the layer that claimed it)";
+        return 0;
+    }
+    return (size_t) n;
+}
+
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t *host_blob,
                             void *stream, std::string &err, int64_t bytes) try {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." +
@@ -877,6 +888,8 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t *host_blob,
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
+    const size_t n = fill_bytes(slot, bytes, "fill_slot", err);
+    if (n == 0) return false;
     /*
     DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While
     the origin API might be synchronous, it depends on the type of operand
@@ -913,7 +926,6 @@ catch (sycl::exception const &exc) {
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t *host_blob,
                                      std::string &err, int64_t bytes) try {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
@@ -923,6 +935,8 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t *host_blob,
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
+    const size_t n = fill_bytes(slot, bytes, "fill_slot_blocking", err);
+    if (n == 0) return false;
 #if defined(STRATA_USE_HIP)
     // Bound HIP's pageable-source staging to one expert instead of repeatedly
     // registering regions of the mmap. The blocking copy completes before reuse.
@@ -970,13 +984,14 @@ catch (sycl::exception const &exc) {
 
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t *host_blob,
                                    std::string &err, int64_t bytes) try {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr || host_blob == nullptr) {
         err = dst == nullptr ? "ExpertCache::fill_slot_queued: slot outside the arena"
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    const size_t n = fill_bytes(slot, bytes, "fill_slot_queued", err);
+    if (n == 0) return false;
     /*
     DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While
     the origin API might be synchronous, it depends on the type of operand
@@ -1040,12 +1055,15 @@ catch (sycl::exception const &exc) {
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t *host_blob,
                               std::string &err, int64_t bytes) try {
-    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
+    // Same per-slot clamp as the fills: reading `blob_` bytes out of a smaller sized slot would compare this
+    // slot's blob against the next slot's bytes and report a spurious mismatch.
+    const int64_t nb = (int64_t) fill_bytes(slot, bytes, "verify_slot", err);
+    if (nb == 0) return false;
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
