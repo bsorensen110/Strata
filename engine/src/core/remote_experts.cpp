@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/seabraid/channel_names.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/route_hist.hpp"
@@ -15,6 +16,25 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+namespace seabraid {
+bool channel_name(int card, std::string& name, std::string& err) {
+    const char* env = std::getenv("SEABRAID_STRATA_SHM");
+    if (env == nullptr) {   // the one-helper default
+        if (card != 0) { err = "seabraid: helper " + std::to_string(card) + " needs SEABRAID_STRATA_SHM to list its channel; it is unset"; return false; }
+        name = "/seabraid0";
+        return true;
+    }
+    std::vector<std::string> list;
+    if (!parse_channel_list(env, list, err)) return false;
+    if (card < 0 || (size_t) card >= list.size()) {
+        err = "seabraid: helper " + std::to_string(card) + " has no channel; SEABRAID_STRATA_SHM lists " + std::to_string(list.size());
+        return false;
+    }
+    name = list[(size_t) card];
+    return true;
+}
+}  // namespace seabraid
 
 namespace strata::core {
 namespace {
@@ -80,11 +100,12 @@ bool RemoteExperts::claims(int64_t layer, int32_t expert) const {
 
 bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     if (device >= seabraid::kDeviceBase) {   // seabraid: a helper process of another GPU vendor; ask it, touch no GPU here
-        const char* name = std::getenv("SEABRAID_STRATA_SHM");
+        std::string name;
+        if (!seabraid::channel_name(device - seabraid::kDeviceBase, name, err)) return false;
         seabraid::Channel ch;
         bool ok = false;
         for (int tries = 0; tries < 600 && !ok; ++tries) {   // up to ~60 s for the helper to come up
-            ok = ch.connect(name ? name : "/seabraid0", H, CAP, 0, 0, (uint32_t) strata::kernels::kWindowMaxT, err);
+            ok = ch.connect(name, H, CAP, 0, 0, (uint32_t) strata::kernels::kWindowMaxT, err);
             if (!ok) { if (err.find("geometry") != std::string::npos || err.find("magic") != std::string::npos) return false;
                        usleep(100000); continue; }
             ok = seabraid::Channel::wait([&] { return ch.header()->state.load(std::memory_order_acquire) >= seabraid::kHelperUp; }, 60);
@@ -93,7 +114,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         if (!ok) { if (err.empty()) err = "seabraid helper did not come up"; return false; }
         free_gib = ch.header()->free_gib;
         std::fprintf(stderr, "seabraid: helper %s on channel %s, %.2f GiB free\n", seabraid::bounded_text(ch.header()->helper_name, sizeof ch.header()->helper_name).c_str(),
-                     name ? name : "/seabraid0", free_gib);
+                     name.c_str(), free_gib);
         return true;
     }
     int count = 0;
@@ -576,6 +597,18 @@ bool RemoteExperts::tier_sync(std::string& err) {
     return true;
 }
 
+bool RemoteExperts::tier_verify(int layer, int expert, const uint8_t* blob, std::string& err) {
+    if (bl_ != nullptr || blob == nullptr) { err = "tier_verify: the HELPER side reads its own slot, with the bytes to compare"; return false; }
+    DeviceScope scope(device_);
+    if (!scope.ok) { err = scope.error(device_); return false; }
+    const int32_t slot = cache_.slot_of(layer, expert);
+    if (slot < 0) { err = "tier_verify: layer " + std::to_string(layer) + " expert " + std::to_string(expert) + " is not resident"; return false; }
+    const int64_t need = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+    if (cache_.verify_slot(slot, blob, err, need)) return true;
+    tier_quarantine(layer, expert);   // the slot is torn: published as holding nothing, never written again (fail closed)
+    return false;
+}
+
 // ---- seabraid: the tier lives in a helper process (another GPU vendor), reached over shared memory -------------
 bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
                                  const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
@@ -584,9 +617,10 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         claimed.size() != (size_t) layers * (size_t) experts) {
         err = "seabraid: need ranked experts and a positive slot count"; device_ = -1; return false;
     }
-    const char* name = std::getenv("SEABRAID_STRATA_SHM");
+    std::string name;
+    if (!seabraid::channel_name(device_ - seabraid::kDeviceBase, name, err)) { device_ = -1; return false; }
     auto ch = std::make_unique<seabraid::Channel>();
-    if (!ch->connect(name ? name : "/seabraid0", H, CAP, layers, experts, (uint32_t) strata::kernels::kWindowMaxT, err)) {
+    if (!ch->connect(name, H, CAP, layers, experts, (uint32_t) strata::kernels::kWindowMaxT, err)) {
         device_ = -1; return false;
     }
     seabraid::Header* hd = ch->header();
@@ -758,6 +792,37 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
 
 bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, uint8_t* res,
                                    std::vector<uint8_t>* claimed, std::string& err) {
+    return seabraid_round(ops, ops, n, res, claimed, err);
+}
+
+bool RemoteExperts::seabraid_retier_blob(const seabraid::TierWireOp& op, const uint8_t* bytes, size_t n, uint8_t& res, std::string& err) {
+    if (!bl_) { err = "seabraid retier: no helper channel is open"; return false; }
+    if (op.kind != seabraid::kTierSwap && op.kind != seabraid::kTierSwapBlob) { err = "seabraid retier: a blob round carries one swap"; return false; }
+    if (op.layer_old != op.layer_new || op.layer_new < 0 || (size_t) op.layer_new >= layers_present_.size()) {
+        err = "seabraid retier: a blob swap is same-layer and inside the model"; return false;
+    }
+    const size_t need = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(op.layer_new);
+    if (bytes == nullptr || n != need || (int64_t) need > bl_->limits().blob_max) {
+        err = "seabraid retier: the blob is " + std::to_string((unsigned long long) n) + " bytes; layer " + std::to_string(op.layer_new) +
+              " needs " + std::to_string((unsigned long long) need) + " and a channel slot holds " + std::to_string((long long) bl_->limits().blob_max);
+        return false;
+    }
+    // Slot 0 is also the prompt path's (copy_cached_blobs): read_mu_ keeps a stager from overwriting it until the round is acked.
+    std::lock_guard<std::mutex> lock(read_mu_);
+    seabraid::TierWireOp wire = op, plain = op;
+    wire.kind = seabraid::kTierSwapBlob; wire.blob_slot = 0; wire.helper = 0;
+    plain.kind = seabraid::kTierSwap; plain.blob_slot = 0;
+    uint8_t r = seabraid::kTierPending;
+    // A closed card is refused before the slot is written (seabraid_round refuses it too, after the write, so this one saves the copy).
+    if (bl_closed_.load(std::memory_order_relaxed) != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out or tore a slot)"; return false; }
+    std::memcpy(bl_->blob(0), bytes, need);
+    const bool ok = seabraid_round(&wire, &plain, 1, &r, nullptr, err);
+    res = r;
+    return ok;
+}
+
+bool RemoteExperts::seabraid_round(const seabraid::TierWireOp* ops, const seabraid::TierWireOp* plain, int32_t n, uint8_t* res,
+                                  std::vector<uint8_t>* claimed, std::string& err) {
     if (!bl_) { err = "seabraid retier: no helper channel is open"; return false; }
     if (ops == nullptr || n <= 0 || n > seabraid::kTierMaxOps) {
         err = "seabraid retier: " + std::to_string((long long) n) + " ops, but a round carries 1.." +
@@ -833,7 +898,7 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
         uint8_t rr[seabraid::kTierMaxOps];
         for (int32_t i = 0; i < n; ++i) rr[i] = hd->tier_res[i];
         std::string why2;
-        if (!seabraid::tier_residency_consistent(bl_held_.data(), (int64_t) layers_present_.size(), n_expert_, ops, rr, n, why2)) {
+        if (!seabraid::tier_residency_consistent(bl_held_.data(), (int64_t) layers_present_.size(), n_expert_, plain, rr, n, why2)) {
             err = "seabraid retier: helper residency is STALE after an applied round (" + why2 + ")";
             seabraid_close(2, err);   // fail closed: routing from a view known to be wrong is the bug this check exists for
             return false;

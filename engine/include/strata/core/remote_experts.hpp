@@ -127,6 +127,9 @@ public:
     bool tier_apply(const seabraid::TierWireOp& op, ExpertSource& source, std::string& err);
     /// Drain the queued fills, then publish the residency changes.  Once per round, before the ack.
     bool tier_sync(std::string& err);
+    /// HELPER SIDE: read the slot of (layer, expert) back and compare it with `blob` (blob_bytes(layer) bytes), byte for byte.
+    /// Call after tier_sync.  A mismatch quarantines the cell (holds() says no, no op may write it) and returns false.
+    bool tier_verify(int layer, int expert, const uint8_t* blob, std::string& err);
 
     // ---- v4 live re-tiering (D7).  MAIN SIDE: the engine drives a batch of tier ops at the helper and does
     // not let a layer request cross them.
@@ -146,6 +149,11 @@ public:
     // the caller's own array keeps one owner for that state instead of caching a second copy here.
     bool seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, uint8_t* res,
                         std::vector<uint8_t>* claimed, std::string& err);
+    /// seabraid_retier for ONE same-layer swap whose new bytes the CALLER holds (wire v8 kTierSwapBlob): `bytes` (`n` =
+    /// blob_bytes(layer_new)) go through channel blob slot 0 and the helper writes them into the displaced expert's slot and
+    /// reads them back before it acks, so "from RAM / the pack to a card" is literally true.  `op` is a kTierSwap (or
+    /// kTierSwapBlob) shape; same fence, same residency adoption, same fail-closed rules as seabraid_retier.  ENGINE THREAD ONLY.
+    bool seabraid_retier_blob(const seabraid::TierWireOp& op, const uint8_t* bytes, size_t n, uint8_t& res, std::string& err);
 
     // ---- D4 (STRATA_PREFILL_REMOTE_COMPUTE): while a prompt is read, the expert process computes the experts it holds
     // (remote_prefill.cpp).  CARD 1 SIDE (a seabraid tier):
@@ -188,6 +196,10 @@ private:
                        const int32_t* kind, const int32_t* primary_res, std::string& err);
     bool seabraid_helper_finish(float* out, std::string& err);
     void seabraid_close(int why, const std::string& msg);
+    /// The round both seabraid_retier entry points run.  `wire` goes to the helper; `plain` is the same ops as plain swaps/loads, which is
+    /// what the residency checks (tier_residency_consistent) judge.
+    bool seabraid_round(const seabraid::TierWireOp* wire, const seabraid::TierWireOp* plain, int32_t n, uint8_t* res,
+                       std::vector<uint8_t>* claimed, std::string& err);
     void tier_quarantine(int64_t layer, int64_t expert);
     std::unique_ptr<seabraid::Channel> bl_;
     std::vector<uint8_t> bl_held_;
@@ -340,3 +352,10 @@ private:
     std::atomic<bool> warned_{false};
 };
 } // namespace strata::core
+
+namespace seabraid {
+/// The channel of helper `card` (0-based: remote_dev - kDeviceBase).  SEABRAID_STRATA_SHM is a comma-separated list, one channel per
+/// helper process, and the position IS the card (fixed for the session; the installer writes the list and the units together).
+/// Unset: card 0 is "/seabraid0" (the one-helper default).  False with `err` naming the entry or the missing position.
+bool channel_name(int card, std::string& name, std::string& err);
+}  // namespace seabraid
