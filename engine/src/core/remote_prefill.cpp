@@ -265,13 +265,15 @@ PrefillChoice RemoteExperts::prefill_choose(int64_t tokens, bool stream_all, int
     PrefillChoice none;
     if (!prefill_usable() || tokens <= 0) return none;
     if (pf_pending_) {   // a prompt that failed between a request and its answer left it in flight: drain it, never read it
-        if (!seabraid::Channel::wait([&] { return pf_seq_ == 0 || bl_->pf_answered(pf_seq_); }, 60)) pf_dead_ = true;
+        if (!bl_wait([&] { return pf_seq_ == 0 || bl_->pf_answered(pf_seq_); }, 60)) pf_dead_ = true;
         pf_pending_ = false;
         if (pf_dead_) return none;
     }
-    if (const pid_t pid = (pid_t) bl_->header()->helper_pid; pid > 0 && ::kill(pid, 0) != 0 && errno == ESRCH) {
+    // Liveness is the exit watch (pid + start time, never a signal-0 probe of a number a recycled pid can answer): one
+    // predicate for every reader, seabraid_closed().
+    if (seabraid_closed() != 0) {
         pf_dead_ = true;   // between chunks: this chunk (and every later one) lends
-        std::fprintf(stderr, "D4: the expert process (pid %d) is gone; the prompt lends\n", (int) pid);
+        std::fprintf(stderr, "D4: the expert process (pid %d) is gone; the prompt lends\n", (int) bl_->header()->helper_pid);
         return none;
     }
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -328,10 +330,10 @@ bool RemoteExperts::prefill_end(uint16_t* sums16, std::string& err) {
     if (!pf_pending_) { err = "D4: no request in flight"; return false; }
     pf_pending_ = false;
     seabraid::Header* h = bl_->header();
-    const pid_t pid = (pid_t) h->helper_pid;
+    const int pid = (int) h->helper_pid;   // for the message only: liveness is the exit watch, never a probe of this number
     auto fail = [&](const std::string& why) {
-        // WHAT BREAKS FIRST under a crash between send and receive: this wait.  The expert process's pid is checked every
-        // 0.5 s and the wait gives up after 60 s, so card 1 never sums a stale region; it marks prompt reading on that card
+        // WHAT BREAKS FIRST under a crash between send and receive: this wait.  The exit watch ends it within ~0.1 s of the
+        // process dying (bl_wait) and the wait gives up after 60 s, so card 1 never sums a stale region; it marks prompt reading on that card
         // dead (later chunks lend) and its caller computes this layer's picks itself.  Loud, once per failure.
         err = why;
         pf_dead_ = true;
@@ -342,8 +344,8 @@ bool RemoteExperts::prefill_end(uint16_t* sums16, std::string& err) {
     while (true) {
         if (pf_seq_ != 0) {
             const auto t0 = std::chrono::steady_clock::now();
-            while (!seabraid::Channel::wait([&] { return bl_->pf_answered(pf_seq_); }, 0.5)) {
-                if (pid > 0 && ::kill(pid, 0) != 0 && errno == ESRCH)
+            while (!bl_wait([&] { return bl_->pf_answered(pf_seq_); }, 0.5)) {
+                if (seabraid_closed() != 0)
                     return fail("the expert process (pid " + std::to_string(pid) + ") died");
                 if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) return fail("no answer within 60 s");
             }

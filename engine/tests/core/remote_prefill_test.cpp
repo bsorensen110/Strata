@@ -26,6 +26,7 @@
 
 #include "strata/seabraid/channel.hpp"
 #include "strata/seabraid/prefill_wire.hpp"
+#include "strata/seabraid/peer_watch.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -105,7 +106,7 @@ struct Fixture {
         if (!ch.create(name, H, (int64_t) MAXT * K, NL, NE, (uint32_t) MAXT, (int64_t) strata::kernels::cpu::expert_layout().max_blob, e,
                        pf_tokens, pf_k)) { std::printf("create failed: %s\n", e.c_str()); std::exit(2); }
         ch.header()->free_gib = 8.0;
-        ch.header()->helper_pid = (int32_t) getpid();   // alive: card 1's liveness checks run and pass
+        bl::announce_identity(*ch.header());   // pid + start time, BEFORE kHelperUp: the engine binds its exit watch to them (wire v10)
         std::strcpy(ch.header()->helper_name, "fake-expert-process");
         ch.header()->state.store(bl::kHelperUp, std::memory_order_release);
         th = std::thread([this] { serve(); });

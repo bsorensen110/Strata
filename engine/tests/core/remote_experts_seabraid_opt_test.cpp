@@ -4,14 +4,15 @@
 //
 // What it pins: main writes the router weight of every helper-owned pick into the channel `weights` region and asks for
 // kOutPerToken; the helper's n_tok weighted rows land in h_sum_ exactly as an in-process remote's would, with h_mask_ set
-// for the helper's picks only; a helper that answers per-pick, or with the wrong row count, is an ERROR; without an active
-// RemoteExpertOpt the request is the old per-pick one, and a wrong row count there is an ERROR too.
+// for the helper's picks only; a helper that answers per-pick, or with the wrong row count, is a LOSS (D6: card closed, code 5, rows handed back); without an active
+// RemoteExpertOpt the request is the old per-pick one, and a wrong row count there is a loss too.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "strata/seabraid/channel.hpp"
+#include "strata/seabraid/peer_watch.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -35,7 +37,7 @@ static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++g_fail; } } while (0)
 
 constexpr int H = strata::kernels::cpu::H, K = 10, MAXT = strata::kernels::kWindowMaxT, NL = 3, NE = 16, LAYER = 1;
-enum Mode { kNormal, kAnswerPerPick, kWrongRows };
+enum Mode { kNormal, kAnswerPerPick, kWrongRows, kBadFloat, kForeignFloat };
 
 // The fake helper's expert: expert e on activation x gives (e + 1) * x.  Known, so every merged value is predictable.
 static float expert_val(int e, float xj) { return (float) (e + 1) * xj; }
@@ -61,6 +63,7 @@ struct Fixture {
         }
         ch.header()->free_gib = 8.0;
         std::strcpy(ch.header()->helper_name, "fake-helper");
+        bl::announce_identity(*ch.header());   // wire v10: pid + start time before kHelperUp (the engine binds its exit watch to them)
         ch.header()->state.store(bl::kHelperUp, std::memory_order_release);
         th = std::thread([this] { serve(); });
         setenv("SEABRAID_STRATA_SHM", name.c_str(), 1);
@@ -111,6 +114,10 @@ struct Fixture {
                     for (int j = 0; j < H; ++j) out[(size_t) p * H + j] = expert_val(e, ch.x()[(p / K) * H + j]);
                 }
             }
+            // Row 0 and pick 2 belong to this helper; pick 1 belongs to the primary.
+            if (mode == kBadFloat) out[(per_token ? T - 1 : 2) * H + H - 1] = per_token
+                ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+            if (mode == kForeignFloat) out[H] = -std::numeric_limits<float>::infinity();
             hd->ok = 1;
             // A dishonest echo is how the mismatch tests make the helper misbehave.
             hd->out_mode = mode == kAnswerPerPick ? bl::kOutPerPick : (per_token ? bl::kOutPerToken : bl::kOutPerPick);
@@ -146,7 +153,24 @@ static double rel_err(const float* a, const std::vector<double>& ref) {
     return worst;
 }
 
+static void check_nonfinite(bool weighted) {
+    Fixture f(weighted ? "nan" : "inf", weighted);
+    Window win(3);
+    f.mode = kBadFloat;
+    if (weighted) f.opt->begin(win.w.data(), 0, win.T);
+    std::string err;
+    CHECK(f.re.begin(LAYER, win.x.data(), win.ids.data(), win.T, K, nullptr, nullptr, err));
+    std::vector<float> rows((size_t) win.T * K * H, -7.0f);
+    CHECK(f.re.finish(rows.data(), err));
+    CHECK(f.re.rows_lost() && f.re.seabraid_closed() == 5);
+    CHECK(std::all_of(rows.begin(), rows.end(), [](float v) { return v == -7.0f; }));
+    CHECK(std::all_of(f.sum_mem.begin(), f.sum_mem.end(), [](float v) { return v == 0.0f; }));
+    if (weighted) f.opt->end();
+}
+
 int main() {
+    check_nonfinite(true);
+    check_nonfinite(false);
     const int TB = 2, T = 3;   // a window of 3 tokens that starts at token 2 of the verify batch (token_begin != 0)
     // ---- 1. per-token round trip with a token_begin offset
     {
@@ -181,7 +205,7 @@ int main() {
         CHECK(mask_ok);
         CHECK(rows[0] == -7.0f);   // the per-pick destination is untouched in per-token mode
     }
-    // ---- 2. the helper reports the wrong row count: an error, not partial data
+    // ---- 2. the helper reports the wrong row count: a loss (closed, rows returned), not partial data
     {
         Fixture f("b", true);
         Window win(T);
@@ -190,14 +214,15 @@ int main() {
         std::string err;
         CHECK(f.re.begin(LAYER, win.x.data(), win.ids.data(), T, K, nullptr, nullptr, err));
         std::vector<float> rows((size_t) T * K * H);
-        CHECK(!f.re.finish(rows.data(), err));
-        CHECK(err.find("per-token request") != std::string::npos);
+        // D6: an unusable echo closes the card (code 5) and hands the rows back - finish() is true, the engine goes on
+        CHECK(f.re.finish(rows.data(), err));
+        CHECK(f.re.rows_lost() && f.re.seabraid_closed() == 5);
         f.opt->end();
         bool zero = true;   // nothing was accumulated
         for (int i = 0; i < T * H; ++i) zero = zero && f.opt->sum_rows()[i] == 0.0f;
         CHECK(zero);
     }
-    // ---- 3. the helper answers per-pick to a per-token request: an error
+    // ---- 3. the helper answers per-pick to a per-token request: a loss
     {
         Fixture f("c", true);
         Window win(T);
@@ -206,8 +231,8 @@ int main() {
         std::string err;
         CHECK(f.re.begin(LAYER, win.x.data(), win.ids.data(), T, K, nullptr, nullptr, err));
         std::vector<float> rows((size_t) T * K * H);
-        CHECK(!f.re.finish(rows.data(), err));
-        CHECK(err.find("out_mode") != std::string::npos);
+        CHECK(f.re.finish(rows.data(), err));   // D6, as above: the wrong-shaped answer is a loss, never accumulated
+        CHECK(f.re.rows_lost() && f.re.seabraid_closed() == 5);
         f.opt->end();
         bool zero = true;   // and nothing was accumulated from the wrong-shaped rows
         for (int i = 0; i < T * H; ++i) zero = zero && f.opt->sum_rows()[i] == 0.0f;
@@ -233,6 +258,7 @@ int main() {
     // ---- 5. no RemoteExpertOpt at all (today's engine): per-pick, unchanged
     {
         Fixture f("e", false);
+        f.mode = kForeignFloat;   // only the helper-owned rows have defined values
         Window win(T);
         std::string err;
         CHECK(f.re.begin(LAYER, win.x.data(), win.ids.data(), T, K, nullptr, nullptr, err));
@@ -241,7 +267,7 @@ int main() {
         CHECK(f.last_req_mode.load() == (int) bl::kOutPerPick);
         CHECK(rows[0] == (Window::held(win.ids[0]) ? expert_val(win.ids[0], win.x[0]) : -7.0f));
     }
-    // ---- 6. per-pick request, wrong row count echoed: an ERROR, and the per-pick destination is left untouched
+    // ---- 6. per-pick request, wrong row count echoed: a loss, and the per-pick destination is left untouched
     {
         Fixture f("g", false);
         f.mode = kWrongRows;
@@ -249,8 +275,8 @@ int main() {
         std::string err;
         CHECK(f.re.begin(LAYER, win.x.data(), win.ids.data(), T, K, nullptr, nullptr, err));
         std::vector<float> rows((size_t) T * K * H, -7.0f);
-        CHECK(!f.re.finish(rows.data(), err));
-        CHECK(err.find("per-pick request") != std::string::npos);
+        CHECK(f.re.finish(rows.data(), err));   // D6: a wrong row count is a loss (code 5), the destination stays untouched
+        CHECK(f.re.rows_lost() && f.re.seabraid_closed() == 5);
         bool untouched = true;
         for (const float v : rows) untouched = untouched && v == -7.0f;
         CHECK(untouched);

@@ -1,6 +1,8 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/seabraid/channel_names.hpp"
 #include "strata/seabraid/file_ref.hpp"
+#include "strata/seabraid/peer_watch.hpp"
+#include "strata/seabraid/finite_rows.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/route_hist.hpp"
@@ -88,6 +90,7 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
 }
 } // namespace
 
+RemoteExperts::RemoteExperts() = default;
 RemoteExperts::~RemoteExperts() { close(); }
 
 #if defined(STRATA_HYBRID)
@@ -155,6 +158,8 @@ void RemoteExperts::close() {
         if (bl_pending_) { std::string ignored; seabraid_helper_finish(nullptr, ignored); }
         bl_->header()->state.store(seabraid::kShutdown, std::memory_order_release);
         bl_.reset();
+        watch_.reset();   // joins its thread; a reopened channel gets a fresh watch and a fresh closed state
+        bl_closed_ = 0; bl_off_ = 0; bl_rows_lost_ = false;
         bl_held_.clear();
         bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
         pf_open_ = pf_dead_ = pf_pending_ = false;   // D4: a reopened channel is checked again by prefill_open
@@ -625,14 +630,34 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         device_ = -1; return false;
     }
     seabraid::Header* hd = ch->header();
+    bl_name_ = name;
+    // D9a (identity race): Channel::create publishes the magic BEFORE the helper writes its identity and kHelperUp, so an
+    // engine that attaches in between sees kNone.  That is "not ready yet", not a fault: wait for it, bounded.  120 s: the
+    // helper's own start-up (model open, card benchmark) is what this covers; preflight() has already waited up to 60 s.
+    if (!bl_wait([&] { return hd->state.load(std::memory_order_acquire) != seabraid::kNone; }, 120)) {
+        err = "seabraid: the helper on " + name + " is not ready (state 0 after 120 s); restart seabraid-helper";
+        device_ = -1; return false;
+    }
+    uint32_t st = 0;
     {   // kHelperUp: fresh.  kLoaded / kFailed: an earlier engine died without kShutdown; the helper reloads on a new plan.
-        const uint32_t st = hd->state.load(std::memory_order_acquire);
+        st = hd->state.load(std::memory_order_acquire);   // the acquire: helper_pid/helper_start below are complete after it (D9)
         if (st != seabraid::kHelperUp && st != seabraid::kLoaded && st != seabraid::kFailed) {
             err = "seabraid: the helper is not ready for a plan (state " + std::to_string(st) + "); restart seabraid-helper";
             device_ = -1; return false;
         }
-        if (st != seabraid::kHelperUp) std::fprintf(stderr, "seabraid: the helper still held an earlier engine's plan; replacing it\n");
     }
+    // D7 (a stale channel opens as a closed card, it does not refuse the start): a helper that is dead at start is the same
+    // fact as one lost a second after start, and refusing would turn a dead helper into a dead engine - routine, because
+    // systemd's RestartSec=5 leaves the old channel behind.  D9b: the identity is bound to a process, not trusted as a pid.
+    {
+        auto w = std::make_unique<seabraid::PeerWatch>();
+        std::string why;
+        if (!w->start(hd->helper_pid, hd->helper_start, why))
+            return seabraid_open_closed(std::move(ch), layers, experts, why);
+        watch_ = std::move(w);
+    }
+    auto fail = [&](const std::string& msg) { err = msg; device_ = -1; watch_.reset(); return false; };
+    if (st != seabraid::kHelperUp) std::fprintf(stderr, "seabraid: the helper still held an earlier engine's plan; replacing it\n");
     // The same selection as the in-process tier: ranked order, nothing the primary or another tier holds.
     const auto& lay = strata::kernels::cpu::expert_layout();
     const uint64_t free_bytes = (uint64_t) (hd->free_gib * 1073741824.0);
@@ -653,18 +678,21 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         picked[index] = 1;
         if (count >= slots) break;
     }
-    if (count == 0) { err = "seabraid: no unclaimed expert fits the helper"; device_ = -1; return false; }
+    if (count == 0) return fail("seabraid: no unclaimed expert fits the helper");
     hd->plan_count = count;
     hd->plan_slots = count;
     hd->plan_auto = auto_size ? 1 : 0;
     hd->state.store(seabraid::kPlanReady, std::memory_order_release);
     std::fprintf(stderr, "seabraid: sent a plan of %lld experts (%.2f GiB) to %s; waiting for it to load\n",
                  (long long) count, (double) needed / 1073741824.0, seabraid::bounded_text(hd->helper_name, sizeof hd->helper_name).c_str());
-    if (!seabraid::Channel::wait([&] { const uint32_t st = hd->state.load(std::memory_order_acquire);
-                                       return st == seabraid::kLoaded || st == seabraid::kFailed; }, 1800)) {
-        err = "seabraid: the helper did not finish loading in 30 minutes"; device_ = -1; return false;
+    if (!bl_wait([&] { const uint32_t s2 = hd->state.load(std::memory_order_acquire);
+                       return s2 == seabraid::kLoaded || s2 == seabraid::kFailed; }, 1800)) {
+        // The helper died while it loaded (the watch fired) or never finished: a dead helper is a closed card (D7); only
+        // the 30-minute timeout with a live helper is a refusal, because the card may still be loading.
+        if (bl_loss_code() != 0) { watch_.reset(); return seabraid_open_closed(std::move(ch), layers, experts, "it exited while loading its plan"); }
+        return fail("seabraid: the helper did not finish loading in 30 minutes");
     }
-    if (hd->state.load() == seabraid::kFailed) { err = "seabraid helper: " + seabraid::bounded_text(hd->msg, sizeof hd->msg); device_ = -1; return false; }
+    if (hd->state.load() == seabraid::kFailed) return fail("seabraid helper: " + seabraid::bounded_text(hd->msg, sizeof hd->msg));
     bl_held_.assign(ch->held(), ch->held() + (size_t) layers * (size_t) experts);
     bl_resident_ = hd->resident;
     bl_gib_ = hd->gib;
@@ -684,9 +712,28 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
     {   // the channel's blob slots must hold this engine's largest blob
         int64_t need = 0;
         for (int64_t l = 0; l < layers; ++l) need = std::max<int64_t>(need, (int64_t) lay.blob_bytes(l));
-        if (ch->limits().blob_max < need) { err = "seabraid: the helper's blob slots are smaller than this model's blobs"; device_ = -1; return false; }
+        if (ch->limits().blob_max < need) return fail("seabraid: the helper's blob slots are smaller than this model's blobs");
     }
     bl_thread_ = std::this_thread::get_id();   // the fence asserts against this
+    bl_ = std::move(ch);
+    return true;
+}
+
+bool RemoteExperts::seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, int64_t layers, int64_t experts, const std::string& why) {
+    // The channel stays mapped (close() writes kShutdown to it as to any other) but nothing is published to it: no plan, no
+    // request.  The card holds nothing, so begin() owns nothing and every expert comes from RAM / the drive.
+    std::fprintf(stderr, "seabraid: WARN: the helper on %s is gone (%s); this card starts closed and its experts come from RAM / the drive\n",
+                 bl_name_.c_str(), why.c_str());
+    bl_held_.assign((size_t) layers * (size_t) experts, 0);
+    layers_present_.assign((size_t) layers, 0);
+    owned_.resize(CAP);
+    original_row_.reserve(CAP);
+    bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
+    computed_ = 0; launched_layers_ = 0; returned_bytes_ = full_row_bytes_ = 0;
+    bl_seq_ = ch->header()->req_seq.load(std::memory_order_acquire);
+    bl_blob_seq_ = ch->header()->blob_req_seq.load(std::memory_order_acquire);
+    bl_closed_ = 6;
+    bl_thread_ = std::this_thread::get_id();
     bl_ = std::move(ch);
     return true;
 }
@@ -703,9 +750,19 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
         err = "seabraid experts: a layer request was published during a tier round";
         return false;
     }
-    if (bl_pending_ && !seabraid_helper_finish(nullptr, err)) return false;   // never overwrite a request in flight
+    if (bl_pending_) {   // never overwrite a request in flight
+        if (!seabraid_helper_finish(nullptr, err)) return false;
+        // A request nobody collected was lost with its helper: its rows have no caller to compute them, so this is the old failure.
+        if (bl_rows_lost_) { err = "seabraid experts: the request still in flight was lost with its helper"; return false; }
+    }
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     original_row_.clear();
+    bl_rows_lost_ = false;
+    // An idle death (or a loss the stager saw) is found here, at the engine thread's next request: close now, so layers_present_
+    // is zero and this request owns nothing (D3: only this thread rewrites the held bitmaps).
+    if (const int closed = seabraid_closed(); closed != 0 && bl_closed_.load(std::memory_order_relaxed) == 0)
+        seabraid_lose(closed, closed == 3 ? "the helper on " + bl_name_ + " exited (found at the next layer request)"
+                                         : "lost on the prompt path (logged there)");
     if (!layers_present_[(size_t) layer]) return true;
     int32_t* sid = bl_->ids();
     for (int64_t i = 0; i < n; ++i) {
@@ -756,38 +813,58 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
     const auto w0 = std::chrono::steady_clock::now();
     if (RouteHist::get().on()) ms_own_ += std::chrono::duration<double, std::milli>(w0 - begin_end_).count();
     seabraid::Header* hd = bl_->header();
-    if (!seabraid::Channel::wait([&] { return hd->resp_seq.load(std::memory_order_acquire) == bl_seq_; }, 30)) {
-        err = "seabraid: the helper did not answer layer " + std::to_string(hd->layer) + " within 30 s";
-        return false;
+    // FAIL OPEN FOR THE ENGINE, CLOSED FOR THE CARD (D6): every unusable answer - the helper exited, missed the deadline,
+    // reported an error or echoed the wrong shape - closes the card and returns true with rows_lost() set, so the caller
+    // computes the rows itself.  Before, each of these returned false, and the serve loop ended the engine (exit code 1).
+    if (!bl_wait([&] { return hd->resp_seq.load(std::memory_order_acquire) == bl_seq_; }, bl_deadline_s_)) {
+        ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        if (const int lost = bl_loss_code(); lost != 0)
+            seabraid_lose(lost, "the helper on " + bl_name_ + " exited with layer " + std::to_string(hd->layer) + " in flight");
+        else
+            seabraid_lose(4, "the helper on " + bl_name_ + " did not answer layer " + std::to_string(hd->layer) + " within " +
+                            std::to_string((long long) bl_deadline_s_) + " s");
+        return true;
     }
     bl_pending_ = false;
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
-    if (!hd->ok) { err = "seabraid helper: " + seabraid::bounded_text(hd->err, sizeof hd->err); return false; }
-    if (out == nullptr) return true;
-    if (bl_per_token_) {
-        // The helper must echo what it did.  A per-pick answer to a per-token request, or a different row count, means
-        // the rows in `out` are not the n_tok weighted sums accumulate() expects: an error (like any helper error),
-        // never partial or mixed data.
-        if (hd->out_mode != seabraid::kOutPerToken || hd->out_rows != (int32_t) bl_ntok_) {
-            err = "seabraid helper: answered out_mode " + std::to_string(hd->out_mode) + ", " + std::to_string(hd->out_rows) +
-                  " rows to a per-token request of " + std::to_string((long long) bl_ntok_) + " tokens";
-            return false;
-        }
-        remote_opt_->accumulate(bl_->out(), *this);   // h_sum_ / h_mask_ filled exactly as for an in-process remote
-        return true;
-    }
-    // The per-pick echo, checked like the per-token one above: the helper writes one row per pick at its pick index
-    // and must report n_tok * k rows in kOutPerPick.  Any other answer means `out` is not laid out the way the copy
-    // below reads it, so it is an error, never a silent mix of rows.
-    if (hd->out_mode != seabraid::kOutPerPick || hd->out_rows != (int32_t) bl_npick_) {
-        err = "seabraid helper: answered out_mode " + std::to_string(hd->out_mode) + ", " + std::to_string(hd->out_rows) +
-              " rows to a per-pick request of " + std::to_string((long long) bl_npick_) + " picks";
-        return false;
-    }
-    const float* src = bl_->out();
-    for (const int32_t row : original_row_)
-        std::memcpy(out + (size_t) row * H, src + (size_t) row * H, (size_t) H * sizeof(float));
+    if (!hd->ok) { seabraid_lose(5, "seabraid helper: " + seabraid::bounded_text(hd->err, sizeof hd->err)); return true; }
+    if (out != nullptr) seabraid_accept_rows(out);
     return true;
+}
+
+void RemoteExperts::seabraid_copy_reply() {
+    // Copy only rows the protocol defines. A helper leaves unowned per-pick rows untouched.
+    const size_t count = bl_per_token_ ? (size_t) bl_ntok_ : original_row_.size();
+    bl_reply_.resize(count * H);
+    if (bl_per_token_) {
+        std::memcpy(bl_reply_.data(), bl_->out(), bl_reply_.size() * sizeof(float));
+    } else {
+        for (size_t i = 0; i < count; ++i)
+            std::memcpy(bl_reply_.data() + i * H, bl_->out() + (size_t) original_row_[i] * H, H * sizeof(float));
+    }
+}
+
+void RemoteExperts::seabraid_accept_rows(float* out) {
+    const auto* hd = bl_->header();
+    const int32_t mode = bl_per_token_ ? seabraid::kOutPerToken : seabraid::kOutPerPick;
+    const int64_t rows = bl_per_token_ ? bl_ntok_ : bl_npick_;
+    if (hd->out_mode != mode || hd->out_rows != rows) {
+        seabraid_lose(5, "seabraid helper: answered mode " + std::to_string(hd->out_mode) + " with " + std::to_string(hd->out_rows) +
+                        " rows; expected mode " + std::to_string(mode) + " with " + std::to_string(rows) + " rows");
+        return;
+    }
+    seabraid_copy_reply();
+    // Validate the same snapshot we publish: a late bad row must leave sums, masks and per-pick outputs untouched for CPU replay.
+    if (!seabraid::all_finite(bl_reply_.data(), bl_reply_.size())) {
+        seabraid_lose(5, "seabraid helper: non-finite decode result");
+        return;
+    }
+    if (bl_per_token_) {
+        remote_opt_->accumulate(bl_reply_.data(), *this);
+    } else {
+        for (size_t i = 0; i < original_row_.size(); ++i)
+            std::memcpy(out + (size_t) original_row_[i] * H, bl_reply_.data() + i * H, H * sizeof(float));
+    }
 }
 
 
@@ -815,7 +892,7 @@ bool RemoteExperts::seabraid_retier_blob(const seabraid::TierWireOp& op, const u
     plain.kind = seabraid::kTierSwap; plain.blob_slot = 0;
     uint8_t r = seabraid::kTierPending;
     // A closed card is refused before the slot is written (seabraid_round refuses it too, after the write, so this one saves the copy).
-    if (bl_closed_.load(std::memory_order_relaxed) != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out or tore a slot)"; return false; }
+    if (seabraid_closed() != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out, tore a slot, or its helper is gone)"; return false; }
     std::memcpy(bl_->blob(0), bytes, need);
     const bool ok = seabraid_round(&wire, &plain, 1, &r, nullptr, err);
     res = r;
@@ -839,7 +916,7 @@ bool RemoteExperts::seabraid_retier_file(const seabraid::TierWireOp& op, const s
     wire.kind = seabraid::kTierSwapFile; wire.blob_slot = 0; wire.helper = 0;
     plain.kind = seabraid::kTierSwap; plain.blob_slot = 0;
     uint8_t r = seabraid::kTierPending;
-    if (bl_closed_.load(std::memory_order_relaxed) != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out or tore a slot)"; return false; }
+    if (seabraid_closed() != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out, tore a slot, or its helper is gone)"; return false; }
     if (!seabraid::file_ref_to(bl_->blob(0), bl_->limits().blob_max, ref)) { err = "seabraid retier: a channel blob slot cannot hold a FileRef"; return false; }
     const bool ok = seabraid_round(&wire, &plain, 1, &r, nullptr, err);
     res = r;
@@ -861,11 +938,12 @@ bool RemoteExperts::seabraid_round(const seabraid::TierWireOp* ops, const seabra
         return false;
     }
     if (bl_fenced_) { err = "seabraid retier: re-entered while a tier round was already open"; return false; }
-    if (bl_closed_.load(std::memory_order_relaxed) != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out or tore a slot)"; return false; }
+    if (seabraid_closed() != 0) { err = "seabraid retier: this card is CLOSED (an earlier round timed out, tore a slot, or its helper is gone)"; return false; }
 
     // (1) Drain.  A request still in flight would be answered out of a slot that is about to move, and that
     // reply is well-formed and numerically wrong -- nothing in the protocol can detect it.
     if (bl_pending_ && !seabraid_helper_finish(nullptr, err)) return false;
+    if (seabraid_closed() != 0) { err = "seabraid retier: the drained request closed this card"; return false; }
 
     // (2) Close admission for the duration, on every exit path including the error ones.
     bl_fenced_ = true;
@@ -873,13 +951,15 @@ bool RemoteExperts::seabraid_round(const seabraid::TierWireOp* ops, const seabra
 
     const uint64_t seq = bl_->tier_submit(ops, n);
     bl_tier_seq_ = seq;
-    if (!seabraid::Channel::wait([&] { return bl_->tier_done(seq); }, 60)) {
-        err = "seabraid retier: the helper did not finish tier round " +
-              std::to_string((unsigned long long) seq) + " within 60 s";
+    if (!bl_wait([&] { return bl_->tier_done(seq); }, 60)) {
+        const int lost = bl_loss_code();   // 3: the helper exited during the round; 1: it is alive and did not answer
+        err = lost != 0 ? "seabraid retier: the helper exited during tier round " + std::to_string((unsigned long long) seq)
+                        : "seabraid retier: the helper did not finish tier round " +
+                          std::to_string((unsigned long long) seq) + " within 60 s";
         // FAIL CLOSED.  The Reopen above reopens admission on this return, and before this line it did so with
         // bl_held_ unchanged while the helper might still be applying the round: the next request routed from a
         // stale view and a well-formed wrong row was the result (N-card ladder review).  Now the card routes nothing.
-        seabraid_close(1, err);
+        seabraid_close(lost != 0 ? lost : 1, err);
         return false;
     }
 
@@ -958,8 +1038,27 @@ void RemoteExperts::seabraid_close(int why, const std::string& msg) {
     std::fill(bl_held_.begin(), bl_held_.end(), 0);
     std::fill(layers_present_.begin(), layers_present_.end(), 0);
     if (bl_) bl_->bump_epoch();
+    static const char* const kWhy[] = {"open", "tier round timed out", "torn slot or stale residency", "helper exited",
+                                       "layer deadline missed", "helper error or bad echo", "helper gone at start"};
     std::fprintf(stderr, "seabraid: card CLOSED (%s): %s; its experts now come from RAM / the drive for the rest of this session\n",
-                 why == 1 ? "tier round timed out" : "torn slot or stale residency", msg.c_str());
+                 why >= 1 && why <= 6 ? kWhy[why] : "unknown", msg.c_str());
+}
+
+void RemoteExperts::seabraid_lose(int why, const std::string& msg) {
+    seabraid_close(why, msg);
+    bl_pending_ = false;                          // the request is over: nothing will answer it
+    bl_rows_lost_ = !original_row_.empty();       // and its rows were never delivered: the caller computes them (owns(i) still names them)
+}
+
+int RemoteExperts::bl_loss_code() const {
+    const int off = bl_off_.load(std::memory_order_acquire);
+    return off != 0 ? off : (watch_ && watch_->lost() ? 3 : 0);
+}
+
+void RemoteExperts::bl_note_loss(int why, const std::string& msg) {
+    int none = 0;
+    if (bl_off_.compare_exchange_strong(none, why, std::memory_order_acq_rel))   // first loss only: one log line
+        std::fprintf(stderr, "seabraid: %s; the engine thread closes the card at its next layer request\n", msg.c_str());
 }
 
 int64_t RemoteExperts::seabraid_free_slots() const {
@@ -972,7 +1071,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
                                       size_t n, uint8_t* hit, std::string& err) {
     std::fill(hit, hit + n, 0);
     if (bl_) {   // seabraid: ask the helper process to copy them from its VRAM into the channel, 16 at a time
-        if (bl_closed_.load(std::memory_order_relaxed) != 0) return true;   // a closed card lends nothing: all misses
+        if (seabraid_closed() != 0) return true;   // a closed card lends nothing: all misses
         std::lock_guard<std::mutex> lock(read_mu_);
         seabraid::Header* hd = bl_->header();
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -988,10 +1087,19 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
             hd->blob_n = nb;
             const uint64_t want = ++bl_blob_seq_;
             hd->blob_req_seq.store(want, std::memory_order_release);
-            if (!seabraid::Channel::wait([&] { return hd->blob_resp_seq.load(std::memory_order_acquire) == want; }, 30)) {
-                err = "seabraid: the helper did not answer a cache read within 30 s";
+            if (!bl_wait([&] { return hd->blob_resp_seq.load(std::memory_order_acquire) == want; }, bl_deadline_s_)) {
+                // A lost helper or a missed deadline is a closed card and all misses, not an error: the prompt falls back to
+                // the file source for these blobs (it used to fail the prompt and, through it, the engine).
+                const int lost = bl_loss_code();
+                const std::string msg = lost != 0 ? "the helper on " + bl_name_ + " exited during a cache read"
+                                                  : "the helper on " + bl_name_ + " did not answer a cache read within " +
+                                                    std::to_string((long long) bl_deadline_s_) + " s";
+                // This runs on the prompt path's stager threads as well as the engine thread, and only the engine thread may
+                // rewrite the held bitmaps (D3): the engine thread closes here, any other thread records the loss for it.
+                if (std::this_thread::get_id() == bl_thread_) seabraid_close(lost != 0 ? lost : 4, msg);
+                else bl_note_loss(lost != 0 ? lost : 4, msg);
                 std::fill(hit, hit + n, 0);
-                return false;
+                return true;
             }
             for (int i = 0; i < nb; ++i)
                 if (hd->blob_hit[i]) {

@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+namespace seabraid { class PeerWatch; }
+
 #if defined(STRATA_HYBRID)
 extern "C" int strata_hybrid_is_hip_device(int ordinal);
 extern "C" int strata_hybrid_hip_index(int ordinal);
@@ -30,7 +32,7 @@ class RemoteExpertOpt;
 /// dense weights and state; results return through the existing pinned CPU rows.
 class RemoteExperts {
 public:
-    RemoteExperts() = default;
+    RemoteExperts();   // out of line: watch_ holds a PeerWatch, complete only in remote_experts.cpp
     ~RemoteExperts();
     RemoteExperts(const RemoteExperts&) = delete;
     RemoteExperts& operator=(const RemoteExperts&) = delete;
@@ -62,7 +64,14 @@ public:
         const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         return layer >= 0 && expert >= 0 && expert < n_expert_ && i < tier_suspect_.size() && tier_suspect_[i] != 0;
     }
-    int seabraid_closed() const { return bl_closed_.load(std::memory_order_relaxed); }
+    /// Closed for the session: 1 timeout, 2 torn/stale residency, 3 exited, 4 deadline,
+    /// 5 invalid answer, 6 absent at startup. Also detects an idle helper's exit.
+    int seabraid_closed() const {
+        const int c = bl_closed_.load(std::memory_order_relaxed);
+        return c != 0 ? c : bl_loss_code();
+    }
+    bool rows_lost() const { return bl_rows_lost_; }
+    void set_seabraid_deadline_for_test(double seconds) { bl_deadline_s_ = seconds; }
     /// seabraid: this tier is served by a helper process of another GPU vendor over shared memory.
     bool seabraid() const { return bl_ != nullptr; }
 #if defined(STRATA_HYBRID)
@@ -169,7 +178,7 @@ public:
     /// Checks the expert process offers a prefill region this engine can use (fp16 rows, `k` picks per token) and sets the
     /// cost model's rates.  False with an error naming both sides' values; the caller then reads prompts as before.
     bool prefill_open(int64_t k, std::string& err);
-    bool prefill_usable() const { return bl_ != nullptr && pf_open_ && !pf_dead_; }
+    bool prefill_usable() const { return bl_ != nullptr && pf_open_ && !pf_dead_ && seabraid_closed() == 0; }
     /// The per-chunk choice (byte/time model, remote_prefill.hpp), logged once per prompt.  Never compute when unusable.
     /// `row_bytes`: the row element size the chunk's layers will send (4 on a fused-path engine, else 2).
     PrefillChoice prefill_choose(int64_t tokens, bool stream_all, int64_t layers, int64_t hidden, int64_t k, int row_bytes = 2);
@@ -201,18 +210,45 @@ private:
     bool seabraid_open(int slots, int64_t layers, int64_t experts,
                       const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
                       std::vector<uint8_t>& claimed, std::string& err, bool auto_size);
+    /// D7: open() for a channel whose helper is already gone: a closed card (code 6) with the channel mapped, nothing published.
+    bool seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, int64_t layers, int64_t experts, const std::string& why);
     bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                        const int32_t* kind, const int32_t* primary_res, std::string& err);
     bool seabraid_helper_finish(float* out, std::string& err);
+    void seabraid_copy_reply();
+    void seabraid_accept_rows(float* out);
     void seabraid_close(int why, const std::string& msg);
+    /// A request's helper is gone, late or wrong: close the card and give the request's rows back to the caller (rows_lost()).
+    /// WHY a function of its own: close alone leaves bl_pending_ set and says nothing about the rows; every loss site needs
+    /// both, and one function is how they stay the same (D6: every unusable answer is treated one way).
+    void seabraid_lose(int why, const std::string& msg);
+    /// The one wait every seabraid wait goes through: returns pred() once pred() holds OR the helper is lost.  WHY here and not
+    /// at each call site: a wait that forgets the loss test is the 30 s hang of the L1 run (checker: check_pid_probes).
+    template <class P> bool bl_wait(P pred, double timeout_s) {
+        seabraid::Channel::wait([&] { return pred() || bl_loss_code() != 0; }, timeout_s);
+        return pred();
+    }
+    /// 0 = no loss seen; else the close code: a loss recorded off the engine thread (bl_off_), else 3 when the exit watch fired.
+    /// Defined in remote_experts.cpp, where PeerWatch is complete.
+    int bl_loss_code() const;
+    /// A loss met by the prompt path's threaded stager.  WHY it only records: seabraid_close rewrites bl_held_ and
+    /// layers_present_, which the engine thread reads without locks (D3), so only the engine thread runs it; the next
+    /// begin() sees this code in seabraid_closed() and does.
+    void bl_note_loss(int why, const std::string& msg);
     /// The round both seabraid_retier entry points run.  `wire` goes to the helper; `plain` is the same ops as plain swaps/loads, which is
     /// what the residency checks (tier_residency_consistent) judge.
     bool seabraid_round(const seabraid::TierWireOp* wire, const seabraid::TierWireOp* plain, int32_t n, uint8_t* res,
                        std::vector<uint8_t>* claimed, std::string& err);
     void tier_quarantine(int64_t layer, int64_t expert);
     std::unique_ptr<seabraid::Channel> bl_;
+    /// Watches the helper's pid + start time (pidfd + /proc stat, no signal ever sent): sets one atomic when it exits (D1/D2).
+    std::unique_ptr<seabraid::PeerWatch> watch_;
+    std::string bl_name_;                  ///< the channel's name, for the log lines that name the helper
     std::vector<uint8_t> bl_held_;
     std::atomic<int> bl_closed_{0};        ///< see seabraid_closed(); atomic: the prompt path's stager reads holds() off-thread
+    std::atomic<int> bl_off_{0};           ///< a loss code recorded off the engine thread, see bl_note_loss()
+    bool bl_rows_lost_ = false;            ///< see rows_lost()
+    double bl_deadline_s_ = 30;            ///< how long one layer request may take before the helper counts as lost
     std::vector<uint8_t> tier_suspect_;    ///< HELPER SIDE: quarantined cells, see tier_suspect()
     std::vector<std::pair<int32_t, int32_t>> tier_written_;   ///< HELPER SIDE: cells this round's fills wrote
     /// Swaps whose replace() is waiting on tier_sync().  Residency must not move until the copy
@@ -227,6 +263,7 @@ private:
     bool bl_per_token_ = false;            ///< the request in flight asked for kOutPerToken (--remote-expert-opt): finish() checks the echo
     int64_t bl_ntok_ = 0;                  ///< its n_tok: the rows the helper must report
     int64_t bl_npick_ = 0;                 ///< n_tok * k: the rows a per-pick answer must report
+    std::vector<float> bl_reply_;           ///< Engine-owned scratch; reused across layers, packed by original_row_ in per-pick mode.
     uint64_t bl_seq_ = 0;
     uint64_t bl_blob_seq_ = 0;
     RemoteExpertOpt* remote_opt_ = nullptr;

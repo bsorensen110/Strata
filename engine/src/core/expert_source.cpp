@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/lost_rows.hpp"
 #include "strata/core/tail_skip_policy.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
@@ -5603,6 +5604,39 @@ bool ExpertDispatch::fetch_can(int64_t layer) const {
            src != nullptr && src->pcie_layer(layer);
 }
 
+namespace {
+// A helper that was lost while it held this layer's request (RemoteExperts::rows_lost()) delivered none of the rows it owned.
+// DEFENCE (D5): computed HERE, not inside RemoteExperts, because this dispatch already owns how an expert runs on the CPU
+// (source, pool, kernels) and a second owner of that would drift; D4 prefill does the same ("card 1 computes the handed-over
+// picks itself").  The rows are the plain per-pick expert outputs, exactly what a CPU pick yields, so the combine weights them
+// with the router's own weights whether or not --remote-expert-opt was on (h_mask_ stays 0 for these picks).
+// A null blob fails like the main loop's "could not produce a blob" path.
+bool lost_blob_missing(ExpertDispatch& d, int64_t expert) {
+    d.failed = true;
+    d.fail = "the expert source could not produce a blob";
+    d.fail_layer = d.layers;
+    d.fail_expert = expert;
+    ++d.missing;
+    return false;
+}
+
+bool redo_lost_rows_single(ExpertDispatch& d, const int32_t* ids, int64_t k, float* out, int64_t n_embd, int r) {
+    using namespace strata::kernels::cpu;
+    int64_t njobs = 0;
+    for (int64_t i = 0; i < k; ++i) {
+        if (!d.remote[r]->owns(i)) continue;
+        const uint8_t* b = d.src->blob(d.layers, ids[i]);
+        if (b == nullptr) return lost_blob_missing(d, ids[i]);
+        ExpertJob& j = d.jobs[(size_t) njobs++];   // d.jobs holds k entries (resized at the top of the dispatch)
+        j.blob = b; j.act = &d.act; j.out = out + (size_t) i * (size_t) n_embd; j.weight = 1.0f; j.slot = (int) i;
+    }
+    if (njobs == 0) return true;
+    if (d.split_rows) d.pool->run_split(d.jobs.data(), (int) njobs);
+    else d.pool->run(d.jobs.data(), (int) njobs);
+    return true;
+}
+}  // namespace
+
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
@@ -5727,6 +5761,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        for (int r = 0; r < d.remote_count; ++r)   // a helper lost mid-request: its picks are computed here, the engine goes on
+            if (d.remote[r]->rows_lost() && !redo_lost_rows_single(d, ids, k, out, n_embd, r)) return;
     }
     ++d.layers;
     d.experts += k;
@@ -5756,6 +5792,53 @@ int tail_skip_rank() {
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
 namespace {
+void quantize_window_act(ExpertDispatch& d, const strata::kernels::cpu::ExpertLayout& lay, bool native, const float* x_f, int64_t t) {
+    using namespace strata::kernels::cpu;
+    if (native && q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))
+        act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+    else if (native)
+        native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+    else
+        act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+}
+
+bool redo_lost_rows_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out, int r,
+                          strata::kernels::cpu::NativeArithmetic arithmetic) {
+    using namespace strata::kernels::cpu;
+    const ExpertLayout& lay = expert_layout();
+    const bool native = lay.native;
+    static thread_local std::vector<uint8_t> lost;
+    static thread_local LostRowsPlan plan;
+    static thread_local std::vector<ExpertJobMulti> jobs;
+    lost.assign((size_t) (n_tok * k), 0);
+    for (int64_t i = 0; i < n_tok * k; ++i) lost[(size_t) i] = d.remote[r]->owns(i) ? 1 : 0;
+    plan_lost_rows(ids, lost.data(), n_tok, k, d.n_expert, MAXT, plan);
+    // The fork may defer activation quantization to its CPU pool.
+    d.pool->clear_act_quant();
+    for (int64_t t = 0; t < n_tok; ++t)
+        if (plan.need_act[(size_t) t]) quantize_window_act(d, lay, native, x_f, t);
+    jobs.assign(plan.jobs.size(), ExpertJobMulti{});
+    for (size_t q = 0; q < plan.jobs.size(); ++q) {
+        const uint8_t* b = d.src->blob(d.layers, plan.jobs[q].expert);
+        if (b == nullptr) return lost_blob_missing(d, plan.jobs[q].expert);
+        ExpertJobMulti& jb = jobs[q];
+        jb.blob = b;
+        for (const int32_t i : plan.jobs[q].entries) {
+            const size_t t = (size_t) (i / k);
+            jb.act[jb.nt] = &d.act_multi[t];
+            jb.nact[jb.nt] = native ? d.nact_multi.data() + t * kNativeActBytes : nullptr;
+            jb.out[jb.nt] = out + (size_t) i * H;
+            ++jb.nt;
+            ++d.multi_entries;
+        }
+    }
+    if (jobs.empty()) return true;
+    if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], jobs.data(), (int) jobs.size(), arithmetic);
+    else d.pool->run_split_multi(jobs.data(), (int) jobs.size());
+    if (d.plan != nullptr) d.plan->cpu_jobs += (int) jobs.size();
+    return true;
+}
+
 int batch_tail_skip_rank() {
     static const int r = [] {
         const char* v = std::getenv("STRATA_BATCH_TAIL_SKIP");
@@ -6260,12 +6343,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         } else {
             for (int qi = 0; qi < n_act_toks; ++qi) {
                 const int t = act_toks[qi];
-                if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))
-                    act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-                else if (native)
-                    native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
-                else
-                    act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                quantize_window_act(d, lay, native, x_f, t);
             }
         }
     }
@@ -6554,6 +6632,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        for (int r = 0; r < d.remote_count; ++r)   // a helper lost mid-request: its picks are computed here, the engine goes on
+            if (d.remote[r]->rows_lost() && !redo_lost_rows_multi(d, x_f, ids, n_tok, k, out, r, arithmetic)) return;
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

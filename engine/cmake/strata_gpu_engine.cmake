@@ -403,6 +403,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(remote_prefill_test PRIVATE strata_engine)
     add_test(NAME remote_prefill_test COMMAND remote_prefill_test)
     set_tests_properties(remote_prefill_test PROPERTIES TIMEOUT 120)
+    # HL-FIX: a helper that exits, goes mute or answers wrongly closes its card instead of ending the engine (real forked helpers
+    # killed with raise(SIGKILL); CPU only) and the pure plan of the rows the engine then computes itself (L1-L10).
+    add_executable(seabraid_helper_loss_test tests/core/seabraid_helper_loss_test.cpp)
+    target_link_libraries(seabraid_helper_loss_test PRIVATE strata_engine)
+    add_test(NAME seabraid_helper_loss_test COMMAND seabraid_helper_loss_test)
+    set_tests_properties(seabraid_helper_loss_test PROPERTIES TIMEOUT 120)
+    add_executable(lost_rows_test tests/core/lost_rows_test.cpp)
+    target_include_directories(lost_rows_test PRIVATE include)
+    add_test(NAME lost_rows_test COMMAND lost_rows_test)
+    set_tests_properties(lost_rows_test PROPERTIES TIMEOUT 120)
     # D4's host-side layer plan (include/strata/prefill/d4_plan.hpp): D4 never changes card 1's own expert path; the split of a
     # layer's picks.  CPU only.
     add_executable(d4_plan_test tests/prefill/d4_plan_test.cpp)
