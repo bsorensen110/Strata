@@ -1163,4 +1163,10 @@ option(STRATA_SEABRAID_BUILD_HELPERS "Build Seabraid out-of-process helper and s
 set(SEABRAID_STRATA_SOURCE_DIR "" CACHE PATH "seabraid checkout that provides the external expert helper (empty: none)")
 if(STRATA_SEABRAID_BUILD_HELPERS AND SEABRAID_STRATA_SOURCE_DIR AND TARGET strata)
   add_subdirectory("${SEABRAID_STRATA_SOURCE_DIR}/strata-ext" "${CMAKE_BINARY_DIR}/seabraid-strata-ext")
+  # D7 re-tiering call site (seabraid_retier target, strata-ext).  Linked and defined here, in the directory that owns `strata`,
+  # so a build without SEABRAID_STRATA_SOURCE_DIR (or with an older checkout) compiles none of the --retier code.
+  if(TARGET seabraid_retier)
+    target_link_libraries(strata PRIVATE seabraid_retier)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_SEABRAID_RETIER=1)
+  endif()
 endif()

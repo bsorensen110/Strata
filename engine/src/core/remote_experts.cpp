@@ -765,6 +765,12 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
     return true;
 }
 
+int64_t RemoteExperts::seabraid_free_slots() const {
+    int64_t held = 0;
+    for (const uint8_t v : bl_held_) held += v != 0;
+    return bl_resident_ > held ? bl_resident_ - held : 0;
+}
+
 bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst,
                                       size_t n, uint8_t* hit, std::string& err) {
     std::fill(hit, hit + n, 0);

@@ -76,6 +76,9 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
+#if defined(STRATA_HAVE_SEABRAID_RETIER)   // seabraid D7 live re-tiering: only when built with -DSEABRAID_STRATA_SOURCE_DIR
+#include "strata/seabraid/retier_loop.hpp"
+#endif
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -1119,6 +1122,9 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    seabraid::RetierConfig retier;   ///< --retier*: seabraid D7 live re-tiering (default off; strata-ext/include/strata/seabraid/retier_loop.hpp)
+#endif
     int adapt_swaps = 96;
     bool adapt_swaps_given = false;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
@@ -1568,6 +1574,9 @@ void usage() {
                  "                       default 0; quality gate required before production use\n"
 #endif
                  );
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    std::fputs(seabraid::retier_help(), stderr);
+#endif
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -4149,6 +4158,9 @@ int main(int argc, char** argv) {
     bool have_tokens = false;
     bool have_logits_stride = false;
     bool ram_keep_by_flag = false;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    std::string retier_err;
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -4602,6 +4614,11 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        else if (const int rr = seabraid::retier_parse_flag(a, next, o.retier, retier_err); rr != 0) {
+            if (rr == 2) { std::fprintf(stderr, "strata generate: %s\n", retier_err.c_str()); return 2; }
+        }
+#endif
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -4621,6 +4638,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         i8::set_projection_modes(modes);
+    }
+#endif
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    // Disabled retiering has no runtime driver, so check the completed argv even when no helper will open.
+    if (!seabraid::retier_check_flags(o.retier, o.serve, retier_err)) {
+        std::fprintf(stderr, "strata generate: %s\n", retier_err.c_str());
+        return 2;
     }
 #endif
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
@@ -10837,6 +10861,10 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    std::unique_ptr<seabraid::RetierLoop> retier_loop;     // seabraid D7: stays null unless --retier is on and checked
+    strata::core::RemoteExperts* retier_re = nullptr;     // the helper tier the loop drives
+#endif
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
@@ -16085,6 +16113,22 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_BATCH_PCIE_AUTO");
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        if (o.retier.mode != seabraid::RetierMode::kOff) {   // seabraid D7: fail fast, before the first request, never run with zero heat
+            for (int r = 0; r < 3; ++r)
+                if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].seabraid()) retier_re = &remote_experts[(size_t) r];
+            std::string rerr;
+            if (!seabraid::retier_check(o.retier, o.adapt_every, o.adapt_swaps, drive.d.usage.size(), g.n_layers * g.n_expert, retier_re != nullptr, rerr)) {
+                std::fprintf(stderr, "strata serve: %s\n", rerr.c_str());
+                return 2;
+            }
+            retier_loop = std::make_unique<seabraid::RetierLoop>(o.retier, g.n_layers, g.n_expert);   // built on the engine thread: the only one that may tick it
+            std::fprintf(stderr, "strata serve: seabraid re-tiering %s: a round every %d windows, %d moves, margin %.2f, cooldown %d rounds, layer ceiling %.3f\n",
+                         o.retier.mode == seabraid::RetierMode::kZeroOp ? "ZERO-OP (no ops are sent)" : "ON", o.retier.every_windows,
+                         o.retier.policy.max_moves_per_round, o.retier.policy.promote_margin, o.retier.policy.cooldown_rounds,
+                         o.retier.policy.max_helper_layer_share);
+        }
+#endif
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && (o.batch == 0 || batch_pcie_auto) && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
@@ -25117,6 +25161,14 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+                // seabraid D7: the one window-boundary hook.  Engine thread; this window's adapt thread was joined at the end of the
+                // last one and the next is not started yet, so nothing else touches usage or the helper's residency here.  tick()
+                // applies a finished plan through seabraid_retier (which drains and fences) and snapshots heat for the next round.
+                if (retier_loop)
+                    retier_loop->tick(drive.d.usage.data(), drive.d.usage.size(), retier_re->seabraid_held(), retier_re->seabraid_free_slots(), !ajob,
+                                      [&](const seabraid::TierWireOp* ops, int32_t n, uint8_t* res, std::string& e) { return retier_re->seabraid_retier(ops, n, res, nullptr, e); });
+#endif
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
