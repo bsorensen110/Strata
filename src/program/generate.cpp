@@ -54,6 +54,9 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+// the chunk manager of the streamed layer's host copy lives beside layer.cpp (src/core); the option stage only
+// turns it on, and qsa_state_init is the one that reads kv_host_grow_enabled()
+#include "kv_host_chunks.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -682,6 +685,8 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    bool kv_host_grow = false;         ///< the streamed layer's host K/V copy pinned in chunks (--kv-host-grow,
+                                       ///< STRATA_KV_HOST_GROW=1; works WITH --kv-resident and --batch)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -1072,6 +1077,11 @@ void usage() {
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
                  "                       allocated at start\n"
+                 "  --kv-host-grow       with --kv-resident: the host copy of each streamed layer is one span,\n"
+                 "                       pinned 16 MiB at a time instead of all at once, and the log says where it\n"
+                 "                       stopped if RAM runs out (STRATA_KV_HOST_GROW=1/0 also). Default: the whole\n"
+                 "                       copy pinned in one go. Works with --batch; unlike --kv-grow this is the\n"
+                 "                       host copy, not the K/V in VRAM\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -3487,6 +3497,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--kv-host-grow") o.kv_host_grow = true;
+        else if (a == "--no-kv-host-grow") o.kv_host_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -6804,6 +6816,15 @@ int main(int argc, char** argv) {
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
+        }
+        // the elastic HOST copy (--kv-host-grow): a streamed layer's pinned K/V copy, chunk by chunk
+        // (kv_host_chunks.hpp, qsa_state_init). Deliberately NOT gated the way --kv-grow is: no multi-GPU, batch,
+        // --vram-elastic or --peer-device clause, because it works WITH --kv-resident and --batch - a streamed
+        // session on a batched server is the machine this is for. A run with no mode-1 state never reaches it.
+        {
+            const char* hv = std::getenv("STRATA_KV_HOST_GROW");
+            const bool asked = hv != nullptr && hv[0] != '\0' ? hv[0] != '0' : o.kv_host_grow;
+            strata::core::kv_host_grow_set(asked);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");

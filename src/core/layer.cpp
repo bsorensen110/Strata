@@ -4,6 +4,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
+#include "kv_host_chunks.hpp"   // --kv-host-grow: the host copy of a streamed layer, pinned chunk by chunk
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -928,16 +929,51 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
-            if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
-                                 "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            return 0;
+        // --kv-host-grow (PHASE A): the streamed layer's copy is one span, reserved as wide as before and pinned
+        // 16 MiB at a time (kv_host_chunks.hpp), so that a later phase can leave the tail of it unbacked. This
+        // phase commits the FULL span right here, which is what today's kernels and the DMA builders expect: the
+        // base and every offset below are the same ones either way. Mode 1 only - a ring or drafter state and
+        // every mode-0 state (the elastic K/V, g_kv_elastic) keep the path below, byte for byte.
+        bool elastic = false;
+        if (p.mode == 1 && strata::core::kv_host_grow_enabled() && strata::core::kv_host_uva_probe() &&
+            (h = (uint8_t*) strata::core::kv_host_span_create(bytes)) != nullptr) {
+            // the probe tested the UVA identity the design rests on; the real span is checked once too, and a
+            // driver that maps it to another device address drops to the path below rather than handing the
+            // kernels a base their offsets do not belong to.
+            void* dv = nullptr;
+            if (cudaHostGetDevicePointer(&dv, h, 0) != cudaSuccess || dv != (void*) h) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata: host KV elastic off: the span at %p has device pointer %p, not the "
+                                     "host pointer its arrays are carved from\n", (void*) h, dv);
+                h = nullptr;
+            } else if (!strata::core::kv_host_span_commit(h, bytes)) {
+                h = nullptr;   // the committer said where it stopped; this state falls back, the next still tries
+            } else {
+                d = (uint8_t*) dv;
+                elastic = true;
+                g_kv_host_bytes += bytes;   // the census the startup summary prints, unchanged by the new path
+                // one line per state, so a boot can be counted against the 36 of production (12 layers, 3 sessions)
+                static int elastic_states = 0;
+                std::fprintf(stderr, "strata: host KV elastic ON: committed %.2f MiB of %.2f MiB span in %d MiB "
+                                     "chunks (state %d layer)\n",
+                             (double) strata::core::kv_host_span_committed(h) / 1048576.0,
+                             (double) strata::core::kv_host_span_total(h) / 1048576.0,
+                             (int) (strata::core::kKvHostChunkBytes / 1048576), elastic_states++);
+            }
         }
-        g_kv_host_bytes += bytes;
+        // the path of every build before --kv-host-grow, and the fallback of an elastic state the driver refused
+        if (!elastic) {
+            if ((h = kv_host_alloc(bytes)) == nullptr ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
+                if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                     "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
+                                     "or run without --kv-resident\n", (double) bytes / 1073741824.0,
+                                     (double) g_kv_host_bytes / 1073741824.0);
+                return 0;
+            }
+            g_kv_host_bytes += bytes;
+        }
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
