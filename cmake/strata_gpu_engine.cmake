@@ -1341,6 +1341,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_steps_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_steps_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_steps_parity COMMAND kv_steps_parity)
+  # --kv-host-grow phase A: the UVA + split-registration probe and the chunked span committer, against the real driver
+  add_executable(kv_host_chunks_smoke tests/kv_host_chunks_smoke.cpp)
+  target_include_directories(kv_host_chunks_smoke PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+  target_link_libraries(kv_host_chunks_smoke PRIVATE strata_engine ${_strata_gpu_runtime_target})
+  add_test(NAME kv_host_chunks_smoke COMMAND kv_host_chunks_smoke)
   # #783 PR-e: the device-built expert plan (parallel grouping + prefix scan) against a host replay of its contract
   add_executable(resident_plan_parity src/kernels/resident_plan_parity.cpp)
   target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
