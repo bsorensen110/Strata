@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <utility>
 #include <cstring>
+#include <cmath>
+#include <functional>
+#include <limits>
 
 // (not in a SYCL build: its CUDA names are a compatibility layer without the PCI ids NVML is matched by)
 #if defined(_WIN32) && !defined(STRATA_EC_NO_VMM) && !defined(SYCL_LANGUAGE_VERSION)
@@ -309,6 +312,137 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+bool read_expert_profile_heat(const std::string& path, int64_t n_layers, int64_t n_expert,
+                              std::vector<double>& heat, std::string& err) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        err = "read_expert_profile_heat: cannot open " + path;
+        return false;
+    }
+    char magic[4] = {};
+    uint32_t hdr[3] = {};
+    if (std::fread(magic, 1, 4, f) != 4 || std::fread(hdr, 4, 3, f) != 3 ||
+        std::memcmp(magic, "STRH", 4) != 0 || hdr[0] != 1 ||
+        (int64_t) hdr[1] != n_layers || (int64_t) hdr[2] != n_expert ||
+        n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535 ||
+        (size_t) n_layers > std::numeric_limits<size_t>::max() / (size_t) n_expert ||
+        (size_t) n_layers * (size_t) n_expert > std::numeric_limits<size_t>::max() / sizeof(double)) {
+        std::fclose(f);
+        err = "read_expert_profile_heat: invalid header or model dimensions in " + path;
+        return false;
+    }
+    const size_t count = (size_t) n_layers * (size_t) n_expert;
+    std::vector<double> values(count);
+    if (std::fread(values.data(), sizeof(double), count, f) != count || std::fgetc(f) != EOF || std::ferror(f)) {
+        std::fclose(f);
+        err = "read_expert_profile_heat: truncated or oversized heat file " + path;
+        return false;
+    }
+    std::fclose(f);
+    if (std::any_of(values.begin(), values.end(), [](double v) { return !std::isfinite(v) || v < 0.0; })) {
+        err = "read_expert_profile_heat: invalid heat value in " + path;
+        return false;
+    }
+    heat = std::move(values);
+    return true;
+}
+
+bool write_expert_profile_heat(const std::string& path, int64_t n_layers, int64_t n_expert,
+                               const std::vector<double>& heat, std::string& err) {
+    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535 ||
+        (size_t) n_layers > std::numeric_limits<size_t>::max() / (size_t) n_expert ||
+        (size_t) n_layers * (size_t) n_expert > std::numeric_limits<size_t>::max() / sizeof(double) ||
+        heat.size() != (size_t) n_layers * (size_t) n_expert ||
+        std::any_of(heat.begin(), heat.end(), [](double v) { return !std::isfinite(v) || v < 0.0; })) {
+        err = "write_expert_profile_heat: invalid model dimensions or heat";
+        return false;
+    }
+    const uint32_t hdr[3] = {1u, (uint32_t) n_layers, (uint32_t) n_expert};
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        err = "write_expert_profile_heat: cannot create " + tmp;
+        return false;
+    }
+    bool ok = std::fwrite("STRH", 1, 4, f) == 4 && std::fwrite(hdr, 4, 3, f) == 3 &&
+              std::fwrite(heat.data(), sizeof(double), heat.size(), f) == heat.size();
+    ok = (std::fclose(f) == 0) && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) {
+        std::filesystem::remove(tmp, ec);
+        err = "write_expert_profile_heat: cannot write " + path;
+        return false;
+    }
+    return true;
+}
+
+std::vector<int64_t> uniform_expert_cache_quotas(const std::vector<int64_t>& slot_bytes, int64_t n_expert,
+                                                uint64_t byte_budget) {
+    if (slot_bytes.empty() || n_expert <= 0) return {};
+    uint64_t bytes_per_round = 0;
+    for (const int64_t bytes : slot_bytes) {
+        if (bytes <= 0 || (uint64_t) bytes > std::numeric_limits<uint64_t>::max() - bytes_per_round) return {};
+        bytes_per_round += (uint64_t) bytes;
+    }
+    const int64_t q = std::min<int64_t>(n_expert, (int64_t) std::min<uint64_t>(
+                                                           byte_budget / bytes_per_round,
+                                                           (uint64_t) std::numeric_limits<int64_t>::max()));
+    return q > 0 ? std::vector<int64_t>(slot_bytes.size(), q) : std::vector<int64_t>{};
+}
+
+std::vector<int64_t> learned_expert_cache_quotas(const std::vector<double>& heat,
+                                                 const std::vector<int64_t>& slot_bytes, int64_t n_expert,
+                                                 uint64_t byte_budget) {
+    if (slot_bytes.empty() || n_expert <= 0 ||
+        (size_t) n_expert > std::numeric_limits<size_t>::max() / slot_bytes.size() ||
+        heat.size() != slot_bytes.size() * (size_t) n_expert ||
+        std::any_of(slot_bytes.begin(), slot_bytes.end(), [](int64_t b) { return b <= 0; }) ||
+        std::any_of(heat.begin(), heat.end(), [](double v) { return !std::isfinite(v) || v < 0.0; }))
+        return {};
+    const std::vector<int64_t> uniform = uniform_expert_cache_quotas(slot_bytes, n_expert, byte_budget);
+    if (uniform.empty() || std::none_of(heat.begin(), heat.end(), [](double v) { return v > 0.0; })) return uniform;
+    int64_t slot_limit = 0;
+    for (const int64_t quota : uniform) {
+        if (quota > std::numeric_limits<int64_t>::max() - slot_limit) return {};
+        slot_limit += quota;
+    }
+
+    std::vector<std::vector<double>> ranked(slot_bytes.size());
+    uint64_t used = 0;
+    for (size_t layer = 0; layer < slot_bytes.size(); ++layer) {
+        const uint64_t cost = (uint64_t) slot_bytes[layer];
+        if (cost > std::numeric_limits<uint64_t>::max() - used) return {};
+        used += cost;   // floor each layer at one slot
+        ranked[layer].assign(heat.begin() + (ptrdiff_t) (layer * (size_t) n_expert),
+                             heat.begin() + (ptrdiff_t) ((layer + 1) * (size_t) n_expert));
+        std::sort(ranked[layer].begin(), ranked[layer].end(), std::greater<double>());
+    }
+    if (used > byte_budget) return {};
+    std::vector<int64_t> quotas(slot_bytes.size(), 1);
+    int64_t assigned = (int64_t) quotas.size();
+    for (;;) {
+        if (assigned >= slot_limit) break;
+        size_t best = slot_bytes.size();
+        long double best_value = 0.0L;
+        for (size_t layer = 0; layer < slot_bytes.size(); ++layer) {
+            const int64_t next = quotas[layer];
+            if (next >= n_expert || (uint64_t) slot_bytes[layer] > byte_budget - used) continue;
+            const long double value = (long double) ranked[layer][(size_t) next] / (long double) slot_bytes[layer];
+            if (value > best_value ||
+                (value == best_value && best != slot_bytes.size() && quotas[layer] < quotas[best])) {
+                best = layer;
+                best_value = value;
+            }
+        }
+        if (best == slot_bytes.size()) break;
+        ++quotas[best];
+        ++assigned;
+        used += (uint64_t) slot_bytes[best];
+    }
+    return quotas;
 }
 
 ExpertCache::~ExpertCache() { close(); }
@@ -626,6 +760,8 @@ void ExpertCache::close() {
     sealed_ = false;
     layer_next_.clear();
     layer_count_.clear();
+    layer_quotas_.clear();
+    layer_begin_.clear();
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
@@ -634,9 +770,39 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
     lo = 0;
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (layer_quotas_.size() == (size_t) n_layers_ && layer_begin_.size() == (size_t) n_layers_ + 1) {
+        lo = layer_begin_[(size_t) layer];
+        hi = layer_begin_[(size_t) layer + 1];
+        return;
+    }
     const int64_t q = slots_ / n_layers_;
     lo = layer * q;
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+}
+
+bool ExpertCache::set_layer_quotas(const std::vector<int64_t>& quotas, std::string& err) {
+    if (quotas.size() != (size_t) n_layers_ || n_layers_ <= 0 || slots_ <= 0) {
+        err = "ExpertCache::set_layer_quotas: quota count does not match the opened cache";
+        return false;
+    }
+    std::vector<int64_t> begins(quotas.size() + 1, 0);
+    for (size_t i = 0; i < quotas.size(); ++i) {
+        if (quotas[i] <= 0 || quotas[i] > n_expert_ || quotas[i] > slots_ - begins[i]) {
+            err = "ExpertCache::set_layer_quotas: a quota is out of range";
+            return false;
+        }
+        begins[i + 1] = begins[i] + quotas[i];
+    }
+    if (begins.back() != slots_) {
+        err = "ExpertCache::set_layer_quotas: quotas do not cover the opened cache";
+        return false;
+    }
+    layer_quotas_ = quotas;
+    layer_begin_ = std::move(begins);
+    layer_next_.resize(quotas.size());
+    layer_count_.assign(quotas.size(), 0);
+    for (size_t i = 0; i < quotas.size(); ++i) layer_next_[i] = (int32_t) layer_begin_[i];
+    return true;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {

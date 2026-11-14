@@ -158,7 +158,7 @@ Branch: `feat/vram-structural` (worktree `~/scratch/Strata-vram-structural`, sta
 - **Skipped with reason**:
   - `expert_cache_segmented_test` and `vmm_test` were built but not run: both use device virtual memory and would allocate GPU memory.
   - No live `--vram-elastic` engine run or default-vs-elastic device measurement was performed because the production GPU is in use.
-  - `STRATA_EC_NO_VMM` was preserved in code but not separately configured as a second build variant.
+  - A `STRATA_EC_NO_VMM` HIP host `-fsyntax-only` compile passed after the later quota change; a full second configured build remains unrun.
 
   ## Phase 2 (Audit Finding 11b): Safe Mapped-Prefix Guard; Shared-Pool Transfer Deferred
 
@@ -182,3 +182,25 @@ Branch: `feat/vram-structural` (worktree `~/scratch/Strata-vram-structural`, sta
     - Map-on-demand sharing, cross-pool handle transfer, verifier graph/tap pooling, explicit access revocation for shared chunks, and fault injection into device VMM are deferred because the producer/consumer ownership and graph lifetime cannot be proven from current locks/events.  See [`DESIGN-NOTES.md`](DESIGN-NOTES.md).
     - The host test validates only the mapped-prefix policy.  Device wraparound, allocation failure, VMM handle reuse, and graph replay remain GPU-only and pending.
     - No GPU test, engine, or live resize command was run.
+
+## Phase 3 (Audit Finding 12): Startup-Only Learned Layer Quotas
+
+- **Commit**: `[Engine] allocate startup cache quotas from learned heat`
+- **What changed**:
+  - Added opt-in `--expert-cache-quota auto`.  It loads per-expert routing heat from `<expert-profile>.heat`, assigns integer per-layer slot quotas by marginal heat per byte, preserves the uniform plan's total slot count, respects each native layer's slot stride, and floors every layer at one slot.  Missing or all-zero heat falls back to uniform quotas.
+  - `--expert-profile-save` now writes the heat sidecar atomically; malformed dimensions, invalid counts, and extra/truncated data are rejected when loading.
+  - Quota calculation and cache-allocation retry paths both check their byte budgets.  The startup banner prints all layer quotas; runtime rebalancing is not implemented.
+  - The existing per-layer cache sizing and admission paths are unchanged when the new option is absent.  Also removed the stale HIP-only refusal of `--vram-elastic`, so its already-ported VMM path is no longer disabled by the CLI.
+- **Files touched**:
+  - `include/strata/core/expert_cache.hpp`
+  - `src/core/expert_cache.cpp`
+  - `src/program/generate.cpp`
+  - `tests/core/expert_cache_quota_test.cpp`
+  - `cmake/strata_gpu_engine.cmake`
+  - `DESIGN-NOTES.md`
+- **Build / host tests**:
+  - Incremental HIP gfx1201 Release build: `systemd-run --user --scope -p MemoryMax=24G -p TasksMax=8192 bash -c 'set -e; export PATH=/opt/rocm/bin:$PATH HIP_PATH=/opt/rocm; cmake --build build-hip-test -j$(nproc)'`: passed after the final changes.
+  - `CUDA_VISIBLE_DEVICES=-1 HIP_VISIBLE_DEVICES=-1 ctest --test-dir build-hip-test --output-on-failure -R '^(auto_cache_test|dflash2_size_test|native_dense_arena_test|expert_profile_save_test|expert_cache_live_slot_test|expert_cache_quota_test)$'`: passed (6/6) after the final changes.
+  - `STRATA_EC_NO_VMM` HIP host syntax compile with `-fsyntax-only`: passed; one existing ignored-`hipFree` return-value warning remains.
+- **Skipped with reason**:
+  - `expert_cache_segmented_test` and `vmm_test`, plus all device ordering and live elastic A/B checks: not run because they allocate/use the production GPU.  See the pending assertions in `DESIGN-NOTES.md`.
