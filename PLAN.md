@@ -127,3 +127,62 @@ On solo production (`--serve`, `--lookup-max-t 16`), this produces `+190 MiB` fr
 - Never run GPU tests or the production engine; never touch `~/Strata-latest-20261112-182859` or `strata.service`.
 - Build with HIP host toolchain inside a `systemd-run --user --scope -p MemoryMax=24G -p TasksMax=8192` scope in `~/scratch/Strata-vram-small-code/build-hip-test`.
 - Run CPU/host-side `ctest` targets matching `auto_cache|dflash2|native|dense|expert_cache` plus any new host tests; explicitly document every GPU-requiring test as skipped-with-reason.
+
+---
+
+# Structural VRAM Follow-on (Findings 11 and 12)
+
+This addendum applies to the `feat/vram-structural` worktree, based on the completed small-code
+queue above. Default behavior remains unchanged; do not touch the production tree or run a GPU
+allocator or GPU test.
+
+## Phase 1 — HIP segmented ExpertCache
+
+Route the segmented arena through `strata::core::Vmm`/`VmmRange`, which already supplies CUDA and
+HIP implementations. Remove only the implicit HIP compile-out; preserve an explicit
+`STRATA_EC_NO_VMM` compile-time override, gfx906/Metal exclusions, VMM runtime probing, eager
+mapping at open, and non-segmented allocation arithmetic. Make the unsupported-device error
+consistent with the existing test's VMM diagnostic.
+
+**Risk:** VMM support can be established by the host build and the existing runtime probe, but
+mapping, access and release correctness on gfx1201 require a GPU test that is prohibited here.
+
+**Acceptance:** Full HIP build; `expert_cache` and `vmm` host CTests pass; the segmented test is
+registered without a HIP exclusion (but is not executed if it needs a device); default cache
+sizing stays unchanged.
+
+## Phase 2 — map-on-demand / shared chunks
+
+First establish ownership and device-ordering for each allocation. Record producer, consumer,
+stream, event/fence and quiescence point for cache slots, prompt taps, verifier arena, DFlash2
+logits, and any graph-captured pool. Do not hand a physical chunk to a consumer until graph replay
+is impossible and the residency table and all accesses to the tail are drained. Tap and verifier
+regions used by captured graphs must remain mapped for the full graph lifetime unless graph
+invalidation is proved.
+
+**Safety gate:** If existing code cannot prove those ordering/lifetime conditions without a live
+GPU A/B, stop short of reallocating the consumers. Ship safe mapped/live accounting and host-only
+refusal/budget checks if useful; document which pools stay excluded and which GPU checks remain
+pending.
+
+**Acceptance:** Host-testable wraparound, zero-shrink, over-budget refusal and unmapped-tail
+selection checks; accurate mapped/live startup reporting; complete device-ordering table; every
+GPU-only assertion named as pending.
+
+## Phase 3 — learned startup per-layer quotas
+
+Add opt-in `--expert-cache-quota auto`. Use persisted per-layer heat only when available; the
+legacy `STRP` v1 profile contains a ranking, not miss counts, so rank position alone must not be
+treated as heat mass. Keep existing readers and writers compatible and fall back to the existing
+uniform quota when no learned heat is available. Allocate integer slots using exact sized-slot
+bytes, floor each layer at the minimum, and enforce the total auto-cache byte budget.
+
+**Acceptance:** Host tests for exact byte cap, total-slot preservation, concentrated heat with
+minimum floors, and uniform fallback. Print the compact quota vector. Do not rebalance at runtime.
+
+## Commit sequence
+
+1. `[Docs] update VRAM structural implementation plan`
+2. `[Engine] enable HIP VMM for segmented expert cache`
+3. `[Engine] document safe cache chunk lending boundary`
+4. `[Engine] add opt-in learned per-layer cache quotas`
