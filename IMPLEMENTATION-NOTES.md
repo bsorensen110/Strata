@@ -130,3 +130,32 @@ Live production (`strata.service`) owns the GPU (`gfx1201`), so no GPU-allocatin
 - `native_dense_types_parity`, `native_grouped_parity`, `native_multi_parity`, `hip_expert_cache_staging`, `hip_native_qsa_score`, `hip_prefill_native_batch` (require GPU kernel execution)
 - `native_expert_parity_new_*` (28 targets, skipped as outside pure host-CPU verification without confirming CPU-only isolation for every variant)
 - Also not built/run: `strata-device --selftest` (`cuda_device_selftest`), full engine CLI/server execution.
+
+---
+
+# Structural VRAM Follow-on (Audit Findings 11 and 12)
+
+Branch: `feat/vram-structural` (worktree `~/scratch/Strata-vram-structural`, stacked on `feat/vram-small-code`).  The production tree and live `strata.service` were not accessed for writes or execution.  No GPU memory was allocated by a test or engine run.
+
+## Phase 1 (Audit Finding 11a): HIP VMM for Segmented ExpertCache
+
+- **Commit**: `[Engine] route segmented ExpertCache through shared VMM`
+- **What changed**:
+  - Replaced ExpertCache's private CUDA-driver VMM implementation with `VmmRange`, which uses the existing CUDA driver-entrypoint and HIP runtime VMM implementations.
+  - Enabled segmented ExpertCache on VMM-capable HIP builds.  gfx906 compatibility, Metal, SYCL and the explicit `STRATA_EC_NO_VMM` kill switch remain excluded.
+  - Kept eager mapping of every physical chunk at initialization; `--vram-elastic` remains opt-in and the ordinary `cudaMalloc` path is unchanged.
+  - Updated the unsupported-backend diagnostic and the segmented test's skip check to use the common "virtual memory management" wording.
+- **Files touched**:
+  - `include/strata/core/expert_cache.hpp`
+  - `include/strata/core/vmm.hpp`
+  - `src/core/expert_cache.cpp`
+  - `tests/core/expert_cache_segmented_test.cpp`
+- **Build / host tests**:
+  - The requested configure command completed.  Its initial full build failed at final executable linking because `STRATA_PREFILL_MMQ` was left OFF: `strata_prefill` references `fused::want_dm_f16` / `fused::dm_f16_used`, while the CMake option excludes the library that defines them.
+  - Reconfigured the same HIP gfx1201 Release build with the additional `-DSTRATA_PREFILL_MMQ=ON`; the full `cmake --build build-hip-test -j$(nproc)` then passed.
+  - `CUDA_VISIBLE_DEVICES=-1 HIP_VISIBLE_DEVICES=-1 ctest --test-dir build-hip-test --output-on-failure -R '^(auto_cache_test|dflash2_size_test|native_dense_arena_test|expert_profile_save_test)$'`: passed (4/4).
+  - `ctest --test-dir build-hip-test -N -R 'auto_cache|dflash2|native_dense|expert_cache|vmm|quota'`: listed the segmented cache and VMM tests; this command only enumerated tests.
+- **Skipped with reason**:
+  - `expert_cache_segmented_test` and `vmm_test` were built but not run: both use device virtual memory and would allocate GPU memory.
+  - No live `--vram-elastic` engine run or default-vs-elastic device measurement was performed because the production GPU is in use.
+  - `STRATA_EC_NO_VMM` was preserved in code but not separately configured as a second build variant.
