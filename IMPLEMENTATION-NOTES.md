@@ -159,3 +159,26 @@ Branch: `feat/vram-structural` (worktree `~/scratch/Strata-vram-structural`, sta
   - `expert_cache_segmented_test` and `vmm_test` were built but not run: both use device virtual memory and would allocate GPU memory.
   - No live `--vram-elastic` engine run or default-vs-elastic device measurement was performed because the production GPU is in use.
   - `STRATA_EC_NO_VMM` was preserved in code but not separately configured as a second build variant.
+
+  ## Phase 2 (Audit Finding 11b): Safe Mapped-Prefix Guard; Shared-Pool Transfer Deferred
+
+  - **Commit**: `[Engine] guard unmapped ExpertCache slots and report elastic residency`
+  - **What changed**:
+    - Added `ExpertCache::is_live_slot` and applied it to admission, slot lookup, device-slot pointers, slot-tail pointers, and repeat admission checks.  A shrunk tail cannot be selected through these paths.
+    - Added an opt-in-only startup line reporting mapped slots, live slots, and mapped/reserved bytes.
+    - Added the host-only `expert_cache_live_slot_test`, including prefix boundaries, negative/out-of-prefix slots, zero slots, and restored-prefix/budget bounds.
+    - Did not transfer cache-owned VMM chunks to taps, verifier/DFlash2/logits, or graphs.  [`DESIGN-NOTES.md`](DESIGN-NOTES.md) records the consumer ordering table, current quiesce/fence evidence, missing ownership gate and graph-lifetime proof, the required future protocol, and explicit live gfx1201 A/B work.
+  - **Files touched**:
+    - `include/strata/core/expert_cache.hpp`
+    - `src/core/expert_cache.cpp`
+    - `src/program/generate.cpp`
+    - `tests/core/expert_cache_live_slot_test.cpp`
+    - `cmake/strata_gpu_engine.cmake`
+    - `DESIGN-NOTES.md`
+  - **Build / host tests**:
+    - `systemd-run --user --scope -p MemoryMax=24G -p TasksMax=8192 bash -c 'export PATH=/opt/rocm/bin:$PATH HIP_PATH=/opt/rocm; cmake --build build-hip-test -j$(nproc)'`: passed incrementally on the configured HIP gfx1201 Release tree (`STRATA_PREFILL_MMQ=ON`).
+    - `CUDA_VISIBLE_DEVICES=-1 HIP_VISIBLE_DEVICES=-1 ctest --test-dir build-hip-test --output-on-failure -R '^(auto_cache_test|dflash2_size_test|native_dense_arena_test|expert_profile_save_test|expert_cache_live_slot_test)$'`: passed (5/5).
+  - **Deferred / skipped with reason**:
+    - Map-on-demand sharing, cross-pool handle transfer, verifier graph/tap pooling, explicit access revocation for shared chunks, and fault injection into device VMM are deferred because the producer/consumer ownership and graph lifetime cannot be proven from current locks/events.  See [`DESIGN-NOTES.md`](DESIGN-NOTES.md).
+    - The host test validates only the mapped-prefix policy.  Device wraparound, allocation failure, VMM handle reuse, and graph replay remain GPU-only and pending.
+    - No GPU test, engine, or live resize command was run.
