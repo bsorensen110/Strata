@@ -410,6 +410,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME dflash2_size_test COMMAND dflash2_size_test)
     set_tests_properties(dflash2_size_test PROPERTIES TIMEOUT 60
                          ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
+    # Audit finding 10: NativeDense single-arena 256B planning, 1-granule pricing, and host GGUF fixture check.
+    add_executable(native_dense_arena_test tests/core/native_dense_arena_test.cpp)
+    target_link_libraries(native_dense_arena_test PRIVATE strata_engine)
+    add_test(NAME native_dense_arena_test COMMAND native_dense_arena_test)
+    set_tests_properties(native_dense_arena_test PROPERTIES TIMEOUT 60
+                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
   endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
