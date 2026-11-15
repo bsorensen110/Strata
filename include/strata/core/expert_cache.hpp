@@ -75,6 +75,92 @@ bool read_expert_profile_heat(const std::string& path, int64_t n_layers, int64_t
                               std::vector<double>& heat, std::string& err);
 bool write_expert_profile_heat(const std::string& path, int64_t n_layers, int64_t n_expert,
                                const std::vector<double>& heat, std::string& err);
+
+enum class ExpertHeatProvenance {
+    None,
+    Runtime,
+    LegacyUnmarked,
+    ProfileRankPrior,
+    Malformed,
+};
+
+const char* expert_heat_provenance_name(ExpertHeatProvenance p);
+
+struct ExpertHeatResolution {
+    bool found = false;
+    bool valid = false;
+    std::string path;
+    ExpertHeatProvenance provenance = ExpertHeatProvenance::None;
+    std::string source_profile;
+    std::string detail;
+    std::vector<double> heat;
+};
+
+struct ExpertHeatBootstrapResult {
+    enum class Action {
+        RetainedValid,
+        DerivedPrior,
+        SkippedNoProfile,
+        MalformedLeftUntouched,
+        Failed,
+    };
+    Action action = Action::SkippedNoProfile;
+    std::string heat_path;
+    ExpertHeatProvenance provenance = ExpertHeatProvenance::None;
+    std::string source_profile;
+    std::string source_kind;
+    size_t ranked_pairs = 0;
+    std::string detail;
+};
+
+/// Convert ranked `(layer, expert)` pairs to deterministic, finite, nonnegative per-layer/per-expert weights
+/// consumable by `learned_expert_cache_quotas`. Ranked entries get strictly decreasing weight
+/// `ranked.size() - rank` on first occurrence; unranked entries get `0.0`. Rejects invalid dimensions, empty
+/// rankings, or out-of-range pairs.
+bool profile_rank_prior_heat(int64_t n_layers, int64_t n_expert,
+                             const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                             std::vector<double>& heat, std::string& err);
+
+/// Return the `.heat.meta` provenance sidecar path paired with `heat_path`.
+std::string expert_profile_heat_meta_path(const std::string& heat_path);
+
+/// Read and validate `<heat_path>` together with `<heat_path>.meta` when present.
+/// Without `.meta`, a valid STRH v1 file has `LegacyUnmarked` provenance for compatibility with prior builds.
+bool read_expert_profile_heat_with_provenance(const std::string& heat_path, int64_t n_layers, int64_t n_expert,
+                                              std::vector<double>& heat, ExpertHeatProvenance& provenance,
+                                              std::string& source_profile, std::string& err);
+
+/// Atomically write `<heat_path>` (STRH v1) and `<heat_path>.meta` provenance metadata.
+/// Only `Runtime` and `ProfileRankPrior` provenance are accepted. Prior writes `.meta` first; runtime stages
+/// both `.tmp` files first, then renames `.heat` before `.meta` so failures cannot silently upgrade provenance.
+bool write_expert_profile_heat_with_provenance(const std::string& heat_path, int64_t n_layers, int64_t n_expert,
+                                               const std::vector<double>& heat, ExpertHeatProvenance provenance,
+                                               const std::string& source_profile, const std::string& source_kind,
+                                               int64_t ranked_pairs, std::string& err);
+
+/// Read-only resolution of the sidecar expected by `--expert-cache-quota auto`.
+/// Precedence when distinct paths exist:
+/// 1. `<save_profile_path>.heat` if valid `Runtime` or `LegacyUnmarked` (or fail closed if malformed).
+/// 2. `<input_profile_path>.heat` if valid `Runtime` or `LegacyUnmarked`.
+/// 3. `<save_profile_path>.heat` if valid `ProfileRankPrior`.
+/// 4. `<input_profile_path>.heat` if malformed (fail closed) or valid `ProfileRankPrior`.
+ExpertHeatResolution resolve_expert_profile_heat(const std::string& save_profile_path,
+                                                 const std::string& input_profile_path,
+                                                 int64_t n_layers, int64_t n_expert);
+
+/// Startup bootstrap for `--expert-profile-save`: ensures a valid heat sidecar is available when saving is enabled.
+/// Retains existing valid runtime/legacy/prior heat and leaves malformed/incompatible sidecars untouched.
+ExpertHeatBootstrapResult bootstrap_expert_profile_heat(
+    const std::string& save_profile_path, const std::string& input_profile_path,
+    const std::vector<std::pair<int32_t, int32_t>>& loaded_input_profile,
+    int64_t n_layers, int64_t n_expert);
+
+/// Save measured runtime routing heat atomically with `Runtime` provenance, skipping the overwrite when
+/// no positive routing counts were observed (`heat` all <= 0.0) so existing heat or priors are preserved.
+bool save_runtime_expert_profile_heat(const std::string& save_profile_path, int64_t n_layers, int64_t n_expert,
+                                      const std::vector<double>& heat, int64_t ranked_pairs,
+                                      bool& skipped_zero_heat, std::string& err);
+
 std::vector<int64_t> uniform_expert_cache_quotas(const std::vector<int64_t>& slot_bytes, int64_t n_expert,
                                                 uint64_t byte_budget);
 std::vector<int64_t> learned_expert_cache_quotas(const std::vector<double>& heat,
