@@ -91,6 +91,8 @@ FORM = {
 }
 # PLE key encodings left in the GGUF for the engine's native PLE key: the formats NativeDense serves (Q2_0; Q8_0 in
 # UD-Q4_K_XL; IQ3_XXS and IQ4_XS, #381).  Other quantized keys take the BF16 path (--compat-bf16), as before.
+# --ple-key-bf16 forces the BF16 path even for these encodings: the pack then holds the key unquantized, which
+# the engine keeps in the arena (#326) and the batched PLE verify (the tree drafts) reads through key_bf16.
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
@@ -276,7 +278,7 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+def index_standalone(src, out, model: Model, compat_bf16: bool = False, ple_key_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     todo, problems = [], []
@@ -287,11 +289,12 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
+        # --compat-bf16 to dequantize - except the native PLE key encodings, which --ple-key-bf16 converts anyway
         form = form_of(name)
+        force = compat_bf16 or (ple_key_bf16 and name == "blk.1.ple_key.weight")
         native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
+            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY and not ple_key_bf16))
+        if t.type_name not in FLOAT and not native and not force:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
         todo.append((name, g, t, mm, p, native))
     # refused before anything is written: the previous pack stays as it was
@@ -314,7 +317,8 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 continue
             raw = tensor_bytes(mm, g, t)
             try:
-                got = convert(name, t.type_name, raw, compat_bf16)
+                got = convert(name, t.type_name, raw,
+                              compat_bf16 or (ple_key_bf16 and name == "blk.1.ple_key.weight"))
             except ValueError as e:
                 got = str(e)
             if isinstance(got, str):
@@ -326,8 +330,10 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             if rec is not None:
                 rec = {"name": name, "shard": p.name, **rec,
                        "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
+                if name == "blk.1.ple_key.weight" and ple_key_bf16:   # which flag allowed the rounding
+                    rec["method"] = rec["method"].replace("--compat-bf16", "--ple-key-bf16")
                 records.append(rec)
-                if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
+                if "--compat-bf16" in rec["method"] or "--ple-key-bf16" in rec["method"]:   # the rounding flags allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
             rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
@@ -338,7 +344,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     write_index(out, rows, src, served, 0, publish=False)
     conv = out / "conversions.json.tmp"
     conv.write_text(json.dumps({
-        "schema": 1, "tool": "tools/iq_pack.py", "compat_bf16": compat_bf16,
+        "schema": 1, "tool": "tools/iq_pack.py", "compat_bf16": compat_bf16, "ple_key_bf16": ple_key_bf16,
         "source_shards": [{"name": q.name, "size": s} for q, s in zip(model.paths, model.sizes)],
         "tensors": records,
     }, indent=1) + "\n", encoding="utf-8")
@@ -604,11 +610,15 @@ def main() -> int:
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
                          "(rounds weights; leaves experts and the PLE table unchanged)")
+    ap.add_argument("--ple-key-bf16", action="store_true",
+                    help="store blk.1.ple_key.weight in the pack as BF16 even when the GGUF holds a native PLE key "
+                         "encoding: the engine then keeps the key in the arena (#326), which is what the batched "
+                         "PLE verify reads through key_bf16 (rounds the key; everything else unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
     a = ap.parse_args()
-    if a.compat_bf16 and a.base:
-        ap.error("--compat-bf16 cannot reuse --base dense weights")
+    if (a.compat_bf16 or a.ple_key_bf16) and a.base:
+        ap.error("--compat-bf16/--ple-key-bf16 cannot reuse --base dense weights")
     # setup.py runs this with STRATA_EXIT_WITH_PARENT=1: when setup is cancelled or killed (the app quit during "Prepare and load") the packer ends
     # with it instead of writing on for minutes. What it had written is the resumable part (experts.bin.tmp + its sidecar, dense.bin.tmp).
     from exit_with_parent import exit_with_parent
@@ -708,7 +718,7 @@ def main() -> int:
         (out / "native_experts.txt").unlink(missing_ok=True)
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, a.compat_bf16, a.ple_key_bf16)
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():

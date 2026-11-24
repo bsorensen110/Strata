@@ -369,6 +369,29 @@ class ConversionTests(unittest.TestCase):
             self.assertAlmostEqual(r["max_abs_err"], float(np.max(np.abs(got - deq))))
             self.assertEqual(conv["compat_bf16"], True)
 
+    def test_ple_key_bf16_forces_the_arena_key(self):
+        """--ple-key-bf16 converts a native-encoding key to BF16 in dense.bin (the arena key the batched PLE
+        verify reads); the default keeps it native, and the record names the flag that allowed the rounding."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            v = np.random.default_rng(9).normal(0, 0.05, (2, 32)).astype(np.float32)
+            tensors = [("blk.1.ple_key.weight", v, Q.Q8_0)]            # a native encoding (the writer lacks IQ)
+            rc, log, rows, *_ = pack_one(Path(tmp), tensors)
+            self.assertEqual(rc, 0, log)                                          # native: no flag needed
+            self.assertEqual(rows["blk.1.ple_key.weight"][2], "0")
+            rc, log, rows, dense, conv = pack_one(Path(tmp), tensors, False, True)
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(rows["blk.1.ple_key.weight"][2], "4")                # BF16 in dense.bin
+            recs = {r["name"]: r for r in conv["tensors"]}
+            r = recs["blk.1.ple_key.weight"]
+            self.assertEqual((r["src_type"], r["dst_type"]), ("Q8_0", "BF16"))
+            self.assertIn("--ple-key-bf16", r["method"])
+            self.assertNotIn("--compat-bf16", r["method"])
+            self.assertEqual(conv["compat_bf16"], False)
+            self.assertEqual(conv["ple_key_bf16"], True)
+            deq = quants.dequantize(quants.quantize(v, Q.Q8_0), Q.Q8_0).ravel()
+            got = (stored(rows, dense, "blk.1.ple_key.weight", "<u2").astype(np.uint32) << 16).view(np.float32)
+            self.assertAlmostEqual(r["max_abs_err"], float(np.max(np.abs(got - deq))))
+
 
 # ---- split artifacts: Unsloth's UD-Q4_K_XL in miniature.  Shard 1 holds the metadata and no tensor; shard 2 the
 # routers, layer 0 and layer 1's down; shard 3 layer 1's gate and up (a shard boundary inside a layer, like its
