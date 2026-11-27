@@ -223,9 +223,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_source_files_properties(src/kernels/qsa_select_bench.cpp PROPERTIES LANGUAGE HIP)
     target_link_libraries(qsa_select_bench PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
+    set_tests_properties(qsa_select_bench PROPERTIES ENVIRONMENT "STRATA_SELECT_SPLIT2=0")
     # the FP32 tiled scorer (STRATA_SELECT_SIMT=1) on HIP: FP64 gate and selections against the warp kernel at 131K
     add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
-    set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_SELECT_SIMT=1")
+    set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_SELECT_WMMA=0;STRATA_SELECT_SIMT=1")
     add_executable(qsa_scores_parity src/kernels/qsa_scores_parity.cpp)
     set_source_files_properties(src/kernels/qsa_scores_parity.cpp PROPERTIES LANGUAGE HIP)
     target_link_libraries(qsa_scores_parity PRIVATE strata_kernels strata_hip_runtime)
@@ -277,8 +278,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
-    # FMA changes tie results. The embedding gather also relies on separately rounded operations.
+    # FMA changes tie results. The embedding gather and gated MoE combine also rely on separately rounded ops.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+      src/kernels/cuda/native_moe.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   endif()
 
@@ -472,7 +474,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(native_dense_arena_test PRIVATE strata_engine)
     add_test(NAME native_dense_arena_test COMMAND native_dense_arena_test)
     set_tests_properties(native_dense_arena_test PROPERTIES TIMEOUT 60
-                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1")
+                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1;STRATA_NATIVE_DENSE_ARENA=1")
   endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
@@ -974,7 +976,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       # the opt-in STRATA_MMVQ_IL_PF kernels (hoisted group loads, exact integer forms): every variant bit-checked against
       # native_mmvq for every type, shape, T and rows choice (CUDA and wave32 HIP).
       add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
-      set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
+      set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900
+                           ENVIRONMENT "STRATA_MMVQ_IL_NARROW_ACC=0;STRATA_VERIFY_WMMA_DENSE=0")
     endif()
   endif()
   if(STRATA_ENABLE_CUDA)
@@ -1125,7 +1128,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gr_upmix_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_upmix_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
   add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
-  set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_FORK_HC_UPMIX=1")
   # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,
   # no model; --bench adds v1/new timings of a window's 48 calls in a graph)
   add_executable(native_grouped_parity src/kernels/native_grouped_parity.cpp)
