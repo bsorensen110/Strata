@@ -89,6 +89,7 @@ class EffortPaths(unittest.TestCase):
                                             {"messages": MSG, "chat_template_kwargs": {"reasoning_effort": given}}), want)
         self.assertEqual(self.level("/v1/chat/completions",
                                     {"messages": MSG, "chat_template_kwargs": {"enable_thinking": False}}), "none")
+        self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG, "enable_thinking": False}), "none")
 
     def test_an_unknown_level_is_a_400_not_the_default(self):
         self.assertEqual(self.post("/v1/chat/completions", {"messages": MSG, "reasoning_effort": "huge"}), 400)
@@ -183,6 +184,7 @@ class EffortPaths(unittest.TestCase):
             self.svc.config_effort = config
             with self.subTest(config=config):
                 self.assertEqual(self.level("/v1/chat/completions", {**agent, "chat_template_kwargs": {"enable_thinking": False}}), "none")
+                self.assertEqual(self.level("/v1/chat/completions", {**agent, "enable_thinking": False}), "none")
         self.svc.config_effort = None
         self.assertEqual(self.level("/v1/chat/completions", {**agent, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}}), "low")
         self.assertEqual(self.level("/v1/chat/completions", {**agent, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"}}), "medium")

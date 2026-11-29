@@ -6,7 +6,13 @@ import collections
 import codecs
 import json
 import math
+import os
 from serve.structured import extract_json
+
+DEFAULT_MAX_N_CMPL = 4
+_SPLITMIX_MASK = 0xFFFFFFFFFFFFFFFF
+_SPLITMIX_INC = 0x9E3779B97F4A7C15
+_POS_SEED_MOD = (1 << 63) - 1
 
 
 # The engine's last PP line stops short of the prompt: up to `--short-read` tokens (generate.cpp's `short_read`, 64 by
@@ -160,32 +166,94 @@ def _is_json(text: str) -> bool:
         return False
 
 
-def openai_collect(chunks) -> dict:
-    content, reasoning, by_index, last, mcp = [], [], {}, None, []
-    lps = {}                                       # "content" / "reasoning_content" -> logprob entries
-    for c in chunks:
-        if c is None:                              # a heartbeat
-            continue
-        if c.get("strata_mcp"):
-            mcp.append(c["strata_mcp"])
-        for k, v in (c["choices"][0].get("logprobs") or {}).items():
-            lps.setdefault(k, []).extend(v)
-        d = c["choices"][0]["delta"]
-        content.append(d.get("content") or "")
-        reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
-        last = c
-    calls = [by_index[i] for i in sorted(by_index)]
-    if last["choices"][0]["finish_reason"] != "tool_calls":
+def _splitmix64(x: int) -> int:
+    """64-bit SplitMix permutation for deterministic independent per-candidate seed derivation."""
+    x = (x + _SPLITMIX_INC) & _SPLITMIX_MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _SPLITMIX_MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _SPLITMIX_MASK
+    return (x ^ (x >> 31)) & _SPLITMIX_MASK
+
+
+def _to_pos_seed(x: int) -> int:
+    """Map an unsigned 64-bit integer into [1, 2^63 - 1] so the engine never treats it as unset (0)."""
+    return 1 + (x % _POS_SEED_MOD)
+
+
+def parse_n_cmpl(req: dict, max_n_cmpl: int = DEFAULT_MAX_N_CMPL) -> int:
+    """Validate `n_cmpl` (alias OpenAI `n`) on /v1/chat/completions; omitted or null returns 1."""
+    n_cmpl = req.get("n_cmpl")
+    n_alias = req.get("n")
+    for name, value in (("n_cmpl", n_cmpl), ("n", n_alias)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            raise ValueError(f"{name} must be an integer >= 1")
+    if n_cmpl is not None and n_alias is not None and n_cmpl != n_alias:
+        raise ValueError(f"n_cmpl ({n_cmpl}) and n ({n_alias}) must match when both are provided")
+    count = n_cmpl if n_cmpl is not None else (n_alias if n_alias is not None else 1)
+    cap = max(1, int(max_n_cmpl))
+    if count > cap:
+        raise ValueError(f"n_cmpl={count} exceeds max_n_cmpl ({cap})")
+    return count
+
+
+def parse_candidate_seeds(req: dict, count: int) -> list[int] | None:
+    """Validate optional `seeds[]` (positive integers matching `count`); None when omitted or null."""
+    seeds = req.get("seeds")
+    if seeds is None:
+        return None
+    if not isinstance(seeds, list):
+        raise ValueError("seeds must be a list of positive integers")
+    if len(seeds) != count:
+        raise ValueError(f"seeds length ({len(seeds)}) must match n_cmpl ({count})")
+    out = []
+    for s in seeds:
+        if isinstance(s, bool) or not isinstance(s, int) or s < 1 or s >= (1 << 64):
+            raise ValueError("seeds entries must be positive integers (< 2^64)")
+        out.append(int(s))
+    return out
+
+
+def derive_candidate_seeds(count: int, *, seeds: list[int] | None = None, base_seed: int | None = None) -> list[int]:
+    """Return `count` positive candidate seeds: explicit `seeds[]`, else deterministic distinct SplitMix64
+    derivations from `base_seed` (with candidate 0 keeping `base_seed`), else distinct derivations from fresh
+    OS entropy (`os.urandom(8)`)."""
+    if seeds is not None:
+        return list(seeds)
+    if count <= 1:
+        if isinstance(base_seed, int) and not isinstance(base_seed, bool) and base_seed > 0:
+            return [int(base_seed)]
+        return []
+    has_base = isinstance(base_seed, int) and not isinstance(base_seed, bool) and 0 < base_seed < (1 << 64)
+    if has_base:
+        s0 = int(base_seed)
+        out = [s0]
+        used = {s0}
+        start_i = 1
+        root = s0
+    else:
+        out = []
+        used = set()
+        start_i = 0
+        root = int.from_bytes(os.urandom(8), "little") or 1
+    for i in range(start_i, count):
+        salt = i + 1
+        cand = _to_pos_seed(_splitmix64((root ^ ((salt * _SPLITMIX_INC) & _SPLITMIX_MASK)) & _SPLITMIX_MASK))
+        while cand in used:
+            salt += count
+            cand = _to_pos_seed(_splitmix64((root ^ ((salt * _SPLITMIX_INC) & _SPLITMIX_MASK)) & _SPLITMIX_MASK))
+        used.add(cand)
+        out.append(cand)
+    return out
+
+
+def _build_collected_choice(idx: int, acc: dict, mcp: list) -> dict:
+    calls = [acc["by_index"][i] for i in sorted(acc["by_index"])]
+    finish = acc["finish_reason"]
+    if finish != "tool_calls":
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
+    content = acc["content"]
+    reasoning = acc["reasoning"]
     msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
     if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
         reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
@@ -193,14 +261,48 @@ def openai_collect(chunks) -> dict:
         msg["reasoning_content"] = "".join(reasoning)
     if calls:
         msg["tool_calls"] = calls
-    if mcp:
+    if mcp and idx == 0:
         msg["strata_mcp"] = mcp
-    out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
-           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
-           "usage": last["usage"]}
+    choice = {"index": idx, "message": msg, "finish_reason": finish}
+    lps = acc["lps"]
     if lps:
-        out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
+        choice["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
+    return choice
+
+
+def openai_collect(chunks) -> dict:
+    by_choice, last, mcp = {}, None, []
+    for c in chunks:
+        if c is None:                              # a heartbeat
+            continue
+        if c.get("strata_mcp"):
+            mcp.append(c["strata_mcp"])
+        for ch in c.get("choices") or ():
+            idx = ch.get("index", 0)
+            acc = by_choice.setdefault(idx, {"content": [], "reasoning": [], "by_index": {}, "lps": {},
+                                               "finish_reason": None})
+            for k, v in (ch.get("logprobs") or {}).items():
+                acc["lps"].setdefault(k, []).extend(v)
+            d = ch.get("delta") or {}
+            acc["content"].append(d.get("content") or "")
+            acc["reasoning"].append(d.get("reasoning_content") or "")
+            for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
+                cur = acc["by_index"].setdefault(
+                    tc.get("index", len(acc["by_index"])),
+                    {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                cur["id"] = tc.get("id") or cur["id"]
+                fn = tc.get("function") or {}
+                cur["function"]["name"] += fn.get("name") or ""
+                cur["function"]["arguments"] += fn.get("arguments") or ""
+            if ch.get("finish_reason") is not None or acc["finish_reason"] is None:
+                acc["finish_reason"] = ch.get("finish_reason")
+        last = c
+    choices = [_build_collected_choice(idx, by_choice[idx], mcp) for idx in sorted(by_choice)]
+    out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
+           "choices": choices,
+           "usage": last["usage"]}
     if last.get("timings"):
         out["timings"] = last["timings"]
     if last.get("strata_rejected_tool_calls"):

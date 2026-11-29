@@ -310,6 +310,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     with_history_tools,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
+    DEFAULT_MAX_N_CMPL,
     LPLines,
     LogprobEntries,
     PP_DONE_TAIL,
@@ -317,8 +318,11 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     _same_json,
     _structured_logprobs,
     _with_reasoning,
+    derive_candidate_seeds,
     logprob_span,
     openai_collect,
+    parse_candidate_seeds,
+    parse_n_cmpl,
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             parser_for_template, anthropic_to_messages, anthropic_tools,
@@ -4491,6 +4495,8 @@ class Service:
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
+        self.max_n_cmpl: int = DEFAULT_MAX_N_CMPL         # hard cap for /v1/chat/completions n_cmpl / n
+        self._fanout_tl = threading.local()               # per-thread n_cmpl fan-out flags (fifo_held, keep_emb)
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
@@ -5292,7 +5298,8 @@ class Service:
         end = getattr(self.engine, "end_for_restart", None)
         if end is None or born is None or batch_slots_on(self.engine):
             return False
-        if not self.fifo.acquire(blocking=False):              # the next request is already generating on it
+        fanout_held = bool(getattr(getattr(self, "_fanout_tl", None), "fifo_held", False))
+        if not fanout_held and not self.fifo.acquire(blocking=False):   # the next request is already generating on it
             return False
         try:
             if getattr(self.engine, "gen", None) != born:      # it was ended or restarted since: that is another process
@@ -5300,7 +5307,8 @@ class Service:
             end()
             return True
         finally:
-            self.fifo.release()
+            if not fanout_held:
+                self.fifo.release()
 
     def unload_waiting(self, wait_s: float) -> str:
         """#1997: unload(), but a running or queued request is waited for (up to wait_s) instead of answering "busy":
@@ -5396,6 +5404,7 @@ class Service:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
+                        req.get("enable_thinking") is None and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
             elif not req.get("thinking") and not req.get("output_config"):
@@ -6272,8 +6281,15 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
-        emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
-        img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        fanout_tl = getattr(self, "_fanout_tl", None)
+        hold_fifo = bool(getattr(fanout_tl, "fifo_held", False))
+        keep_emb = bool(getattr(fanout_tl, "keep_emb", False))
+        if keep_emb:
+            emb = getattr(self.embeddings, "path", None)
+            img_keys = getattr(self.embeddings, "keys", None)
+        else:
+            emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+            img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
@@ -6325,7 +6341,7 @@ class Service:
         try:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
-            if not par:
+            if not par and not hold_fifo:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
@@ -6852,7 +6868,7 @@ class Service:
                 event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
                          "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
                 self._terminal_event_locked(request_id, event, finish)
-            if emb:
+            if emb and not keep_emb:
                 Path(emb).unlink(missing_ok=True)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
@@ -7238,6 +7254,138 @@ def structured_chunks(chunks, validator):
         yield end
     finally:
         chunks.close()
+
+
+class _ChildCancel(threading.Event):
+    """Per-candidate cancel Event linked to the parent request's Event without colliding on _strata_* tags."""
+
+    def __init__(self, parent: threading.Event | None):
+        super().__init__()
+        self._parent = parent
+        if parent is not None and hasattr(parent, "_strata_key"):
+            self._strata_key = parent._strata_key
+
+    def is_set(self) -> bool:
+        return super().is_set() or (self._parent is not None and self._parent.is_set())
+
+
+def _ncmpl_base_sampling(svc: Service, req: dict, ids: list[int]) -> dict:
+    """Shallow request copy for multi-candidate fan-out, adding shared-prefix pin when eligible."""
+    base = {k: v for k, v in req.items() if k not in ("n_cmpl", "n", "seeds")}
+    if base.get("strata_prefix") is not None:
+        return base
+    emb = getattr(svc, "embeddings", None)
+    has_imgs = bool(getattr(emb, "path", None) or getattr(emb, "hy4", None) or getattr(emb, "inkling", None))
+    if has_imgs or len(ids) < 3 or getattr(svc.engine, "split_engine", False) or getattr(svc, "hy4", False):
+        return base
+    if getattr(svc, "inkling", False):
+        info = getattr(svc.engine, "info", None) or {}
+        if str(info.get("shared_prefix")) == "1":
+            try:
+                chunk = int(info.get("chunk", 0))
+            except (TypeError, ValueError):
+                chunk = 0
+            n = ((len(ids) - 2) // chunk) * chunk if chunk > 0 else 0
+            if n > 0:
+                base["strata_prefix"] = {"tokens": n}
+        return base
+    base["strata_prefix"] = {"tokens": len(ids) - 2}
+    return base
+
+
+def openai_ncmpl_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, cand_seeds: list[int],
+                        force=None, validator=None):
+    """Serve-side multi-candidate fan-out over one rendered prompt (`n_cmpl > 1`).
+
+    Candidate 0 runs first to prefill and populate the engine's prefix/turn checkpoint; candidates
+    1..N-1 run sequentially afterwards so they reuse the cached prefix with distinct per-candidate seeds.
+    `usage.prompt_tokens` counts the shared prefill once; `completion_tokens` and `reasoning_tokens` sum.
+    """
+    cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    model = svc.model_for(req)
+    base_sampling = _ncmpl_base_sampling(svc, req, ids)
+    par = bool(getattr(svc.engine, "batch", 0))
+    tl = getattr(svc, "_fanout_tl", None)
+    fifo = getattr(svc, "fifo", None)
+    held_fifo = False
+    prompt_tokens = len(ids)
+    cached_tokens = 0
+    completion_tokens = 0
+    reasoning_tokens = 0
+    try:
+        if not par and tl is not None and fifo is not None:
+            q_timeout = getattr(svc, "queue_timeout_s", None)
+            deadline = time.monotonic() + q_timeout if q_timeout is not None else None
+            while not held_fifo:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
+                if left <= 0:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                if fifo.acquire(timeout=min(QUEUE_BEAT_S, left)):
+                    if cancel is not None and cancel.is_set():
+                        fifo.release()
+                        raise ClientGone()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        fifo.release()
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    held_fifo = True
+                else:
+                    yield None
+            tl.fifo_held = True
+        if tl is not None:
+            tl.keep_emb = True
+        last_idx = len(cand_seeds) - 1
+        for idx, cand_seed in enumerate(cand_seeds):
+            if idx > 0 and cancel is not None and cancel.is_set():
+                break
+            cand_req = {**base_sampling, "seed": cand_seed}
+            child_cancel = _ChildCancel(cancel)
+            cand_chunks = openai_chunks(svc, cand_req, ids, thinking, tools, max_new, child_cancel, force=force)
+            if validator is not None:
+                cand_chunks = structured_chunks(cand_chunks, validator)
+            stopped_by_cancel = False
+            try:
+                for c in cand_chunks:
+                    if c is None:
+                        yield None
+                        continue
+                    out_c = dict(c)
+                    out_c["id"] = cid
+                    out_c["created"] = created
+                    out_c["model"] = model
+                    out_c["choices"] = [{**ch, "index": idx} for ch in (c.get("choices") or ())]
+                    u = out_c.pop("usage", None)
+                    if idx < last_idx:
+                        out_c.pop("timings", None)
+                    if u is not None:
+                        if idx == 0:
+                            prompt_tokens = u.get("prompt_tokens", len(ids))
+                            cached_tokens = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                        completion_tokens += u.get("completion_tokens", 0)
+                        reasoning_tokens += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+                        stopped_by_cancel = bool(cancel is not None and cancel.is_set())
+                        if idx == last_idx or stopped_by_cancel:
+                            out_c["usage"] = {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": prompt_tokens + completion_tokens,
+                                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                            }
+                    yield out_c
+            finally:
+                cand_chunks.close()
+            if stopped_by_cancel:
+                break
+    finally:
+        if tl is not None:
+            tl.fifo_held = False
+            tl.keep_emb = False
+        if held_fifo:
+            fifo.release()
+        if hasattr(svc, "drop_embeddings"):
+            svc.drop_embeddings()
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
@@ -8473,7 +8621,7 @@ def make_handler(svc: Service):
                 for item in items:
                     if item is not None:
                         if api == "openai":
-                            delta = item["choices"][0]["delta"]
+                            delta = (item.get("choices") or [{}])[0].get("delta") or {}
                             content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
                             usage, timings = item.get("usage"), item.get("timings")
                         elif api == "responses":
@@ -8551,15 +8699,29 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            n_cmpl = parse_n_cmpl(req, getattr(svc, "max_n_cmpl", DEFAULT_MAX_N_CMPL))
+            explicit_seeds = parse_candidate_seeds(req, n_cmpl)
+            if use_mcp and n_cmpl > 1:
+                raise ValueError("n_cmpl > 1 with MCP is not supported")
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-            if validator is not None:
-                chunks = structured_chunks(chunks, validator)
+            if n_cmpl == 1:
+                if explicit_seeds is not None and req.get("seed") is None:
+                    req = {**req, "seed": explicit_seeds[0]}
+                run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                   {t["name"] for t in extra}) if use_mcp else None
+                chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                if validator is not None:
+                    chunks = structured_chunks(chunks, validator)
+            else:
+                base_seed = req.get("seed")
+                if not (isinstance(base_seed, int) and not isinstance(base_seed, bool) and base_seed > 0):
+                    base_seed = svc.shared.get("seed") or svc.sampling_defaults.get("seed")
+                cand_seeds = derive_candidate_seeds(n_cmpl, seeds=explicit_seeds, base_seed=base_seed)
+                chunks = openai_ncmpl_chunks(svc, req, ids, thinking, tools, max_new, cancel, cand_seeds,
+                                             force=force, validator=validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
@@ -10005,6 +10167,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
+    mnc = cfg.get("max_n_cmpl", DEFAULT_MAX_N_CMPL)
+    if isinstance(mnc, bool) or not isinstance(mnc, int) or mnc < 1:
+        raise SystemExit(f"[strata] config \"max_n_cmpl\" must be a positive integer, not {mnc!r}")
+    svc.max_n_cmpl = mnc
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True

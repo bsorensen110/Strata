@@ -793,6 +793,9 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     ctk = req.get("chat_template_kwargs") or {}
     if not isinstance(ctk, dict):
         raise ValueError("chat_template_kwargs must be an object")
+    top_et = req.get("enable_thinking")
+    if top_et is not None and not top_et and "enable_thinking" not in ctk:
+        kwargs["enable_thinking"] = False
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs["enable_thinking"] = False
