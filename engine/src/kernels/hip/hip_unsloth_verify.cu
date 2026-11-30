@@ -508,11 +508,11 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
-    // TEST 3: Wave32 INT8 WMMA Q8_0 x Q8_1 Verify GEMM (T = 8, 12, 16)
+    // TEST 3: Wave32 INT8 WMMA Q8_0 x Q8_1 Verify GEMM (T = 4..8, 12, 16)
     // -----------------------------------------------------------------------
     if (hip_wmma_device_available()) {
         const int K = 512, N = 140;
-        const int cols_list[] = {8, 12, 16};
+        const int cols_list[] = {4, 5, 6, 7, 8, 12, 16};
         std::vector<uint8_t> hW(N * hip_quant_row_bytes(8, K));
         fill_random_quant_rows(8, hW.data(), N, K, rng);
         void* dW = nullptr;
@@ -536,21 +536,29 @@ int main() {
                     ref[c * N + r] = s;
                 }
             }
+            constexpr int kGuard = 64;
+            constexpr float kSentinel = -9999.0f;
             void* dX = nullptr;
             float* dY = nullptr;
             HIP_CHECK(hipMalloc(&dX, hXq.size() * sizeof(block_q8_1)));
-            HIP_CHECK(hipMalloc(&dY, nc * N * sizeof(float)));
+            std::vector<float> hY_init(nc * N + kGuard, kSentinel);
+            HIP_CHECK(hipMalloc(&dY, hY_init.size() * sizeof(float)));
             HIP_CHECK(hipMemcpy(dX, hXq.data(), hXq.size() * sizeof(block_q8_1), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(dY, hY_init.data(), hY_init.size() * sizeof(float), hipMemcpyHostToDevice));
             bool ok = hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, nc, nullptr);
             HIP_CHECK(hipDeviceSynchronize());
-            std::vector<float> hY(nc * N);
-            HIP_CHECK(hipMemcpy(hY.data(), dY, hY.size() * 4, hipMemcpyDeviceToHost));
+            std::vector<float> hY(nc * N + kGuard);
+            HIP_CHECK(hipMemcpy(hY.data(), dY, hY.size() * sizeof(float), hipMemcpyDeviceToHost));
             HIP_CHECK(hipFree(dX)); HIP_CHECK(hipFree(dY));
 
+            bool guard_ok = true;
+            for (int g = 0; g < kGuard; ++g) {
+                if (hY[nc * N + g] != kSentinel) guard_ok = false;
+            }
             ErrStats err = compute_err(hY.data(), ref.data(), ref.size());
-            const bool pass = ok && err.rel_l2 < 1e-5;
-            std::printf("[TEST 3] WMMA INT8 Q8_0 verify T=%2d (%dx%d): %s (max_abs=%.2e, rel_l2=%.2e)\n",
-                        nc, N, K, pass ? "PASS" : "FAIL", err.max_abs, err.rel_l2);
+            const bool pass = ok && guard_ok && err.rel_l2 < 1e-5;
+            std::printf("[TEST 3] WMMA INT8 Q8_0 verify T=%2d (%dx%d): %s (max_abs=%.2e, rel_l2=%.2e, guard=%s)\n",
+                        nc, N, K, pass ? "PASS" : "FAIL", err.max_abs, err.rel_l2, guard_ok ? "ok" : "OOB");
             if (!pass) ++failures;
         }
         HIP_CHECK(hipFree(dW));
@@ -824,11 +832,13 @@ int main() {
             std::printf("  DP4A %-7s | T=1: %6.1f us (%5.1f GB/s) | T=4: %6.1f us (%5.1f GB/s eff)\n",
                         type_name(ty), ms1 * 1e3f, bw1, ms4 * 1e3f, bw4);
             if (ty == 8 && hip_wmma_device_available()) {
+                const float ms4 = bench_ms([&] { hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 4, nullptr); });
+                const float ms7 = bench_ms([&] { hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 7, nullptr); });
                 const float ms8 = bench_ms([&] { hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 8, nullptr); });
                 const float ms16 = bench_ms([&] { hip_unsloth_wmma_q80_mmvq(dW, dX, dY, K, N, 16, nullptr); });
                 const double tops16 = (2.0 * 16.0 * N * K / (ms16 * 1e-3)) / 1e12;
-                std::printf("  WMMA Q8_0 I8 | T=8: %6.1f us | T=16: %6.1f us (%.2f TOPS)\n",
-                            ms8 * 1e3f, ms16 * 1e3f, tops16);
+                std::printf("  WMMA Q8_0 I8 | T=4: %6.1f us | T=7: %6.1f us | T=8: %6.1f us | T=16: %6.1f us (%.2f TOPS)\n",
+                            ms4 * 1e3f, ms7 * 1e3f, ms8 * 1e3f, ms16 * 1e3f, tops16);
             }
             HIP_CHECK(hipFree(dW));
         }

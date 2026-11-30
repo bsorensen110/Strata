@@ -274,7 +274,8 @@ void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_
     }
 }
 
-// ---- T=8..16 Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 (direct __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) ----
+// ---- T=8..16 (opt-in T=1..16 via STRATA_RDNA_Q80_WMMA_MIN_COLS / STRATA_HIP_Q80_WMMA_PAD=1) Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 ----
+// gfx11* uses direct __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32 below; gfx12* delegates to hip_unsloth_wmma_q80_mmvq.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
 #define STRATA_RDNA_WMMA_I8 1
@@ -486,13 +487,15 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
 }
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled()) return false;
-    static const bool wmma_dec_off = [] {
-        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        return v != nullptr && v[0] == '0';
+    static const bool enabled = [] {
+        const char* v_wmma = std::getenv("STRATA_RDNA_Q80_WMMA");
+        const char* v_min = std::getenv("STRATA_RDNA_Q80_WMMA_MIN_COLS");
+        const char* v_pad = std::getenv("STRATA_HIP_Q80_WMMA_PAD");
+        return rdna_q80_wmma_gate_enabled(rdna_q6k_enabled(), v_wmma, v_min, v_pad) && arch_is_rdna3_or_4();
     }();
-    if (wmma_dec_off) return false;
-    if (ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+    if (!enabled) return false;
+    static const int min_cols = rdna_q80_wmma_min_cols();
+    if (!w || !xq || !y || n_in <= 0 || ncols < min_cols || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
     if (!arch_is_gfx11_wmma()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }

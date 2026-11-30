@@ -269,8 +269,9 @@ bool hip_unsloth_wmma_gemm_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
                                 float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                 void* stream);
 
-/// Wave32 INT8 WMMA verify GEMM for Q8_0 weights x Q8_1 activations (T = 1..16, best for T = 8..16).
-/// Supports BOTH RDNA3 (gfx11*) and RDNA4 (gfx12*).
+/// Wave32 INT8 WMMA verify GEMM for Q8_0 weights x Q8_1 activations (T = 1..16, best for T = 8..16;
+/// columns above ncols are zero-padded in LDS and masked on Y stores for T = 4..7 via STRATA_HIP_Q80_WMMA_PAD=1
+/// or STRATA_RDNA_Q80_WMMA_MIN_COLS). Supports BOTH RDNA3 (gfx11*) and RDNA4 (gfx12*).
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
                                int n_in, int n_out, int ncols, void* stream);
 
