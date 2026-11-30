@@ -29,6 +29,30 @@ int main() {
     std::vector<uint8_t> payload(1024, 73);
     if (!check(cache.fill_slot_blocking(1, payload.data(), err)) ||
         !check(cache.verify_slot(1, payload.data(), err))) return 1;
-    std::puts("HIP expert staging: variable slots, repeated payloads, close/reopen passed");
+
+    // Exercise queued async staging ring, split-part fills, stream wait, sync, and fill_slot.
+    std::vector<uint8_t> queued0(1024, 91);
+    std::vector<uint8_t> part_a(384, 42);
+    std::vector<uint8_t> part_b(640, 84);
+    std::vector<uint8_t> combined;
+    combined.insert(combined.end(), part_a.begin(), part_a.end());
+    combined.insert(combined.end(), part_b.begin(), part_b.end());
+    std::vector<uint8_t> async_one(1024, 55);
+
+    const strata::core::BlobPart parts[2] = {
+        {part_a.data(), part_a.size(), 0},
+        {part_b.data(), part_b.size(), part_a.size()},
+    };
+
+    if (!check(cache.fill_slot_queued(0, queued0.data(), err, queued0.size())) ||
+        !check(cache.fill_slot_queued_parts(1, parts, 2, err)) ||
+        !check(cache.wait_queued_on(nullptr, err)) ||
+        !check(cache.sync_queued(err)) ||
+        !check(cache.verify_slot(0, queued0.data(), err, queued0.size())) ||
+        !check(cache.verify_slot(1, combined.data(), err, combined.size())) ||
+        !check(cache.fill_slot(0, async_one.data(), nullptr, err, async_one.size())) ||
+        !check(cache.verify_slot(0, async_one.data(), err, async_one.size()))) return 1;
+
+    std::puts("HIP expert staging: variable slots, repeated payloads, async ring, close/reopen passed");
     return 0;
 }

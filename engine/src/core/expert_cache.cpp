@@ -1206,6 +1206,8 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    for (int i = 0; i < stage_ring_count_; ++i) stage_ring_pending_[i] = false;
+    fill_pending_ = false;
     auto refused = [](const char* call, int64_t seg) {
         return ec_test::refuse_segment_call != nullptr && ec_test::refuse_segment_call(call, seg);
     };
@@ -1277,21 +1279,228 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #endif
 }
 
+namespace {
+
+bool ec_async_stage_enabled() {
+    static const bool on = [] {
+        const char* tp = std::getenv("STRATA_TEST_PAGEABLE");
+        if (tp != nullptr && tp[0] == '1') return false;
+        const char* v = std::getenv("STRATA_EC_ASYNC_STAGE");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+int ec_async_ring_slots() {
+    static const int n = [] {
+        const char* v = std::getenv("STRATA_EC_ASYNC_RING");
+        if (v == nullptr || v[0] == '\0') return 2;
+        const int req = std::atoi(v);
+        return req < 2 ? 2 : (req > 8 ? 8 : req);
+    }();
+    return n;
+}
+
+bool ec_stream_is_capturing(void* stream) {
+    if (stream == nullptr) return false;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return st != cudaStreamCaptureStatusNone;
+}
+
+struct ScopedCacheDevice {
+    int prev = -1;
+    bool switched = false;
+    explicit ScopedCacheDevice(int dev) {
+        if (dev >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev) {
+            if (cudaSetDevice(dev) == cudaSuccess) switched = true;
+            else (void) cudaGetLastError();
+        }
+    }
+    ~ScopedCacheDevice() {
+        if (switched && prev >= 0) {
+            (void) cudaSetDevice(prev);
+        }
+    }
+};
+
+}  // namespace
+
+void ExpertCache::release_staging() {
+    const bool have_any = fill_stream_ != nullptr || fill_sync_ev_ != nullptr || caller_ev_ != nullptr ||
+                          stage_ring_count_ > 0;
+    if (!have_any) return;
+    const ScopedCacheDevice on(device_);
+    if (fill_stream_ != nullptr) {
+        (void) cudaStreamSynchronize((cudaStream_t) fill_stream_);
+        (void) cudaStreamDestroy((cudaStream_t) fill_stream_);
+        fill_stream_ = nullptr;
+    }
+    if (fill_sync_ev_ != nullptr) {
+        (void) cudaEventDestroy((cudaEvent_t) fill_sync_ev_);
+        fill_sync_ev_ = nullptr;
+    }
+    if (caller_ev_ != nullptr) {
+        (void) cudaEventDestroy((cudaEvent_t) caller_ev_);
+        caller_ev_ = nullptr;
+    }
+    for (int i = 0; i < kAsyncStageMax; ++i) {
+        if (stage_ring_ev_[i] != nullptr) {
+            (void) cudaEventDestroy((cudaEvent_t) stage_ring_ev_[i]);
+            stage_ring_ev_[i] = nullptr;
+        }
+        if (stage_ring_buf_[i] != nullptr) {
+            (void) cudaFreeHost(stage_ring_buf_[i]);
+            stage_ring_buf_[i] = nullptr;
+        }
+        stage_ring_pending_[i] = false;
+    }
+    stage_ring_count_ = 0;
+    stage_ring_next_ = 0;
+    stage_ring_bytes_ = 0;
+    async_stage_on_ = false;
+    fill_pending_ = false;
+}
+
+bool ExpertCache::ensure_staging(std::size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    const bool want_async = ec_async_stage_enabled();
+    const int want_slots = want_async ? ec_async_ring_slots() : 0;
+    if (bytes <= stage_ring_bytes_ &&
+        ((want_async && async_staging_active() && stage_ring_count_ == want_slots) ||
+         (!want_async && !async_stage_on_ && stage_ring_count_ >= 1))) {
+        return true;
+    }
+
+    release_staging();
+
+    if (want_async) {
+        cudaStream_t fs = nullptr;
+        cudaEvent_t sync_ev = nullptr;
+        cudaEvent_t call_ev = nullptr;
+        if (cudaStreamCreateWithFlags(&fs, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&sync_ev, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&call_ev, cudaEventDisableTiming) == cudaSuccess) {
+            fill_stream_ = fs;
+            fill_sync_ev_ = sync_ev;
+            caller_ev_ = call_ev;
+            int got = 0;
+            for (int i = 0; i < want_slots; ++i) {
+                void* next = nullptr;
+                cudaEvent_t ev = nullptr;
+                if (cudaHostAlloc(&next, bytes, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                    if (next != nullptr) (void) cudaFreeHost(next);
+                    if (ev != nullptr) (void) cudaEventDestroy(ev);
+                    (void) cudaGetLastError();
+                    break;
+                }
+                stage_ring_buf_[i] = static_cast<uint8_t*>(next);
+                stage_ring_ev_[i] = ev;
+                stage_ring_pending_[i] = false;
+                ++got;
+            }
+            if (got >= 2) {
+                stage_ring_count_ = got;
+                stage_ring_bytes_ = bytes;
+                stage_ring_next_ = 0;
+                async_stage_on_ = true;
+                fill_pending_ = false;
+                return true;
+            }
+            release_staging();
+        } else {
+            if (fs != nullptr) (void) cudaStreamDestroy(fs);
+            if (sync_ev != nullptr) (void) cudaEventDestroy(sync_ev);
+            if (call_ev != nullptr) (void) cudaEventDestroy(call_ev);
+            (void) cudaGetLastError();
+        }
+    }
+
 #if defined(STRATA_USE_HIP)
-bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
-    if (bytes <= blocking_staging_bytes_) return true;
     void* next = nullptr;
     const cudaError_t status = cudaHostAlloc(&next, bytes, cudaHostAllocDefault);
     if (status != cudaSuccess) {
-        err = std::string("ExpertCache: HIP blocking staging allocation: ") + cudaGetErrorString(status);
+        err = std::string("ExpertCache: HIP staging allocation: ") + cudaGetErrorString(status);
         return false;
     }
-    if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
-    blocking_staging_ = static_cast<uint8_t*>(next);
-    blocking_staging_bytes_ = bytes;
+    stage_ring_buf_[0] = static_cast<uint8_t*>(next);
+    stage_ring_count_ = 1;
+    stage_ring_bytes_ = bytes;
+    stage_ring_next_ = 0;
+    async_stage_on_ = false;
+    return true;
+#else
+    (void) err;
+    return true;
+#endif
+}
+
+bool ExpertCache::stage_copy_async(uint8_t* dst, const uint8_t* host_blob, std::size_t n, std::size_t cap,
+                                   const BlobPart* parts, int n_parts, std::string& err, int* out_ring_idx) {
+    const int idx = stage_ring_next_;
+    if (stage_ring_pending_[idx]) {
+        const cudaError_t se = cudaEventSynchronize((cudaEvent_t) stage_ring_ev_[idx]);
+        stage_ring_pending_[idx] = false;
+        if (se != cudaSuccess) {
+            err = std::string("ExpertCache: async staging sync: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    uint8_t* stage = stage_ring_buf_[idx];
+    if (parts != nullptr) {
+        uint64_t total = 0;
+        for (int i = 0; i < n_parts; ++i) total += parts[i].n;
+        if (total < (uint64_t) n && n > 0) std::memset(stage, 0, n);
+        for (int i = 0; i < n_parts; ++i) {
+            if (parts[i].n > 0) std::memcpy(stage + parts[i].at, parts[i].p, (std::size_t) parts[i].n);
+        }
+    } else if (n > 0) {
+        std::memcpy(stage, host_blob, n);
+    }
+
+    std::size_t copy_n = n;
+    std::size_t pad = 0;
+    bool pad_on_device = false;
+    if (n < cap) {
+        pad = std::min<std::size_t>(512, cap - n);
+        if (n + pad <= stage_ring_bytes_) {
+            std::memset(stage + n, 0, pad);
+            copy_n = n + pad;
+        } else {
+            pad_on_device = true;
+        }
+    }
+
+    const cudaStream_t fs = (cudaStream_t) fill_stream_;
+    cudaError_t e = cudaSuccess;
+    if (copy_n > 0) {
+        e = cudaMemcpyAsync(dst, stage, copy_n, cudaMemcpyHostToDevice, fs);
+    }
+    if (e == cudaSuccess && pad_on_device && pad > 0) {
+        e = cudaMemsetAsync(dst + n, 0, pad, fs);
+    }
+    if (e == cudaSuccess) {
+        e = cudaEventRecord((cudaEvent_t) stage_ring_ev_[idx], fs);
+    }
+    if (e != cudaSuccess) {
+        err = std::string("ExpertCache: async staging copy: ") + cudaGetErrorString(e);
+        return false;
+    }
+    stage_ring_pending_[idx] = true;
+    fill_pending_ = true;
+    stage_ring_next_ = (idx + 1) % stage_ring_count_;
+    if (out_ring_idx != nullptr) *out_ring_idx = idx;
     return true;
 }
-#endif
 
 namespace {
 bool g_cache_vmm = false;   // set_vmm
@@ -1378,12 +1587,14 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
-#if defined(STRATA_USE_HIP)
-    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
+    if (cudaGetDevice(&device_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        device_ = -1;
+    }
+    if (!ensure_staging((std::size_t) blob_, err)) {
         close();
         return false;
     }
-#endif
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
@@ -1403,12 +1614,15 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
     int64_t mx = 0;
+    int64_t mx_room = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it (and the
         // STRATA_MMQ_DIRECT guard after each blob, 0 by default)
-        off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i], guard_req_);
+        const int64_t stride = slot_stride(slot_bytes[i], guard_req_);
+        off[i + 1] = off[i] + (uint64_t) stride;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
+        mx_room = stride > mx_room ? stride : mx_room;
     }
     // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
@@ -1417,12 +1631,10 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     blob_ = mx;
     off_ = std::move(off);
     guard_ = guard_req_;
-#if defined(STRATA_USE_HIP)
-    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
+    if (!ensure_staging((std::size_t) mx_room, err)) {
         close();
         return false;
     }
-#endif
     // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
     // "slots", so its seeds are not slot indices
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
@@ -1436,11 +1648,8 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 }
 
 void ExpertCache::close() {
-#if defined(STRATA_USE_HIP)
-    if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
-    blocking_staging_ = nullptr;
-    blocking_staging_bytes_ = 0;
-#endif
+    release_staging();
+    device_ = -1;
     off_.clear();
     guard_ = 0;
     if (segmented_vmm_) {
@@ -1580,11 +1789,14 @@ bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err,
     const size_t cap = slot_capacity(first_lent_slot);
     if (dst == nullptr || cap == 0) return true;
     const size_t pad = std::min<size_t>(512, cap);
-    const cudaError_t e = cudaMemsetAsync(dst, 0, pad, (cudaStream_t) stream);
+    const bool use_fill = (stream == nullptr && async_staging_active() && !ec_stream_is_capturing(stream));
+    const cudaStream_t target = use_fill ? (cudaStream_t) fill_stream_ : (cudaStream_t) stream;
+    const cudaError_t e = cudaMemsetAsync(dst, 0, pad, target);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::scrub_loan_boundary: ") + cudaGetErrorString(e);
         return false;
     }
+    if (use_fill) fill_pending_ = true;
     return true;
 }
 
@@ -1601,6 +1813,30 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
+    }
+    if (async_staging_active() && n <= stage_ring_bytes_ && !ec_stream_is_capturing(stream)) {
+        const cudaStream_t caller = (cudaStream_t) stream;
+        const cudaStream_t fs = (cudaStream_t) fill_stream_;
+        if (caller != fs) {
+            const cudaError_t re = cudaEventRecord((cudaEvent_t) caller_ev_, caller);
+            const cudaError_t we = re == cudaSuccess ? cudaStreamWaitEvent(fs, (cudaEvent_t) caller_ev_, 0) : re;
+            if (we != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(we);
+                return false;
+            }
+        }
+        int used_idx = 0;
+        if (!stage_copy_async(dst, host_blob, n, cap, nullptr, 0, err, &used_idx)) return false;
+        if (caller != fs) {
+            const cudaError_t we = cudaStreamWaitEvent(caller, (cudaEvent_t) stage_ring_ev_[used_idx], 0);
+            if (we != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(we);
+                return false;
+            }
+            fill_pending_ = false;
+        }
+        ++fills_;
+        return true;
     }
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
                                     (cudaStream_t) stream);
@@ -1628,15 +1864,24 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
+    if (fill_pending_ && !sync_queued(err)) return false;
 #if defined(STRATA_USE_HIP)
-    // Bound HIP's pageable-source staging to one expert instead of repeatedly
+    // Bound HIP's pageable-source staging to the pre-allocated pinned buffer instead of repeatedly
     // registering regions of the mmap. The blocking copy completes before reuse.
-    if (!blocking_staging_ || n > blocking_staging_bytes_) {
+    if (stage_ring_count_ <= 0 || stage_ring_buf_[0] == nullptr || n > stage_ring_bytes_) {
         err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
         return false;
     }
-    std::memcpy(blocking_staging_, host_blob, n);
-    cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
+    if (stage_ring_pending_[0]) {
+        const cudaError_t se = cudaEventSynchronize((cudaEvent_t) stage_ring_ev_[0]);
+        stage_ring_pending_[0] = false;
+        if (se != cudaSuccess) {
+            err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    std::memcpy(stage_ring_buf_[0], host_blob, n);
+    cudaError_t e = cudaMemcpy(dst, stage_ring_buf_[0], n, cudaMemcpyHostToDevice);
 #else
     cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
 #endif
@@ -1661,6 +1906,11 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    if (async_staging_active() && n <= stage_ring_bytes_) {
+        if (!stage_copy_async(dst, host_blob, n, cap, nullptr, 0, err)) return false;
+        ++fills_;
+        return true;
+    }
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
@@ -1683,12 +1933,21 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     }
     uint64_t total = 0, max_end = 0;
     for (int i = 0; i < n; ++i) {
+        if (parts[i].n > 0 && parts[i].p == nullptr) {
+            err = "ExpertCache::fill_slot_queued_parts: a piece is null";
+            return false;
+        }
         total += parts[i].n;
         max_end = std::max<uint64_t>(max_end, parts[i].at + parts[i].n);
     }
     if (total > (uint64_t) cap || max_end > (uint64_t) cap) {
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
+    }
+    if (async_staging_active() && max_end <= stage_ring_bytes_) {
+        if (!stage_copy_async(dst, nullptr, (std::size_t) max_end, cap, parts, n, err)) return false;
+        ++fills_;
+        return true;
     }
     for (int i = 0; i < n; ++i) {
         const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
@@ -1710,7 +1969,37 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     return true;
 }
 
+bool ExpertCache::wait_queued_on(void* stream, std::string& err) {
+    if (!fill_pending_ || fill_stream_ == nullptr) return true;
+    ScopedCacheDevice dev_guard(device_);
+    if ((cudaStream_t) stream == (cudaStream_t) fill_stream_) {
+        fill_pending_ = false;
+        return true;
+    }
+    const cudaError_t re = cudaEventRecord((cudaEvent_t) fill_sync_ev_, (cudaStream_t) fill_stream_);
+    const cudaError_t we = re == cudaSuccess
+                               ? cudaStreamWaitEvent((cudaStream_t) stream, (cudaEvent_t) fill_sync_ev_, 0)
+                               : re;
+    if (we != cudaSuccess) {
+        err = std::string("ExpertCache::wait_queued_on: ") + cudaGetErrorString(we);
+        return false;
+    }
+    fill_pending_ = false;
+    return true;
+}
+
 bool ExpertCache::sync_queued(std::string& err) {
+    if (base_ == nullptr && !fill_pending_ && fill_stream_ == nullptr) return true;
+    ScopedCacheDevice dev_guard(device_);
+    if (fill_stream_ != nullptr) {
+        const cudaError_t fe = cudaStreamSynchronize((cudaStream_t) fill_stream_);
+        if (fe != cudaSuccess) {
+            err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(fe);
+            return false;
+        }
+        for (int i = 0; i < stage_ring_count_; ++i) stage_ring_pending_[i] = false;
+        fill_pending_ = false;
+    }
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
@@ -1726,6 +2015,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
+    if (fill_pending_ && !sync_queued(err)) return false;
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.

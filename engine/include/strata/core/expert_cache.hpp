@@ -318,6 +318,10 @@ public:
     /// of the slot (the pieces tile the blob).  Same queue, same `sync_queued`.
     bool fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err);
     bool sync_queued(std::string& err);
+    /// Orders GPU `stream` after all queued async fills on the dedicated fill stream (non-blocking on host).
+    bool wait_queued_on(void* stream, std::string& err);
+    bool async_staging_active() const { return async_stage_on_ && fill_stream_ != nullptr && stage_ring_count_ >= 2; }
+    void* fill_stream() const { return fill_stream_; }
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
@@ -352,11 +356,23 @@ public:
     }
 
 private:
-#if defined(STRATA_USE_HIP)
-    bool ensure_blocking_staging(std::size_t bytes, std::string& err);
-    uint8_t* blocking_staging_ = nullptr;
-    std::size_t blocking_staging_bytes_ = 0;
-#endif
+    static constexpr int kAsyncStageMax = 8;
+    bool ensure_staging(std::size_t bytes, std::string& err);
+    void release_staging();
+    bool stage_copy_async(uint8_t* dst, const uint8_t* host_blob, std::size_t n, std::size_t cap,
+                          const BlobPart* parts, int n_parts, std::string& err, int* out_ring_idx = nullptr);
+    int device_ = -1;
+    bool async_stage_on_ = false;
+    bool fill_pending_ = false;
+    void* fill_stream_ = nullptr;
+    void* fill_sync_ev_ = nullptr;
+    void* caller_ev_ = nullptr;
+    int stage_ring_count_ = 0;
+    int stage_ring_next_ = 0;
+    std::size_t stage_ring_bytes_ = 0;
+    uint8_t* stage_ring_buf_[kAsyncStageMax] = {};
+    void* stage_ring_ev_[kAsyncStageMax] = {};
+    bool stage_ring_pending_[kAsyncStageMax] = {};
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
