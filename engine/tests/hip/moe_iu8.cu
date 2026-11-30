@@ -188,7 +188,7 @@ void producers(hipStream_t stream) {
     Buffer dgate((want.size() + 1) * sizeof(iu8::Block)), ddown(((size_t) (k / 128) * n * topk + 1) * sizeof(iu8::Block));
     Buffer dh(((size_t) n * topk * k + 7) * sizeof(float));
     upload(dx, x); upload(dslot, slot);
-    check(hipMemset(dgate.p, 0xa5, (want.size() + 1) * sizeof(iu8::Block)), "poison gate blocks");
+    check(hipMemsetAsync(dgate.p, 0xa5, (want.size() + 1) * sizeof(iu8::Block), stream), "poison gate blocks");
     iu8::quantize((const float*) dx.p, nullptr, (iu8::Block*) dgate.p, k, k, n, stream);
     check(hipStreamSynchronize(stream), "quantize completion");
     std::vector<iu8::Block> got(want.size() + 1);
@@ -198,7 +198,7 @@ void producers(hipStream_t stream) {
     const uint8_t* tail = (const uint8_t*) &got.back();
     for (size_t i = 0; i < sizeof(iu8::Block); ++i) ref::require(tail[i] == 0xa5, "quantize overrun");
     Buffer dscatter(((size_t) (k / 128) * n * topk + 1) * sizeof(iu8::Block));
-    check(hipMemset(dscatter.p, 0xa5, ((size_t) (k / 128) * n * topk + 1) * sizeof(iu8::Block)), "poison scatter");
+    check(hipMemsetAsync(dscatter.p, 0xa5, ((size_t) (k / 128) * n * topk + 1) * sizeof(iu8::Block), stream), "poison scatter");
     iu8::quantize_scatter((const float*) dx.p, (const int32_t*) dslot.p, (iu8::Block*) dscatter.p, k, k, n, topk, stream);
     check(hipStreamSynchronize(stream), "scatter completion");
     std::vector<iu8::Block> scat((size_t) (k / 128) * n * topk + 1);
@@ -215,15 +215,30 @@ void producers(hipStream_t stream) {
         const float g = gu[(size_t) r * 2 * k + c], u = gu[(size_t) r * 2 * k + k + c];
         h_want[(size_t) r * k + c] = (g / (1.0f + std::exp(-g))) * u;
     }
-    const auto d_want = ref::quantize(h_want.data(), k, n * topk);
+    const size_t down_blocks = (size_t) (k / 128) * n * topk;
     Buffer dgu(gu.size() * sizeof(float));
     upload(dgu, gu);
+    check(hipMemsetAsync(dh.p, 0xa5, (h_want.size() + 7) * sizeof(float), stream), "poison SwiGLU h");
+    check(hipMemsetAsync(ddown.p, 0xa5, (down_blocks + 1) * sizeof(iu8::Block), stream), "poison SwiGLU blocks");
     iu8::swiglu_quantize((const float*) dgu.p, (float*) dh.p, (iu8::Block*) ddown.p, k, n * topk, stream);
     check(hipStreamSynchronize(stream), "SwiGLU completion");
+    std::vector<float> h_got(h_want.size() + 7);
+    download(dh, h_got);
+    for (size_t i = 0; i < h_want.size(); ++i) {
+        ref::require(std::isfinite(h_got[i]) &&
+                     std::fabs(h_got[i] - h_want[i]) <= 1e-5f * std::fabs(h_want[i]) + 1e-6f,
+                     "SwiGLU activation differs beyond __expf tolerance");
+    }
+    const uint8_t* h_tail = (const uint8_t*) (h_got.data() + h_want.size());
+    for (size_t i = 0; i < 7 * sizeof(float); ++i) ref::require(h_tail[i] == 0xa5, "SwiGLU h overrun");
+    // Device SwiGLU uses __expf/fast division, so quantize the device h output when checking bit-exact A8 parity.
+    const auto d_want = ref::quantize(h_got.data(), k, n * topk);
     std::vector<iu8::Block> d_got(d_want.size() + 1);
     download(ddown, d_got);
     ref::require(std::memcmp(d_got.data(), d_want.data(), d_want.size() * sizeof(iu8::Block)) == 0,
                  "SwiGLU quantize differs");
+    const uint8_t* d_tail = (const uint8_t*) &d_got.back();
+    for (size_t i = 0; i < sizeof(iu8::Block); ++i) ref::require(d_tail[i] == 0xa5, "SwiGLU block overrun");
     std::puts("PASS quantize, scatter, and SwiGLU+quantize device/CPU parity");
 }
 
