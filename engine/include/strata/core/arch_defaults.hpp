@@ -19,6 +19,23 @@
 
 namespace strata::core {
 
+inline constexpr char kHipMoeIu8Env[] = "STRATA_HIP_MOE_IU8";
+inline constexpr bool kHipMoeIu8DefaultOn = false;
+inline constexpr char kHipMoeX4Env[] = "STRATA_HIP_MOE_X4";
+inline constexpr bool kHipMoeX4DefaultOn = false;
+inline constexpr char kHipDot4GemvEnv[] = "STRATA_HIP_DOT4_GEMV";
+inline constexpr bool kHipDot4GemvDefaultOn = false;
+inline bool hip_projection_capable(const char* gcn_arch) {
+    return strata::kernels::gfx_arch_is(gcn_arch, "gfx1201");
+}
+inline bool hip_moe_iu8_capable(const char* gcn_arch) {
+    return strata::kernels::gfx_arch_is_gfx12(gcn_arch) ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1100") ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1151");
+}
+/// Capability-qualified opt-ins, with their OFF values; never applied to the process environment.
+std::vector<std::pair<std::string, std::string>> arch_opt_in_env(const char* gcn_arch);
+
 /// The environment settings that are the defaults of `gcn_arch` (hipDeviceProp_t::gcnArchName; "gfx1151" or
 /// "gfx1151:sramecc-:xnack-"): empty for every other architecture.  `defaults026` (STRATA_DEFAULTS=026, defaults_026.hpp): the gfx12 table of
 /// v0.2.6 (the five prompt switches only, without the four 0.2.7 decode switches); the one-argument form asks the environment.

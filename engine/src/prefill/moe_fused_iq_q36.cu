@@ -32,14 +32,15 @@
 
 #define STRATA_FUSED_GEO_N_EMBD 2048
 #define STRATA_FUSED_GEO_N_FF 512
+#define STRATA_FUSED_Q36_TU 1
 #define fused fused_q36
 #include "moe_fused_iq.cu"
 #undef fused
 #undef STRATA_FUSED_GEO_N_EMBD
 #undef STRATA_FUSED_GEO_N_FF
 
-#define STRATA_FUSED_Q36_TU 1
 #include "strata/prefill/moe_fused_q36.hpp"
+#undef STRATA_FUSED_Q36_TU
 
 // the hand-written API header (moe_fused_q36.hpp) and this copy's types agree
 namespace strata::prefill::fused_q36 {

@@ -75,14 +75,20 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/quant/dequant.hpp"
+#include "strata/quant/types.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <climits>
+#include <stdexcept>
 #include <map>
 #include <set>
 #include <mutex>
@@ -1092,7 +1098,7 @@ uint64_t Verifier::carve_arena(Verifier* self, uint8_t* base, const ModelGeometr
 
     Bump b{base, 0};
 #define STRATA_CARVE(field, ElemT, count_expr) \
-    do { ElemT* p_ = b.take<ElemT>(count_expr); if (self != nullptr) self->field = p_; } while (0)
+    do { ElemT* p_ = b.take<ElemT>(count_expr); if (self != nullptr && base != nullptr) self->field = p_; } while (0)
 
     STRATA_CARVE(tok_, int32_t, T);
     STRATA_CARVE(step_, int32_t, T * strata::kernels::kStepCount);
@@ -1149,6 +1155,23 @@ uint64_t Verifier::carve_arena(Verifier* self, uint8_t* base, const ModelGeometr
     STRATA_CARVE(hit_xq_, uint8_t, T * (N / 32) * 34);
     STRATA_CARVE(hit_xs_, float, T * (N / 32));
     STRATA_CARVE(nat_xq_, uint8_t, T * (N / 32) * 36);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    const bool hip8 = self != nullptr
+        ? std::any_of(self->hip_tables_.begin(), self->hip_tables_.end(), [](const auto& t) { return t.gu != nullptr; })
+        : strata::prefill::iu8::usable();
+    const auto hip_modes = self != nullptr ? self->hip_projection_modes_ : strata::prefill::iu8::projection_modes();
+    const bool hip_proj = self != nullptr ? !self->hip_projection_weights_.empty() : (hip_modes.x4 || hip_modes.dot4);
+    if (hip_proj) {
+        const uint64_t cols = std::max({N, ZV, NH * HD});
+        STRATA_CARVE(hip_proj_x_, strata::prefill::iu8::Block, T * (cols / 128));
+    }
+    if (hip8) {
+        STRATA_CARVE(hip_x_, strata::prefill::iu8::Block, T * (N / 128));
+        STRATA_CARVE(hip_d_, strata::prefill::iu8::Block, T * K * ((uint64_t) g.n_ff / 128));
+        STRATA_CARVE(hip_gu_, float, T * K * 2 * (uint64_t) g.n_ff);
+        STRATA_CARVE(hip_h_, float, T * K * (uint64_t) g.n_ff);
+    }
+#endif
     if (had_gu_any) STRATA_CARVE(nat_xr_, float, T * N);
     else if (self != nullptr) self->nat_xr_ = nullptr;
     STRATA_CARVE(hit_scratch_, uint8_t,
@@ -1192,6 +1215,9 @@ uint64_t Verifier::arena_bytes(const ModelGeometry& g, const SessionState& ss, i
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    hip_projection_modes_ = strata::prefill::iu8::projection_modes();
+#endif
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -1257,6 +1283,104 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (hip_projection_modes_.x4 || hip_projection_modes_.dot4) {
+        namespace i8 = strata::prefill::iu8;
+        cudaDeviceProp prop{};
+        const auto status = cudaGetDeviceProperties(&prop, device_);
+        if (status != cudaSuccess) {
+            err = std::string("HIP projection device query: ") + cudaGetErrorString(status);
+            return false;
+        }
+        if (prop.warpSize != 32 || !hip_projection_capable(prop.gcnArchName) || lb_ != 0 || le_ != g.n_layers) {
+            std::fprintf(stderr, "HIP projections refused: exact gfx1201 and a single full-model stage required; keeping incumbent\n");
+            hip_projection_modes_ = {};
+        } else {
+            for (int l = lb_; l < le_; ++l) {
+                const LayerView layer(wt, l);
+                const char* gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
+                const char* qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"};
+                const bool q = is_qsa_layer(g, l);
+                const int count = q ? 4 : 3;
+                for (int i = 0; i < count; ++i) {
+                    if (i == count - 1 && !hip_projection_modes_.dot4) continue;
+                    const char* suffix = q ? qsa[i] : gdn[i];
+                    const auto* w = layer.get(suffix);
+                    if (!w || !w->native_data) {
+                        std::fprintf(stderr, "HIP projection %s refused: no native weight; keeping incumbent\n", layer.name(suffix).c_str());
+                        continue;
+                    }
+                    std::string reason;
+                    const bool relaxed_pack = i8::relax_requested();
+                    const auto* qinfo = strata::quant::type_info(w->native_type);
+                    const int wt_id = w->native_type;
+                    const bool strict_ok = wt_id == static_cast<int>(strata::quant::Type::Q4_0) ||
+                                           wt_id == static_cast<int>(strata::quant::Type::Q6_K) ||
+                                           wt_id == static_cast<int>(strata::quant::Type::IQ4_NL) ||
+                                           wt_id == static_cast<int>(strata::quant::Type::IQ4_XS);
+                    const bool invalid_type = relaxed_pack
+                        ? (!qinfo || !strata::quant::can_dequant(qinfo->type))
+                        : !strict_ok;
+                    if (w->ne0 <= 0 || w->ne1 <= 0 || w->ne0 > INT_MAX || w->ne1 > INT_MAX - 127 ||
+                        w->ne0 % 128 || invalid_type) {
+                        reason = "not an admitted exact W4/W6 source/shape";
+                    } else if (!qinfo || w->ne0 % qinfo->blck) {
+                        reason = "incomplete native weight block";
+                    } else {
+                        const size_t bytes = strata::kernels::native_mmvq_weight_bytes(w->native_type, (int) w->ne0, (int) w->ne1);
+                        std::vector<uint8_t> host(bytes);
+                        const auto copied = cudaMemcpy(host.data(), w->native_data, bytes, cudaMemcpyDeviceToHost);
+                        if (copied != cudaSuccess) {
+                            err = "HIP projection " + layer.name(suffix) + ": " + cudaGetErrorString(copied);
+                            return false;
+                        }
+                        i8::Pack pack;
+                        i8::DeviceWeight device_weight;
+                        if (i8::pack_exact(w->native_type, host.data(), bytes, (int) w->ne1, (int) w->ne0, pack, reason)) {
+                            if ((!hip_projection_modes_.x4 || i == count - 1) && pack.bits != 6) reason = "dot4 requires exact W6";
+                            else if (i8::upload(pack, device_weight, reason)) {
+                                hip_projection_weights_.emplace(w, std::move(device_weight));
+                                if (pack.relaxed)
+                                    std::fprintf(stderr, "HIP projection %s: relaxed W6 ready before capture (new A8 route)\n",
+                                                 layer.name(suffix).c_str());
+                                else
+                                    std::fprintf(stderr, "HIP projection %s: exact W%d ready before capture (new A8 route)\n",
+                                                 layer.name(suffix).c_str(), pack.bits);
+                                continue;
+                            }
+                        }
+                    }
+                    std::fprintf(stderr, "HIP projection %s refused: %s; keeping incumbent\n",
+                                 layer.name(suffix).c_str(), reason.c_str());
+                }
+            }
+        }
+    }
+    const bool hip8_requested = strata::prefill::iu8::usable();
+    if (hits.hip_source && hip8_requested) {
+        namespace i8 = strata::prefill::iu8;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        hip_tiles_.resize((size_t) g.n_layers);
+        hip_tables_.resize((size_t) g.n_layers);
+        for (int l = lb_; lay.native && l < le_; ++l) {
+            const auto& f = lay.fmt[(size_t) l];
+            std::string reason;
+            if (f.had_gu || f.had_d || f.tail_off) reason = "rotated/scaled expert needs its own producer";
+            else if (i8::load_layer(f.gu_type, f.d_type, (int) g.n_embd, (int) g.n_ff, (int) g.n_expert,
+                                   f.bytes, f.up_off, f.down_off,
+                                   [&](int e) { return hits.hip_source->blob(l, e); },
+                                   hip_tiles_[(size_t) l], reason)) {
+                hip_tables_[(size_t) l].upload(hip_tiles_[(size_t) l]);
+                if (!hip_tables_[(size_t) l].gu)
+                    hip_tiles_[(size_t) l].experts.clear();
+                else
+                    std::fprintf(stderr, "HIP MoE verify layer %d: IU8 packs ready before capture\n", l);
+                continue;
+            }
+            std::fprintf(stderr, "HIP MoE verify layer %d refused: %s; keeping incumbent\n", l, reason.c_str());
+        }
+    }
+#endif
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -1417,7 +1541,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     bool had_gu_any = false;
     for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
     const uint64_t arena_bytes_needed = carve_arena(
-        nullptr, nullptr, g, max_blocks_, cap_, attn_scratch_floats_, plan_i32_, n_vocab_, ss.k, lay.max_blob, had_gu_any, max_t);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        this,
+#else
+        nullptr,
+#endif
+        nullptr, g, max_blocks_, cap_, attn_scratch_floats_, plan_i32_, n_vocab_, ss.k, lay.max_blob, had_gu_any, max_t);
     if (cudaMalloc(&arena_, arena_bytes_needed) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(arena_bytes_needed >> 20) + " MiB) does not fit";
         return false;
@@ -2039,10 +2168,64 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         bool il_ready = q8_attn && want_attn_il && il_attn_wrote;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        namespace i8 = strata::prefill::iu8;
+        const bool hip_projection_lane = hip_proj_x_ && !batch_rec_ && !br && !side_mixer && !side_proj && !prof_on_;
+        if (hip_proj_x_ && !hip_projection_lane)
+            strata::dispatch::note("HIP projections declined: batch/side-stream/profiling path");
+        const float* hip_raw_x = xm;
+        const float* hip_prepared_x = nullptr;
+        int hip_prepared_cols = 0;
+        auto hip_prepare = [&](int cols) {
+            if (hip_prepared_x != hip_raw_x || hip_prepared_cols != cols) {
+                i8::quantize_projection(hip_raw_x, hip_proj_x_, cols, n, cs);
+                hip_prepared_x = hip_raw_x;
+                hip_prepared_cols = cols;
+            }
+        };
+        auto hip_member = [&](const WeightRef* w, float* out, int cols, int rows) {
+            i8::Window p;
+            const auto it = hip_projection_weights_.find(w);
+            if (it == hip_projection_weights_.end()) return p;
+            if (it->second.rows != rows || it->second.cols != cols)
+                throw std::invalid_argument("HIP projection: captured weight shape differs");
+            p.weight = i8::view(it->second);
+            p.x = hip_proj_x_;
+            p.y = out;
+            p.rows = rows;
+            p.cols = cols;
+            p.tokens = p.x_rows = n;
+            p.ld = rows;
+            return p;
+        };
+        auto hip_dot4_member = [&](const WeightRef* w) {
+            if (!hip_projection_lane || !hip_projection_modes_.dot4 || n > 8) return false;
+            const auto it = hip_projection_weights_.find(w);
+            return it != hip_projection_weights_.end() && it->second.bits == 6 && it->second.cols % 256 == 0;
+        };
+        auto hip_fuse = [&](const std::array<const WeightRef*, 4>& weights,
+                            const std::array<float*, 4>& outputs, const std::array<int, 4>& rows, int count) {
+            if (!hip_projection_lane || !hip_projection_modes_.x4 || n < 9 || n > 64) return false;
+            std::array<i8::Window, 4> members{};
+            for (int i = 0; i < count; ++i) {
+                members[i] = hip_member(weights[i], outputs[i], (int) N, rows[i]);
+                if (!members[i].y || members[i].weight.bits != members[0].weight.bits) {
+                    strata::dispatch::note("HIP x4 declined: missing exact pack or mixed bit widths");
+                    return false;
+                }
+            }
+            hip_prepare((int) N);
+            return i8::strata_gemm_sym_i8_x4(members, count, true, cs);
+        };
+#endif
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            hip_raw_x = x;
+            hip_prepared_x = nullptr;
+#endif
             if (qil_on() && n >= 2 && n <= kVerifyMaxT && g_mmvq_il()) {   // (c): the plain blocks and their interleaved copy, one launch
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;
@@ -2052,6 +2235,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            if (hip_dot4_member(w)) {
+                auto p = hip_member(w, out, n_in, n_out);
+                hip_prepare(n_in);
+                if (i8::strata_gemv_sym_i8_dot4(p, true, cs)) return;
+            }
+#endif
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
@@ -2099,6 +2289,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                                    !(hip_projection_lane && (hip_dot4_member(wqkv) || hip_dot4_member(wg) ||
+                                                              hip_dot4_member(wout) || hip_projection_modes_.x4)) &&
+#endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
                                     wout->native_type == 8;
                 if (use_mk) {
@@ -2125,6 +2319,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                const bool hip_gdn_fused = hip_fuse({wqkv, wg, nullptr, nullptr},
+                    {qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, nullptr, nullptr}, {(int) C, (int) ZV, 0, 0}, 2);
+                if (hip_gdn_fused) strata::dispatch::note("HIP x4 GDN members=2: qkv|z (alpha/beta stay BF16)");
+#endif
                 if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -2159,8 +2358,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 bool gdn_z_done = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (!hip_gdn_fused)
+#endif
                 if (!side_proj) {
-                    if (!br && wqkv->native_type == wg->native_type) {
+                    if (!br && wqkv->native_type == wg->native_type
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                        && !hip_dot4_member(wqkv) && !hip_dot4_member(wg)
+#endif
+                    ) {
                         const strata::kernels::NativeMmvqSeg segs[2] = {
                             {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
                             {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
@@ -2227,6 +2433,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (!hip_gdn_fused)
+#endif
                 if (!side_proj && !gdn_z_done) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
                 if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
@@ -2299,6 +2508,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 6, grp);
                 // STRATA_QFUSE / STRATA_GDN_GROUPS_QFUSE: done above by gdn_step_norm_groups / gdn_step_norm_multi
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                hip_raw_x = y_ + (size_t) tb * ZV;
+#endif
                 if (!gdn_q_done) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = use_quant_il_wout;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
@@ -2349,6 +2561,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                const bool hip_qsa_fused = hip_fuse({wq, wk, wv, nullptr},
+                    {qfull_ + tb * NH * 2 * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, nullptr},
+                    {(int) (NH * 2 * HD), (int) (NKV * HD), (int) (NKV * HD), 0}, 3);
+                if (hip_qsa_fused) strata::dispatch::note("HIP x4 QSA members=3: q|k|v (indexer stays BF16)");
+#endif
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
@@ -2615,6 +2833,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 bool q_proj_done = false;
                 auto q_chain = [&](cudaStream_t ns) -> bool {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    if (!hip_qsa_fused) {
+#endif
                     if (!(ns == cs && q_proj_done)) {
                         if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                         else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
@@ -2622,6 +2843,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                          (int) (NH * 2 * HD), n, ns);
                     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    }
+#endif
                     if (qb) {
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -2671,8 +2895,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (!hip_qsa_fused) {
+#endif
                 bool kv_proj_done = false;
-                if (!side_proj && !qbr && wq->native_type == wk->native_type && wk->native_type == wv->native_type) {
+                if (!side_proj && !qbr && wq->native_type == wk->native_type && wk->native_type == wv->native_type
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    && !hip_dot4_member(wq) && !hip_dot4_member(wk) && !hip_dot4_member(wv)
+#endif
+                ) {
                     const strata::kernels::NativeMmvqSeg segs[3] = {
                         {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
                         {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
@@ -2683,7 +2914,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         kv_proj_done = true;
                     }
                 }
-                if (!kv_proj_done && wk->native_type == wv->native_type) {
+                if (!kv_proj_done && wk->native_type == wv->native_type
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    && !hip_dot4_member(wk) && !hip_dot4_member(wv)
+#endif
+                ) {
                     const strata::kernels::NativeMmvqSeg segs[2] = {
                         {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
                         {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
@@ -2694,6 +2929,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                     mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                }
+#endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -3017,7 +3255,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool use_quant_il_wo = n >= 2 && n <= kVerifyMaxT && qil_on() && g_mmvq_il() &&
                                              strata::kernels::native_mmvq_il_supported(wo->native_type, n, (int) N);
-                const bool fuse_gate_q8 = qb && qsa_gate_qfuse && (HD % 32) == 0;
+                const bool fuse_gate_q8 = qb && qsa_gate_qfuse && (HD % 32) == 0
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    && !hip_dot4_member(wo)
+#endif
+                    ;
                 const bool rot_kv = st.kv_rot || st.kv_hybrid;
                 const bool fuse_fwht_gate = fuse_gate_q8 && rot_kv && HD == 256;
                 if (rot_kv && !fuse_fwht_gate) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -3240,6 +3482,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if ((size_t) l < hip_tables_.size() && hip_tables_[(size_t) l].gu &&
+            strata::prefill::iu8::window_admitted(n, (int) N))
+            strata::prefill::iu8::quantize_window(xm, hip_x_ + (size_t) tb * (N / 128), (int) N, n, cs);
+#endif
         return true;
     };
 
@@ -3272,6 +3519,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            namespace i8 = strata::prefill::iu8;
+            if ((size_t) l < hip_tables_.size() && hip_tables_[(size_t) l].gu && i8::window_admitted(n, (int) N)) {
+                (void) gp; (void) gy; (void) vram;
+                const int ff = (int) g.n_ff;
+                i8::Window gu;
+                gu.table = hip_tables_[(size_t) l].gu;
+                gu.count = gn; gu.starts = gs; gu.tok = p_tok; gu.dst = p_dst;
+                gu.route = ids_ + (size_t) tb * K;
+                gu.x = hip_x_ + (size_t) tb * (N / 128);
+                gu.y = hip_gu_ + (size_t) tb * K * 2 * ff;
+                gu.rows = 2 * ff; gu.cols = (int) N; gu.tokens = n; gu.x_rows = n;
+                gu.groups = (int) cap; gu.topk = (int) K; gu.ld = 2 * ff; gu.sorted_y = true;
+                i8::run_narrow(gu, i8::narrow_entry(gu.rows, n), cs);
+                auto* dq = hip_d_ + (size_t) tb * K * (ff / 128);
+                i8::swiglu_window((const float*) gu.y, hip_h_ + (size_t) tb * K * ff, dq, ff, (int) cap, gs, gn, cs);
+                i8::Window dn = gu;
+                dn.table = hip_tables_[(size_t) l].down; dn.x = dq; dn.y = dst_buf;
+                dn.rows = (int) N; dn.cols = ff; dn.x_rows = (int) cap; dn.ld = N;
+                dn.sorted_x = true; dn.sorted_y = false;
+                i8::run_narrow(dn, i8::narrow_entry(dn.rows, n), cs);
+                return;
+            }
+#endif
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];

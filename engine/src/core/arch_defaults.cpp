@@ -13,6 +13,21 @@
 
 namespace strata::core {
 
+std::vector<std::pair<std::string, std::string>> arch_opt_in_env(const char* gcn_arch) {
+    // Port note: hipfire CHANGELOG.md:856. Strata's IU8 route is opt-in and never a default.
+    static_assert(!kHipMoeIu8DefaultOn);
+    // Port note: hipfire x4/signed-dot4 receipts are opt-in and never a default.
+    static_assert(!kHipMoeX4DefaultOn);
+    static_assert(!kHipDot4GemvDefaultOn);
+    std::vector<std::pair<std::string, std::string>> t;
+    if (hip_moe_iu8_capable(gcn_arch)) t.push_back({kHipMoeIu8Env, "0"});
+    if (hip_projection_capable(gcn_arch)) {
+        t.push_back({kHipMoeX4Env, "0"});
+        t.push_back({kHipDot4GemvEnv, "0"});
+    }
+    return t;
+}
+
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch) {
     return arch_default_env(gcn_arch, strata::qwen_defaults_026());
 }
