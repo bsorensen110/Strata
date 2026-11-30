@@ -7421,6 +7421,36 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }();
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    bool hip_wmma_gu_done = false;
+    if (!g_grouped_v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && cap_entries >= 8 &&
+        strata::kernels::hip_unsloth::hip_grouped_wmma_i8_enabled()) {
+        if (g_exp_phase == 0 || g_exp_phase == 1) {
+            hip_wmma_gu_done = strata::kernels::hip_unsloth::hip_grouped_wmma_i8_gu_swiglu(
+                L.gu_type, L.n_embd, L.n_ff, L.gu_row, L.up_off, grp_ptr, grp_start, n_groups,
+                ent_tok, cap_groups, cap_entries, x_q8_1, hq, stream, grid_groups);
+            if (hip_wmma_gu_done) {
+                check("native_expert_grouped/hip_wmma_i8_gu");
+                if (g_exp_phase == 1) return;
+                if (strata::kernels::hip_unsloth::hip_grouped_wmma_i8_down(
+                        L.d_type, L.n_embd, L.n_ff, L.d_row, L.down_off, grp_ptr, grp_start, n_groups,
+                        ent_dst, cap_groups, cap_entries, hq, out, stream, grid_groups)) {
+                    check("native_expert_grouped/hip_wmma_i8_down");
+                    return;
+                }
+            }
+        } else if (g_exp_phase == 2) {
+            if (strata::kernels::hip_unsloth::hip_grouped_wmma_i8_down(
+                    L.d_type, L.n_embd, L.n_ff, L.d_row, L.down_off, grp_ptr, grp_start, n_groups,
+                    ent_dst, cap_groups, cap_entries, hq, out, stream, grid_groups)) {
+                check("native_expert_grouped/hip_wmma_i8_down");
+                return;
+            }
+        }
+    }
+#else
+    constexpr bool hip_wmma_gu_done = false;
+#endif
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
@@ -7431,9 +7461,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (q36geo) {
             // the gate/up of the V2K path (4 rows per warp, the chunk's activations in LDS) fused with SwiGLU/q8_1,
             // and the old down kernel: for n_ff 512 the new down kernel measured slower (15.1 vs 13.4 us per layer on gfx1201, R9700)
-            const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
-            if (L.gu_type == 12) s27_gu_swiglu_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
-            else s27_gu_swiglu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            if (!hip_wmma_gu_done) {
+                const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+                if (L.gu_type == 12) s27_gu_swiglu_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else s27_gu_swiglu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            }
             const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
             launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         }
@@ -7444,16 +7476,32 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             else if (L.d_type == 7) STRATA_V2K_FUSED(13, 7);
             else STRATA_V2K_FUSED(13, 8);
         }
-        else if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
-        else if (L.gu_type == 12) STRATA_V2K(12, 8);
-        else if (L.d_type == 7) STRATA_V2K(13, 7);
-        else STRATA_V2K(13, 8);
+        else {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            if (cap_entries >= 8 && strata::kernels::hip_unsloth::hip_grouped_wmma_i8_enabled() &&
+                strata::kernels::hip_unsloth::hip_grouped_wmma_i8_type_supported(L.d_type)) {
+                const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+                if (L.gu_type == 12) s27_gu_swiglu_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else s27_gu_swiglu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                if (strata::kernels::hip_unsloth::hip_grouped_wmma_i8_down(
+                        L.d_type, L.n_embd, L.n_ff, L.d_row, L.down_off, grp_ptr, grp_start, n_groups,
+                        ent_dst, cap_groups, cap_entries, hq, out, stream, grid_groups)) {
+                    check("native_expert_grouped/hip_wmma_i8_down");
+                    return;
+                }
+            }
+#endif
+            if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
+            else if (L.gu_type == 12) STRATA_V2K(12, 8);
+            else if (L.d_type == 7) STRATA_V2K(13, 7);
+            else STRATA_V2K(13, 8);
+        }
 #undef STRATA_V2K_FUSED
 #undef STRATA_V2K
         check("native_expert_grouped (v2k)");
         return;
     }
-    if (verify_wmma_moe_on() && native_wmma_gfx12_available() && !nib_layout(L) &&
+    if (!hip_wmma_gu_done && verify_wmma_moe_on() && native_wmma_gfx12_available() && !nib_layout(L) &&
         (L.gu_type == 8 || L.gu_type == 14) &&
         native_wmma_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                    cap_groups, cap_entries, x_q8_1, scratch, out, stream)) {
@@ -7499,7 +7547,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                                     );
     const bool fused_gu = fused_gu_23 || fused_gu_fork || fused_gu_upstream;
-    if (fused_gu && g_exp_phase != 2) {
+    if (!hip_wmma_gu_done && fused_gu && g_exp_phase != 2) {
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         const bool lds_nt8_gu_type = L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23;
         if (moe_lds_nt8_on() && lds_nt8_gu_type && L.n_embd > 0 && L.n_embd % 32 == 0 && sh8 <= 36864) {
@@ -7545,7 +7593,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
-    if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (!hip_wmma_gu_done && gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -7563,9 +7611,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         strata::dispatch::kernel(strata::dispatch::kExpert, gu_form, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
     }
 #if STRATA_EXP_LAYOUTS
-    if (g_exp_phase != 2 && !fused_gu && !gs_done) {
+    if (!hip_wmma_gu_done && g_exp_phase != 2 && !fused_gu && !gs_done) {
 #else
-    if (g_exp_phase != 2 && !gs_done) {
+    if (!hip_wmma_gu_done && g_exp_phase != 2 && !gs_done) {
 #endif
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
@@ -7637,6 +7685,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && cap_entries >= 8 &&
+        strata::kernels::hip_unsloth::hip_grouped_wmma_i8_down(
+            L.d_type, L.n_embd, L.n_ff, L.d_row, L.down_off, grp_ptr, grp_start, n_groups,
+            ent_dst, cap_groups, cap_entries, hq, out, stream, grid_groups)) {
+        check("native_expert_grouped/hip_wmma_i8_down");
+        return;
+    }
+#endif
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
