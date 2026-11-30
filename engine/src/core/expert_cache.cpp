@@ -1299,8 +1299,9 @@ bool ec_async_stage_enabled() {
 int ec_async_ring_slots() {
     static const int n = [] {
         const char* v = std::getenv("STRATA_EC_ASYNC_RING");
-        if (v == nullptr || v[0] == '\0') return 2;
+        if (v == nullptr || v[0] == '\0') return 0;
         const int req = std::atoi(v);
+        if (req <= 0) return 0;
         return req < 2 ? 2 : (req > 8 ? 8 : req);
     }();
     return n;
@@ -1372,8 +1373,8 @@ void ExpertCache::release_staging() {
 
 bool ExpertCache::ensure_staging(std::size_t bytes, std::string& err) {
     if (bytes == 0) return true;
-    const bool want_async = ec_async_stage_enabled();
-    const int want_slots = want_async ? ec_async_ring_slots() : 0;
+    const int want_slots = ec_async_stage_enabled() ? ec_async_ring_slots() : 0;
+    const bool want_async = want_slots >= 2;
     if (bytes <= stage_ring_bytes_ &&
         ((want_async && async_staging_active() && stage_ring_count_ == want_slots) ||
          (!want_async && !async_stage_on_ && stage_ring_count_ >= 1))) {

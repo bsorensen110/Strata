@@ -552,7 +552,10 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
     const int k_align = (type == 7) ? 32 : QK;
     if (!enabled || n_in <= 0 || n_in % k_align != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
-    static const bool kq_all = std::getenv("STRATA_RDNA_KQ_ALL") != nullptr;
+    static const bool kq_all = [] {
+        const char* v = std::getenv("STRATA_RDNA_KQ_ALL");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
     if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
     if ((type == 8 || type == 18) && w2v != nullptr) return false;
     if (type != 7 && type != 8 && type != 12 && type != 13 && type != 18 && type != 21 && type != 23) return false;

@@ -192,24 +192,32 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(!gfx12_prefill_share_default("gfx1201", false));
     unset("STRATA_GFX12_DEFAULTS");
-    // gfx12: the five prompt switches and eight bit-identical decode switches, no bit-changing one
+    // gfx12: the five prompt switches and eleven bit-identical decode switches, no bit-changing one
     unset("STRATA_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
-        CHECK(t.size() == 13);
+        CHECK(t.size() == 16);
         bool attn_lane = false, attn_merge = false, tsum = false, expdec = false, mmvf_rows = false;
+        bool rdna_kq_all = false, rdna_q51 = false, rdna_kq_shr = false;
         for (const auto& kv : t) {
             if (kv.first == "STRATA_ATTN_LANECELL") attn_lane = kv.second == "1";
             if (kv.first == "STRATA_ATTN_MERGE_V2") attn_merge = kv.second == "1";
             if (kv.first == "STRATA_TSUM") tsum = kv.second == "1";
             if (kv.first == "STRATA_EXPDEC") expdec = kv.second == "1";
             if (kv.first == "STRATA_MMVF_ROWS") mmvf_rows = kv.second == "1";
+            if (kv.first == "STRATA_RDNA_KQ_ALL") rdna_kq_all = kv.second == "1";
+            if (kv.first == "STRATA_RDNA_Q51") rdna_q51 = kv.second == "1";
+            if (kv.first == "STRATA_RDNA_KQ_SHR") rdna_kq_shr = kv.second == "1";
         }
         CHECK(attn_lane && attn_merge && tsum && expdec && mmvf_rows);   // the 0.2.7 R9700 decode measurement + MMVF_ROWS, bit-identical
+        CHECK(rdna_kq_all && rdna_q51 && rdna_kq_shr);   // R9700 (gfx1201) A/B Wave32 K-quant / Q5_1 MMVQ defaults
         for (const auto& kv : t) CHECK(kv.first != "STRATA_HCD_EXACT");
         for (const auto& kv : t) {
             CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" &&
                   kv.first != "STRATA_PF_FUSED");
+            // Opt-in HIP / RDNA4 paths stay out of the default table
+            CHECK(kv.first != "STRATA_HIP_Q80_WMMA_PAD" && kv.first != "STRATA_HIP_MOE_IU8" &&
+                  kv.first != "STRATA_HIP_RELAX_PACK" && kv.first != "STRATA_HIP_GROUPED_WMMA_I8");
             // STRATA_HIP_WMMA stays out of the process-wide env table (hip_wmma_usable resolves kGfx12PromptDefaultsOn per device)
             CHECK(kv.first != "STRATA_HIP_WMMA");
         }
@@ -622,7 +630,7 @@ int main() {
         CHECK(prompt_attn_imma_default(false, 86, false));
         CHECK(!prompt_attn_imma_default(false, 86, true));
         CHECK(!prompt_attn_imma_default(false, 120, true));
-        // the gfx12 decode switches: the arch table is v0.2.6's five prompt switches under 026, twelve otherwise; gfx1151 and the others do not move
+        // the gfx12 decode switches: the arch table is v0.2.6's five prompt switches under 026, sixteen otherwise; gfx1151 and the others do not move
         {
             const auto t26 = strata::core::arch_default_env("gfx1201", true);
             const auto t27 = strata::core::arch_default_env("gfx1201", false);
@@ -630,12 +638,14 @@ int main() {
                 for (const auto& kv : t) if (kv.first == k) return true;
                 return false;
             };
-            CHECK(t26.size() == 5 && t27.size() == 13);
+            CHECK(t26.size() == 5 && t27.size() == 16);
             CHECK(has(t26, "STRATA_GDN_HEAD") && has(t26, "STRATA_CVEC_FUSE"));
             CHECK(!has(t26, "STRATA_ATTN_LANECELL") && !has(t26, "STRATA_ATTN_MERGE_V2") && !has(t26, "STRATA_TSUM") && !has(t26, "STRATA_EXPDEC") && !has(t26, "STRATA_MMVF_ROWS"));
             CHECK(has(t27, "STRATA_ATTN_LANECELL") && has(t27, "STRATA_ATTN_MERGE_V2") && has(t27, "STRATA_TSUM") && has(t27, "STRATA_EXPDEC") && has(t27, "STRATA_MMVF_ROWS"));
             CHECK(has(t27, "STRATA_SMALL_UNR") && has(t27, "STRATA_GR_Q32_G") && has(t27, "STRATA_GR_Q8_PFS"));   // AMD-Q: bitwise load-ordering switches
             CHECK(!has(t26, "STRATA_SMALL_UNR") && !has(t26, "STRATA_GR_Q32_G") && !has(t26, "STRATA_GR_Q8_PFS"));
+            CHECK(has(t27, "STRATA_RDNA_KQ_ALL") && has(t27, "STRATA_RDNA_Q51") && has(t27, "STRATA_RDNA_KQ_SHR"));
+            CHECK(!has(t26, "STRATA_RDNA_KQ_ALL") && !has(t26, "STRATA_RDNA_Q51") && !has(t26, "STRATA_RDNA_KQ_SHR"));
             CHECK(strata::core::arch_default_env("gfx1200", true).size() == 5);
             CHECK(strata::core::arch_default_env("gfx1151", true) == strata::core::arch_default_env("gfx1151", false));
             CHECK(strata::core::arch_default_env("gfx1100", true).empty() && strata::core::arch_default_env("gfx1100", false).empty());

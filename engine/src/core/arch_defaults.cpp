@@ -77,6 +77,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
+        // R9700 (gfx1201) A/B (bitwise-clean, +3.3% to +3.5% warm decode): Wave32 K-quant / Q5_1 MMVQ defaults.
+        t.push_back({"STRATA_RDNA_KQ_ALL", "1"});
+        t.push_back({"STRATA_RDNA_Q51", "1"});
+        t.push_back({"STRATA_RDNA_KQ_SHR", "1"});
         return t;
     }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
