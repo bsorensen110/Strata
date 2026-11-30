@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
-// src/kernels/cuda/rdna_mmvq.cu - RDNA3/RDNA3.5 (gfx1100..gfx1151) Wave32 multi-column decode GEMV & T=8..16 WMMA verify:
+// src/kernels/cuda/rdna_mmvq.cu - RDNA3/RDNA3.5/RDNA4 (gfx1100..gfx1151, gfx1200..gfx1201) Wave32 multi-column decode GEMV & T=8..16 WMMA verify:
 //   - rdna_q6k_kernel<NC>: Q6_K x q8_1 decode GEMV (one Wave32 per row, DPP reduction, NC=1..8, sliced for 9..16)
-//   - rdna_kq_kernel<FMT, NC>: Q4_K (12), Q5_K (13), IQ4_XS (23), IQ3_S (21) using strata-quant-common.h iq3s_grid
+//   - rdna_kq_kernel<FMT, NC, SHR>: Q5_1 (7), Q4_K (12), Q5_K (13), IQ4_XS (23), IQ3_S (21) using strata-quant-common.h iq3s_grid
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
-// Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
+// Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 / gfx1200..gfx1201 (zero rocWMMA dependency).
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -13,9 +14,11 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -25,6 +28,7 @@
 namespace strata::kernels {
 
 bool rdna_q6k_enabled();
+bool rdna_kq_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2, float* y2, int n_out2);
@@ -152,6 +156,7 @@ __device__ __forceinline__ int neg_by_signbits4(uint32_t g, uint32_t mask4) {
 }
 
 template <int FMT> struct KFmt;
+template <> struct KFmt<7> { static constexpr int B = 192; };
 template <> struct KFmt<12> { static constexpr int B = 144; };
 template <> struct KFmt<13> { static constexpr int B = 176; };
 template <> struct KFmt<23> { static constexpr int B = 136; };
@@ -176,18 +181,54 @@ __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict_
         n_out = n_out2;
     }
     if (row >= n_out) return;
-    const int nsb = n_in / QK, xs = n_in / 32;
+    const int nb32 = n_in / 32;
+    const int nsb = (FMT == 7) ? ((nb32 + 7) / 8) : (n_in / QK);
+    const int xs = nb32;
     const int j = lane >> 2, l0 = (lane & 3) * 8;
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    const uint8_t* wr = w + (size_t) row * nsb * BB_;
+    const size_t row_bytes = (FMT == 7) ? (size_t) nb32 * 24 : (size_t) nsb * BB_;
+    const uint8_t* wr = w + (size_t) row * row_bytes;
 #pragma unroll UNR
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* b = wr + (size_t) sb * BB_;
         int w0, w1;
         float f1, f2 = 0.0f;
-        if constexpr (FMT == 21) {
+        if constexpr (FMT == 7) {
+            const int blk_idx = sb * 8 + j;
+            if (blk_idx >= nb32) continue;
+            const uint8_t* blk = wr + (size_t) blk_idx * 24;
+            const int hl = l0 >= 16 ? 4 : 0;
+            uint32_t q0, q1, qh, dm_u;
+            if constexpr (SHR) {
+                const int src_qs = lane & ~2;
+                const uint32_t q0_load = (lane & 2) == 0 ? ld32u(blk + 8 + (l0 & 15)) : 0u;
+                const uint32_t q1_load = (lane & 2) == 0 ? ld32u(blk + 8 + (l0 & 15) + 4) : 0u;
+                q0 = __shfl(q0_load, src_qs, 4);
+                q1 = __shfl(q1_load, src_qs, 4);
+                const int src_hdr = lane & ~3;
+                const uint32_t dm_load = (lane & 3) == 0 ? ld32u(blk) : 0u;
+                const uint32_t qh_load = (lane & 3) == 0 ? ld32u(blk + 4) : 0u;
+                dm_u = __shfl(dm_load, src_hdr, 4);
+                qh = __shfl(qh_load, src_hdr, 4);
+            } else {
+                dm_u = ld32u(blk);
+                qh = ld32u(blk + 4);
+                q0 = ld32u(blk + 8 + (l0 & 15));
+                q1 = ld32u(blk + 8 + (l0 & 15) + 4);
+            }
+            const uint32_t h8 = (qh >> l0) & 0xFFu;
+            const uint32_t hi0 = ((h8 & 0x0Fu) * 0x02040810u) & 0x10101010u;
+            const uint32_t hi1 = ((h8 & 0xF0u) * 0x00204081u) & 0x10101010u;
+            w0 = (int) (((q0 >> hl) & 0x0f0f0f0fu) | hi0);
+            w1 = (int) (((q1 >> hl) & 0x0f0f0f0fu) | hi1);
+            half2 dm_h;
+            __builtin_memcpy(&dm_h, &dm_u, sizeof(dm_h));
+            const float2 dm = __half22float2(dm_h);
+            f1 = dm.x;
+            f2 = dm.y;
+        } else if constexpr (FMT == 21) {
             const int l = lane & 3;
             const uint8_t* qs = b + 2 + 8 * j + 2 * l;
             const int qh = b[66 + j];
@@ -218,10 +259,31 @@ __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict_
             f1 = __half2float(*reinterpret_cast<const __half*>(b)) * (float) (ls - 32);
         } else {
             const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
-            uint32_t v0 = (ld32u(b + qo) >> ns) & 0x0f0f0f0fu, v1 = (ld32u(b + qo + 4) >> ns) & 0x0f0f0f0fu;
+            uint32_t q0, q1;
+            if constexpr (SHR) {
+                const int src_lane = lane & ~4;
+                const uint32_t q0_load = (lane & 4) == 0 ? ld32u(b + qo) : 0u;
+                const uint32_t q1_load = (lane & 4) == 0 ? ld32u(b + qo + 4) : 0u;
+                q0 = __shfl(q0_load, src_lane, 8);
+                q1 = __shfl(q1_load, src_lane, 8);
+            } else {
+                q0 = ld32u(b + qo);
+                q1 = ld32u(b + qo + 4);
+            }
+            uint32_t v0 = (q0 >> ns) & 0x0f0f0f0fu, v1 = (q1 >> ns) & 0x0f0f0f0fu;
             if constexpr (FMT == 13) {
-                v0 |= ((ld32u(b + 16 + l0) >> j) & 0x01010101u) << 4;
-                v1 |= ((ld32u(b + 16 + l0 + 4) >> j) & 0x01010101u) << 4;
+                uint32_t h0, h1;
+                if constexpr (SHR) {
+                    const uint32_t h0_load = lane < 4 ? ld32u(b + 16 + l0) : 0u;
+                    const uint32_t h1_load = lane < 4 ? ld32u(b + 16 + l0 + 4) : 0u;
+                    h0 = __shfl(h0_load, lane & 3, 32);
+                    h1 = __shfl(h1_load, lane & 3, 32);
+                } else {
+                    h0 = ld32u(b + 16 + l0);
+                    h1 = ld32u(b + 16 + l0 + 4);
+                }
+                v0 |= ((h0 >> j) & 0x01010101u) << 4;
+                v1 |= ((h1 >> j) & 0x01010101u) << 4;
             }
             w0 = (int) v0;
             w1 = (int) v1;
@@ -245,6 +307,9 @@ __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict_
             const int s1 = dot2(w0, w1, q, 0);
             if constexpr (FMT == 23 || FMT == 21) {
                 acc[c] = fmaf(d8 * f1, (float) s1, acc[c]);
+            } else if constexpr (FMT == 7) {
+                const int s2 = dot2(0x01010101, 0x01010101, q, 0);
+                acc[c] = fmaf(d8, f1 * (float) s1 + f2 * (float) s2, acc[c]);
             } else {
                 const int s2 = dot2(0x01010101, 0x01010101, q, 0);
                 acc[c] = fmaf(d8, f1 * (float) s1 - f2 * (float) s2, acc[c]);
@@ -272,6 +337,13 @@ void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_
         case 7: rdna_kq_kernel<FMT, 7, SHR><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
         default: rdna_kq_kernel<FMT, 8, SHR><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
     }
+}
+
+template <int FMT>
+void kq_launch_fmt(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
+                   const uint8_t* w2, float* y2, int n_out2, bool shr) {
+    if (shr) kq_launch_slice<FMT, true>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
+    else kq_launch_slice<FMT, false>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
 }
 
 // ---- T=8..16 (opt-in T=1..16 via STRATA_RDNA_Q80_WMMA_MIN_COLS / STRATA_HIP_Q80_WMMA_PAD=1) Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 ----
@@ -383,6 +455,69 @@ bool arch_is_gfx11_wmma() {
     return ok[dev] == 2;
 }
 
+constexpr int kLogFmts[] = {7, 8, 12, 13, 14, 18, 21, 23};
+constexpr int kNumLogFmts = (int) (sizeof(kLogFmts) / sizeof(kLogFmts[0]));
+std::atomic<uint64_t> g_kq_log_counts[kNumLogFmts][17][2]{};
+
+int kq_log_fmt_idx(int fmt) {
+    for (int i = 0; i < kNumLogFmts; ++i) {
+        if (kLogFmts[i] == fmt) return i;
+    }
+    return -1;
+}
+
+bool rdna_kq_log_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_KQ_LOG");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+void rdna_kq_log_atexit() {
+    bool any = false;
+    for (int fi = 0; fi < kNumLogFmts; ++fi) {
+        for (int nc = 1; nc <= 16; ++nc) {
+            for (int si = 0; si < 2; ++si) {
+                const uint64_t n = g_kq_log_counts[fi][nc][si].load(std::memory_order_relaxed);
+                if (n == 0) continue;
+                if (!any) {
+                    std::fprintf(stderr, "strata: rdna_kq summary:");
+                    any = true;
+                }
+                std::fprintf(stderr, " fmt=%d,ncols=%d,shr=%d:%llu",
+                             kLogFmts[fi], nc, si, (unsigned long long) n);
+            }
+        }
+    }
+    if (any) std::fprintf(stderr, "\n");
+}
+
+void rdna_kq_record_engagement(int fmt, int n_in, int n_out, int ncols, bool shr, int dispatch_var) {
+    strata::dispatch::kernel(strata::dispatch::kDense, dispatch_var, fmt, n_in, n_out, ncols);
+    if (!rdna_kq_log_enabled()) return;
+    static std::once_flag atexit_once;
+    std::call_once(atexit_once, [] { std::atexit(rdna_kq_log_atexit); });
+    const int fi = kq_log_fmt_idx(fmt);
+    if (fi < 0 || ncols < 1 || ncols > 16) return;
+    const int si = shr ? 1 : 0;
+    if (g_kq_log_counts[fi][ncols][si].fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::fprintf(stderr, "strata: rdna_kq engaged fmt=%d ncols=%d shr=%d n_in=%d n_out=%d\n",
+                     fmt, ncols, si, n_in, n_out);
+    }
+}
+
+bool rdna_q51_enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q51");
+        if (v == nullptr) return -1;
+        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
+    }();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    return rdna_q6k_enabled();
+}
+
 }  // namespace
 
 bool rdna_q6k_enabled() {
@@ -393,6 +528,10 @@ bool rdna_q6k_enabled() {
     }();
     if (env == 0) return false;
     return env == 1 ? true : arch_is_rdna3_or_4();
+}
+
+bool rdna_kq_enabled() {
+    return rdna_q6k_enabled();
 }
 
 bool rdna_kq_shared_words_enabled() {
@@ -409,8 +548,15 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const bool enabled = (type == 7) ? rdna_q51_enabled() : rdna_q6k_enabled();
+    const int k_align = (type == 7) ? 32 : QK;
+    if (!enabled || n_in <= 0 || n_in % k_align != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
+    static const bool kq_all = std::getenv("STRATA_RDNA_KQ_ALL") != nullptr;
+    if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
+    if ((type == 8 || type == 18) && w2v != nullptr) return false;
+    if (type != 7 && type != 8 && type != 12 && type != 13 && type != 18 && type != 21 && type != 23) return false;
+    const bool shr = (type == 7 || type == 12 || type == 13 || type == 23) && rdna_kq_shared_words_enabled();
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
@@ -422,34 +568,30 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* yc = y + (size_t) c0 * n_out;
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
+            case 7:
+                kq_launch_fmt<7>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, shr);
+                break;
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
-                kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
+                kq_launch_fmt<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, shr);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
-                kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
+                kq_launch_fmt<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, shr);
                 break;
             case 23:
-                if (rdna_kq_shared_words_enabled())
-                    kq_launch_slice<23, true>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
-                else
-                    kq_launch_slice<23>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
+                kq_launch_fmt<23>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, shr);
                 break;
             case 21:
                 kq_launch_slice<21>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 8:
             case 18:
-                if (w2 != nullptr) return false;
                 if (!strata::kernels::hip_unsloth::hip_unsloth_dp4a_mmvq(type, wb, xc, yc, n_in, n_out, nc, 1.0f, s)) {
                     return false;
                 }
                 break;
-            default:
-                return false;
         }
     }
+    rdna_kq_record_engagement(type, n_in, n_out, ncols, shr, shr ? 41 : 40);
     return true;
 }
 
@@ -483,6 +625,7 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
             default: rdna_q6k_kernel<8><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
         }
     }
+    rdna_kq_record_engagement(14, n_in, n_out, ncols, false, 40);
     return true;
 }
 
@@ -497,17 +640,23 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     static const int min_cols = rdna_q80_wmma_min_cols();
     if (!w || !xq || !y || n_in <= 0 || ncols < min_cols || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
     if (!arch_is_gfx11_wmma()) {
-        return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
+        if (!strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream)) {
+            return false;
+        }
+        rdna_kq_record_engagement(8, n_in, n_out, ncols, false, 42);
+        return true;
     }
     const unsigned blocks = (unsigned) ((n_out + 63) / 64);
     rdna_q80_wmma_t8_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(
         static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
+    rdna_kq_record_engagement(8, n_in, n_out, ncols, false, 42);
     return true;
 }
 
 #else
 
 bool rdna_q6k_enabled() { return false; }
+bool rdna_kq_enabled() { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
