@@ -282,4 +282,38 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
                                       int64_t ldx, float* Y, int64_t T, int64_t N, int64_t K,
                                       int64_t ldy, float global_scale, void* stream);
 
+// ===========================================================================
+// Grouped Expert INT8 WMMA Verify API (implemented in src/kernels/hip/hip_grouped_wmma_i8.cu)
+// ===========================================================================
+
+/// True when STRATA_HIP_GROUPED_WMMA_I8=1 (opt-in, default-off) and the active HIP device
+/// supports RDNA4 gfx12 Wave32 INT8 WMMA (`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12`).
+bool hip_grouped_wmma_i8_enabled();
+
+/// True when `ggml_type` is supported by the gfx12 INT8 WMMA grouped verify kernels:
+/// Q4_K (12), Q5_1 (7), or Q8_0 (8).
+bool hip_grouped_wmma_i8_type_supported(int ggml_type) noexcept;
+
+/// Fused grouped gate/up + SwiGLU + q8_1 quantization via RDNA4 gfx12 INT8 WMMA for verify windows.
+/// Uses 16x16x16 Wave32 INT8 WMMA when a group's token tile has >= 8 entries and Wave32 DP4A for < 8.
+/// Returns false cleanly if unsupported or disabled so the caller falls back.
+bool hip_grouped_wmma_i8_gu_swiglu(int gu_type, int64_t n_embd, int64_t n_ff,
+                                   std::size_t gu_row, std::size_t up_off,
+                                   const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_tok,
+                                   int64_t cap_groups, int64_t cap_entries,
+                                   const void* x_q8_1, void* h_q8_1, void* stream,
+                                   int64_t grid_groups = 0);
+
+/// Grouped down projection via RDNA4 gfx12 INT8 WMMA for verify windows.
+/// Uses 16x16x16 Wave32 INT8 WMMA when a group's token tile has >= 8 entries and Wave32 DP4A for < 8.
+/// Returns false cleanly if unsupported or disabled so the caller falls back.
+bool hip_grouped_wmma_i8_down(int d_type, int64_t n_embd, int64_t n_ff,
+                              std::size_t d_row, std::size_t down_off,
+                              const unsigned long long* grp_ptr, const int32_t* grp_start,
+                              const int32_t* n_groups, const int32_t* ent_dst,
+                              int64_t cap_groups, int64_t cap_entries,
+                              const void* h_q8_1, float* out, void* stream,
+                              int64_t grid_groups = 0);
+
 }  // namespace strata::kernels::hip_unsloth
