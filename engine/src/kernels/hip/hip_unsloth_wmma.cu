@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
             const block_q8_1* xb = X + static_cast<std::size_t>(sc) * nb + blk;
             s_x[sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
             if (si == 0) s_xd[sc] = __low2float(xb->ds);
-        } else {
+        } else if (blk == 0) {
             s_x[sc][si] = 0;
             if (si == 0) s_xd[sc] = 0.0f;
         }
