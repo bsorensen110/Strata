@@ -37,12 +37,14 @@ macro(strata_hip_pf_own)
       src/prefill/moe_fused_iq_q36.cu
       src/prefill/moe_f16_kq.cu
       src/prefill/moe_p1a.cu
-      src/prefill/moe_helpers.cu)
+      src/prefill/moe_helpers.cu
+      src/prefill/moe_iu8_gfx.cu)
     set_source_files_properties(${_strata_pf_own_sources} PROPERTIES LANGUAGE HIP INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
-    add_library(strata_pf_own STATIC ${_strata_pf_own_sources} src/prefill/mmq_absent.cpp src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp src/prefill/moe_fp8_mxf_tc_absent.cpp)
+    add_library(strata_pf_own STATIC ${_strata_pf_own_sources} src/prefill/moe_iu8_pack.cpp src/prefill/mmq_absent.cpp src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp src/prefill/moe_fp8_mxf_tc_absent.cpp)
     target_include_directories(strata_pf_own PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml" PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_definitions(strata_pf_own PRIVATE GGML_USE_HIP=1)
+    target_compile_definitions(strata_pf_own PRIVATE GGML_USE_HIP=1 STRATA_USE_HIP=1)
     target_link_libraries(strata_pf_own PUBLIC strata_quant hip::host roc::hipblas)
+    target_link_libraries(strata_engine PUBLIC strata_pf_own)
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
     set(_strata_pf_tests_lib strata_pf_own)
@@ -123,6 +125,25 @@ macro(strata_hip_prompt_tests)
     add_test(NAME hip_prefill_decode_golden COMMAND hip_prefill_decode_golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/prefill_decode_golden.txt)
     set_tests_properties(hip_prefill_decode_golden PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     list(APPEND _strata_hip_tests hip_prefill_decode_golden)
+
+    if(NOT STRATA_HIP_GFX906)
+      set_source_files_properties(tests/hip/moe_iu8.cu tests/hip/projection.cu PROPERTIES LANGUAGE HIP INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
+      add_executable(hip_moe_iu8_test tests/hip/moe_iu8.cu)
+      target_include_directories(hip_moe_iu8_test PRIVATE "${_strata_gg}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+      target_compile_definitions(hip_moe_iu8_test PRIVATE STRATA_MOE_IU8_CPU_ORACLE=1)
+      target_link_libraries(hip_moe_iu8_test PRIVATE strata_pf_own strata_quant ggml-base strata_hip_runtime)
+      add_test(NAME hip_moe_iu8_test COMMAND hip_moe_iu8_test)
+      set_tests_properties(hip_moe_iu8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      list(APPEND _strata_hip_tests hip_moe_iu8_test)
+
+      add_executable(hip_projection_test tests/hip/projection.cu)
+      target_include_directories(hip_projection_test PRIVATE "${_strata_gg}/include")
+      target_compile_definitions(hip_projection_test PRIVATE STRATA_MOE_IU8_CPU_ORACLE=1)
+      target_link_libraries(hip_projection_test PRIVATE strata_pf_own strata_quant ggml-base strata_hip_runtime)
+      add_test(NAME hip_projection_test COMMAND hip_projection_test)
+      set_tests_properties(hip_projection_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      list(APPEND _strata_hip_tests hip_projection_test)
+    endif()
 
 endmacro()
 

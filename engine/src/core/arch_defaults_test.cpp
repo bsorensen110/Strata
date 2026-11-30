@@ -846,5 +846,21 @@ int main() {
         CHECK(!spill_allowed(false, true));     // an integrated GPU (Strix Halo gfx1151, APUs): the same
         CHECK(!spill_allowed(true, true));
     }
+    {   // HIP IU8 / X4 / dot4 opt-ins stay default-off and capability-qualified
+        CHECK(!kHipMoeIu8DefaultOn);
+        CHECK(!kHipMoeX4DefaultOn);
+        CHECK(!kHipDot4GemvDefaultOn);
+        CHECK(hip_moe_iu8_capable("gfx1201"));
+        CHECK(hip_moe_iu8_capable("gfx1100"));
+        CHECK(hip_moe_iu8_capable("gfx1151"));
+        CHECK(!hip_moe_iu8_capable("gfx1030"));
+        CHECK(hip_projection_capable("gfx1201"));
+        CHECK(!hip_projection_capable("gfx1200"));
+        CHECK(!hip_projection_capable("gfx1100"));
+        const auto opts1201 = arch_opt_in_env("gfx1201");
+        CHECK(opts1201.size() == 3);
+        for (const auto& kv : opts1201) CHECK(kv.second == "0");
+        CHECK(arch_opt_in_env("gfx1030").empty());
+    }
     return fails ? 1 : 0;
 }
