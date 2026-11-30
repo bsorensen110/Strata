@@ -6584,6 +6584,17 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // admitted and filled if there is room (which makes it a hit on THIS call, because the fill and the
         // kernel are on one stream in that order), and otherwise it stays a miss for the CPU.
         d.n_hits = 0;
+        bool use_async_ring = d.cache->async_staging_active();
+        if (use_async_ring && cs != nullptr) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess) {
+                use_async_ring = (cap_st == cudaStreamCaptureStatusNone);
+            } else {
+                (void) cudaGetLastError();
+                use_async_ring = false;
+            }
+        }
+        bool admitted_async = false;
         for (int64_t i = 0; i < k; ++i) {
             const int64_t e = ids[i];
             d.is_hit[(size_t) i] = 0;
@@ -6599,14 +6610,20 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+                const int64_t blob_bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers);
+                if (b == nullptr || !(use_async_ring ? d.cache->fill_slot_queued(cand, b, ferr, blob_bytes)
+                                                     : d.cache->fill_slot(cand, b, cs, ferr, blob_bytes))) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
                     return;
                 }
-                d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+                if (use_async_ring) {
+                    admitted_async = true;
+                } else {
+                    d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+                }
                 ++d.cache_admitted;
                 slot = cand;
             } else {
@@ -6648,6 +6665,15 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         }
         strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, strata::kernels::cpu::H,
                                               cs);
+        if (admitted_async) {
+            std::string ferr;
+            if (!d.cache->wait_queued_on(cs, ferr)) {
+                d.failed = true;
+                d.fail = "the expert cache fill synchronization failed";
+                d.fail_layer = d.layers;
+                return;
+            }
+        }
         if (d.hit_cpu_order)
             strata::kernels::moe_hit_grouped_s2_cpu_order(d.cache_base, d.d_slot, d.d_dst, d.n_hits,
                 d.cache_blob, d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
