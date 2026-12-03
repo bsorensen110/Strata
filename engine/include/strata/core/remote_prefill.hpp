@@ -84,6 +84,7 @@ public:
     /// gets token ent_tok[e]'s product, H floats).  Host tables, uploaded here.
     bool run(int64_t layer, const unsigned long long* ptr, const int32_t* start, int32_t ng, const int32_t* ent_row,
              const int32_t* ent_tok, int32_t ne, float* out_dev, void* stream, std::string& err);
+    bool reserve(int64_t layer, int64_t tokens, int32_t max_groups, int32_t max_entries, std::string& err);
     void release();
 
 private:
@@ -111,6 +112,7 @@ public:
     /// `experts` (n of them) of `layer`: rows [off[e], off[e] + cnt[e]) of Dm.  `x_dev`: the layer's f32 input, T x H.
     bool run(int64_t layer, const float* x_dev, int64_t T, const int32_t* experts, int n, const int32_t* off,
              const int32_t* cnt, const int32_t* row_tok, float* Dm, ExpertSource& files, void* stream, std::string& err);
+    bool reserve(int64_t tokens, std::string& err);
 
 private:
     NativePicks np_;

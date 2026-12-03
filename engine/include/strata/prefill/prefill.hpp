@@ -283,6 +283,8 @@ public:
     /// thread takes the driver's lock).  Before the run, with nothing of this path in flight.  False: a slot could
     /// not be had (it then grows at first use, as before).
     bool reserve_uploads(int64_t T);
+    /// Reserve D4 request and fallback buffers before a concurrent batch reader starts.
+    bool warm_remote_compute(int64_t T, std::string& err);
 
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.

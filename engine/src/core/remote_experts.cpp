@@ -171,18 +171,23 @@ void RemoteExperts::close() {
         bl_.reset();
         watch_.reset();   // joins its thread; a reopened channel gets a fresh watch and a fresh closed state
         bl_closed_ = 0; bl_off_ = 0; bl_rows_lost_ = false;
-        bl_held_.clear();
+        {
+            std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
+            bl_held_.clear();
+            layers_present_.clear();
+        }
         bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
-        pf_open_ = pf_dead_ = pf_pending_ = false;   // D4: a reopened channel is checked again by prefill_open
+        pf_open_ = pf_pending_ = false;   // D4: a reopened channel is checked again by prefill_open
+        pf_dead_.store(false, std::memory_order_release);
         device_ = -1;
         original_row_.clear();
-        layers_present_.clear();
         return;
     }
     if (device_ < 0) return;
     DeviceScope scope(device_);
     if (scope.ok) {
         if (stream_) cudaStreamSynchronize(stream_);
+        if (pf_stream_) cudaStreamSynchronize(pf_stream_);
         if (read_stream_) cudaStreamSynchronize(read_stream_);
         pf_gpu_.reset();   // D4 serving buffers (this device's), before the cache they point into
         cache_.close();
@@ -197,10 +202,12 @@ void RemoteExperts::close() {
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
         if (stream_) cudaStreamDestroy(stream_);
+        if (pf_stream_) cudaStreamDestroy(pf_stream_);
         if (read_stream_) cudaStreamDestroy(read_stream_);
     }
     device_ = -1;
     stream_ = nullptr;
+    pf_stream_ = nullptr;
     read_stream_ = nullptr;
     h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
@@ -297,6 +304,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
+        check(cudaStreamCreateWithFlags(&pf_stream_, cudaStreamNonBlocking), "prefill stream", err, device) &&
         check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
         check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
         check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
@@ -352,6 +360,24 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
                           std::string& err, const float* router_weights) {
+    if (!bl_ && !seabraid_) {
+        if (decode_cache_lock_.owns_lock()) {
+            err = "expert decode: previous cache read was not finished";
+            return false;
+        }
+        decode_cache_lock_ = std::shared_lock<std::shared_mutex>(cache_mu_);
+        if (!begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights)) {
+            decode_cache_lock_.unlock();
+            return false;
+        }
+        return true;
+    }
+    return begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights);
+}
+
+bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
+                               int64_t k, const int32_t* kind, const int32_t* primary_res,
+                               std::string& err, const float* router_weights) {
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point& end; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { end = std::chrono::steady_clock::now(); acc += std::chrono::duration<double, std::milli>(end - t0).count(); } } timer{ms_begin_, begin_end_};
@@ -377,7 +403,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         const int32_t e = ids[i];
         if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
             (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
-        const int32_t slot = tier_suspect(layer, e) ? -1 : cache_.slot_of(layer, e);
+        const int32_t slot = tier_suspect_locked(layer, e) ? -1 : cache_.slot_of(layer, e);
 #if defined(STRATA_HYBRID)
         const uint8_t* weight = slot >= 0 ? cache_.device_slot(slot) : nullptr;
         bool from_pin = false;
@@ -472,6 +498,14 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 }
 
 bool RemoteExperts::finish(float* out, std::string& err) {
+    struct ReleaseReadLock {
+        std::shared_lock<std::shared_mutex>& lock;
+        ~ReleaseReadLock() { if (lock.owns_lock()) lock.unlock(); }
+    } release{decode_cache_lock_};
+    return finish_impl(out, err);
+}
+
+bool RemoteExperts::finish_impl(float* out, std::string& err) {
     if (bl_) return seabraid_helper_finish(out, err);
     if (seabraid_) return seabraid_finish(err);
     if (group_id_.empty()) return true;
@@ -514,6 +548,7 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
         err = "tier_apply is the HELPER side: the main engine drives re-tiering over the channel, not here";
         return false;
     }
+    if (!tier_cache_lock_.owns_lock()) tier_cache_lock_ = std::unique_lock<std::shared_mutex>(cache_mu_);
     // A sealed cache refuses admits silently and ABORTS on a fill (sealed_write is [[noreturn]]), so it is
     // checked here rather than discovered by taking the helper process down.  Nothing seals the helper's
     // cache today -- the seal() calls are the main engine's -- and this keeps it that way loudly.
@@ -548,7 +583,7 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
         }
         slot = cache_.slot_of(op.layer_old, op.expert_old);
         if (slot < 0) { err = "tier_apply: SWAP but the displaced expert is not resident here"; return false; }
-        if (tier_suspect(op.layer_old, op.expert_old)) { err = "tier_apply: SWAP into a quarantined slot (an earlier copy into it failed)"; return false; }
+        if (tier_suspect_locked(op.layer_old, op.expert_old)) { err = "tier_apply: SWAP into a quarantined slot (an earlier copy into it failed)"; return false; }
     } else {
         err = "tier_apply: unknown op kind " + std::to_string((int) op.kind);
         return false;
@@ -594,7 +629,22 @@ void RemoteExperts::tier_quarantine(int64_t layer, int64_t expert) {
     if (i < tier_suspect_.size()) tier_suspect_[i] = 1;
 }
 
+bool RemoteExperts::tier_suspect_locked(int64_t layer, int64_t expert) const {
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    return layer >= 0 && expert >= 0 && expert < n_expert_ && i < tier_suspect_.size() && tier_suspect_[i] != 0;
+}
+
 bool RemoteExperts::tier_sync(std::string& err) {
+    std::unique_lock<std::shared_mutex> local_lock;
+    if (!tier_cache_lock_.owns_lock()) local_lock = std::unique_lock<std::shared_mutex>(cache_mu_);
+    struct UnlockTier {
+        std::unique_lock<std::shared_mutex>& held;
+        std::unique_lock<std::shared_mutex>& local;
+        ~UnlockTier() {
+            if (held.owns_lock()) held.unlock();
+            if (local.owns_lock()) local.unlock();
+        }
+    } unlock{tier_cache_lock_, local_lock};
     DeviceScope scope(device_);
     // The copies did not complete (or could not be waited for), so every slot this round wrote may hold neither expert
     // whole.  The old code left the displaced experts published as resident on the ground that their data was still
@@ -618,6 +668,7 @@ bool RemoteExperts::tier_sync(std::string& err) {
 
 bool RemoteExperts::tier_verify(int layer, int expert, const uint8_t* blob, std::string& err) {
     if (bl_ != nullptr || blob == nullptr) { err = "tier_verify: the HELPER side reads its own slot, with the bytes to compare"; return false; }
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const int32_t slot = cache_.slot_of(layer, expert);
@@ -709,16 +760,19 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         return fail("seabraid: the helper did not finish loading in 30 minutes");
     }
     if (hd->state.load() == seabraid::kFailed) return fail("seabraid helper: " + seabraid::bounded_text(hd->msg, sizeof hd->msg));
-    bl_held_.assign(ch->held(), ch->held() + (size_t) layers * (size_t) experts);
+    {
+        std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
+        bl_held_.assign(ch->held(), ch->held() + (size_t) layers * (size_t) experts);
+        layers_present_.assign((size_t) layers, 0);
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e)
+                if (bl_held_[(size_t) l * (size_t) experts + (size_t) e]) {
+                    layers_present_[(size_t) l] = 1;
+                    claimed[(size_t) l * (size_t) experts + (size_t) e] = 1;
+                }
+    }
     bl_resident_ = hd->resident;
     bl_gib_ = hd->gib;
-    layers_present_.assign((size_t) layers, 0);
-    for (int64_t l = 0; l < layers; ++l)
-        for (int64_t e = 0; e < experts; ++e)
-            if (bl_held_[(size_t) l * (size_t) experts + (size_t) e]) {
-                layers_present_[(size_t) l] = 1;
-                claimed[(size_t) l * (size_t) experts + (size_t) e] = 1;
-            }
     owned_.resize(CAP);
     original_row_.reserve(CAP);
     computed_ = 0; launched_layers_ = 0; returned_bytes_ = full_row_bytes_ = 0;
@@ -740,8 +794,11 @@ bool RemoteExperts::seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, 
     // request.  The card holds nothing, so begin() owns nothing and every expert comes from RAM / the drive.
     std::fprintf(stderr, "seabraid: WARN: the helper on %s is gone (%s); this card starts closed and its experts come from RAM / the drive\n",
                  bl_name_.c_str(), why.c_str());
-    bl_held_.assign((size_t) layers * (size_t) experts, 0);
-    layers_present_.assign((size_t) layers, 0);
+    {
+        std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
+        bl_held_.assign((size_t) layers * (size_t) experts, 0);
+        layers_present_.assign((size_t) layers, 0);
+    }
     owned_.resize(CAP);
     original_row_.reserve(CAP);
     bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
@@ -779,17 +836,20 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
     if (const int closed = seabraid_closed(); closed != 0 && bl_closed_.load(std::memory_order_relaxed) == 0)
         seabraid_lose(closed, closed == 3 ? "the helper on " + bl_name_ + " exited (found at the next layer request)"
                                          : "lost on the prompt path (logged there)");
-    if (!layers_present_[(size_t) layer]) return true;
     int32_t* sid = bl_->ids();
-    for (int64_t i = 0; i < n; ++i) {
-        const int32_t e = ids[i];
-        sid[i] = -1;
-        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
-            (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
-        if (!holds(layer, e)) continue;
-        owned_[(size_t) i] = 1;
-        sid[i] = e;
-        original_row_.push_back((int32_t) i);
+    {
+        std::shared_lock<std::shared_mutex> state_lock(bl_state_mu_);
+        if (!layers_present_[(size_t) layer]) return true;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            sid[i] = -1;
+            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+                (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
+            if (!holds_locked(layer, e)) continue;
+            owned_[(size_t) i] = 1;
+            sid[i] = e;
+            original_row_.push_back((int32_t) i);
+        }
     }
     if (original_row_.empty()) return true;
     std::memcpy(bl_->x(), x, (size_t) n_tok * H * sizeof(float));
@@ -993,47 +1053,45 @@ bool RemoteExperts::seabraid_round(const seabraid::TierWireOp* ops, const seabra
 
     // (4) Refresh the local view from the helper's, WHATEVER the outcome: a partly applied round still moved
     // experts, so bailing out early would leave this engine routing to slots that no longer hold them.
-    const size_t cells = layers_present_.size() * (size_t) n_expert_;
-    if (cells > 0 && bl_held_.size() == cells) {
-        const std::vector<uint8_t> prev = bl_held_;
-        std::memcpy(bl_held_.data(), bl_->held(), cells);
-        const bool publish = claimed != nullptr && claimed->size() == cells;
-        for (size_t l = 0; l < layers_present_.size(); ++l) {
-            uint8_t any = 0;
-            for (size_t e = 0; e < (size_t) n_expert_; ++e) {
-                const size_t i = l * (size_t) n_expert_ + e;
-                any |= bl_held_[i];
-                // Publish only the DELTA.  `claimed` also carries the primary's own claims, so assigning the
-                // helper's residency over it would silently release experts this engine still holds.  This
-                // is the seam the adaptive layer reads (STRATA_DISJOINT_ADAPT); it was written when the
-                // helper plan was static, and left stale both cards claim the same expert after one swap.
-                if (publish && prev[i] != bl_held_[i]) (*claimed)[i] = bl_held_[i];
+    bool stale = false;
+    std::string stale_why;
+    {
+        std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
+        const size_t cells = layers_present_.size() * (size_t) n_expert_;
+        if (cells > 0 && bl_held_.size() == cells) {
+            const std::vector<uint8_t> prev = bl_held_;
+            std::memcpy(bl_held_.data(), bl_->held(), cells);
+            const bool publish = claimed != nullptr && claimed->size() == cells;
+            for (size_t l = 0; l < layers_present_.size(); ++l) {
+                uint8_t any = 0;
+                for (size_t e = 0; e < (size_t) n_expert_; ++e) {
+                    const size_t i = l * (size_t) n_expert_ + e;
+                    any |= bl_held_[i];
+                    if (publish && prev[i] != bl_held_[i]) (*claimed)[i] = bl_held_[i];
+                }
+                layers_present_[l] = any;
             }
-            layers_present_[l] = any;
+        }
+        // The adopted bitmap must match the helper's reported round before it can guide another request.
+        if (cells > 0 && bl_held_.size() == cells) {
+            uint8_t rr[seabraid::kTierMaxOps];
+            for (int32_t i = 0; i < n; ++i) rr[i] = hd->tier_res[i];
+            stale = !seabraid::tier_residency_consistent(bl_held_.data(), (int64_t) layers_present_.size(),
+                                                         n_expert_, plain, rr, n, stale_why);
         }
     }
-
-    // (4b) The bitmap just adopted must show what the round reported applied.  If it does not, the helper's held[]
-    // is stale and this engine is now routing experts to slots that no longer hold them -- say so loudly.
-    if (cells > 0 && bl_held_.size() == cells) {
-        uint8_t rr[seabraid::kTierMaxOps];
-        for (int32_t i = 0; i < n; ++i) rr[i] = hd->tier_res[i];
-        std::string why2;
-        if (!seabraid::tier_residency_consistent(bl_held_.data(), (int64_t) layers_present_.size(), n_expert_, plain, rr, n, why2)) {
-            err = "seabraid retier: helper residency is STALE after an applied round (" + why2 + ")";
-            seabraid_close(2, err);   // fail closed: routing from a view known to be wrong is the bug this check exists for
+    if (stale) {
+        err = "seabraid retier: helper residency is STALE after an applied round (" + stale_why + ")";
+        seabraid_close(2, err);
+        return false;
+    }
+    // A FAILED op started a copy into a slot that did not complete, so the card closes.
+    for (int32_t i = 0; i < n; ++i)
+        if (hd->tier_res[i] == (uint8_t) seabraid::kTierFailed) {
+            err = "seabraid retier: op " + std::to_string(i) + " FAILED after its copy started" + (why.empty() ? std::string() : ": " + why);
+            seabraid_close(2, err);
             return false;
         }
-        // A FAILED op (as opposed to REJECTED) started a copy into a slot that did not complete: the helper has
-        // quarantined it and published it as holding nothing, but which other rows it may have shared a sync with is
-        // not known here, so the card closes (N-card ladder contract: a failed sync fails CLOSED).
-        for (int32_t i = 0; i < n; ++i)
-            if (hd->tier_res[i] == (uint8_t) seabraid::kTierFailed) {
-                err = "seabraid retier: op " + std::to_string(i) + " FAILED after its copy started" + (why.empty() ? std::string() : ": " + why);
-                seabraid_close(2, err);
-                return false;
-            }
-    }
 
     // (5) Only now move the epoch.  It advertises a placement this engine has already adopted, so a request
     // published after it cannot be describing the old one.
@@ -1051,8 +1109,12 @@ void RemoteExperts::seabraid_close(int why, const std::string& msg) {
     if (bl_closed_.exchange(why) != 0) return;
     // Nothing is routed to this card from here on: holds() says no, no layer is present, the prompt path lends
     // nothing, seabraid_retier refuses.  Its experts are served from RAM / the drive -- slower, never wrong.
-    std::fill(bl_held_.begin(), bl_held_.end(), 0);
-    std::fill(layers_present_.begin(), layers_present_.end(), 0);
+    pf_dead_.store(true, std::memory_order_release);
+    {
+        std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
+        std::fill(bl_held_.begin(), bl_held_.end(), 0);
+        std::fill(layers_present_.begin(), layers_present_.end(), 0);
+    }
     if (bl_) bl_->bump_epoch();
     static const char* const kWhy[] = {"open", "tier round timed out", "torn slot or stale residency", "helper exited",
                                        "layer deadline missed", "helper error or bad echo", "helper gone at start"};
@@ -1078,6 +1140,7 @@ void RemoteExperts::bl_note_loss(int why, const std::string& msg) {
 }
 
 int64_t RemoteExperts::seabraid_free_slots() const {
+    std::shared_lock<std::shared_mutex> lock(bl_state_mu_);
     int64_t held = 0;
     for (const uint8_t v : bl_held_) held += v != 0;
     return bl_resident_ > held ? bl_resident_ - held : 0;
@@ -1127,6 +1190,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         return true;
     }
     if (device_ < 0 || read_stream_ == nullptr || n == 0) return true;
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
     const auto& lay = strata::kernels::cpu::expert_layout();
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
@@ -1135,7 +1199,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     for (size_t i = 0; i < n; ++i) {
         if (dst[i] == nullptr) continue;
         const int32_t slot = cache_.slot_of(layers[i], experts[i]);
-        if (slot < 0 || tier_suspect(layers[i], experts[i])) continue;   // a quarantined slot is never lent
+        if (slot < 0 || tier_suspect_locked(layers[i], experts[i])) continue;   // a quarantined slot is never lent
         const size_t bytes = (size_t) lay.blob_bytes(layers[i]);
         if (!check(cudaMemcpyAsync(dst[i], cache_.device_slot(slot), bytes, cudaMemcpyDeviceToHost, read_stream_),
                    "cache read", err, device_)) {

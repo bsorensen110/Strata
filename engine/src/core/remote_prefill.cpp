@@ -58,6 +58,32 @@ bool NativePicks::grow(void** p, size_t& cap, size_t want, std::string& err) {
     return true;
 }
 
+bool NativePicks::reserve(int64_t layer, int64_t tokens, int32_t max_groups, int32_t max_entries, std::string& err) {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || layer < 0 || (size_t) layer >= lay.fmt.size() || tokens <= 0 ||
+        max_groups <= 0 || max_entries <= 0) {
+        err = "D4: invalid native-pick reservation";
+        return false;
+    }
+    const auto& fmt = lay.fmt[(size_t) layer];
+    if (!grow(&q8_, q8_cap_, (size_t) tokens * (size_t) (H / 32) * 36, err) ||
+        (fmt.had_gu && !grow(&xr_, xr_cap_, (size_t) tokens * (size_t) H * sizeof(float), err)))
+        return false;
+    const size_t b_ptr = (size_t) max_groups * sizeof(unsigned long long);
+    const size_t b_start = ((size_t) max_groups + 1) * sizeof(int32_t);
+    const size_t b_ent = (size_t) max_entries * sizeof(int32_t);
+    const size_t meta_bytes = b_ptr + b_start + sizeof(int32_t) + 2 * b_ent;
+    if (!grow(&meta_, meta_cap_, meta_bytes, err) ||
+        !grow(&scratch_, scratch_cap_, strata::kernels::native_expert_scratch_bytes(max_entries, FF), err))
+        return false;
+    host_.reserve(meta_bytes);
+    if (fmt.had_gu && sx_ == nullptr)
+        sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
+    if (fmt.had_d && sh_ == nullptr)
+        sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) FF), (int) FF);
+    return true;
+}
+
 bool NativePicks::input(int64_t layer, const float* x_dev, int64_t n_tok, void* stream, std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || layer < 0 || (size_t) layer >= lay.fmt.size()) { err = "D4: the expert kernels need a native pack"; return false; }
@@ -110,6 +136,35 @@ bool NativePicks::run(int64_t layer, const unsigned long long* ptr, const int32_
 Card1Rows::~Card1Rows() {
     if (host_) cudaFreeHost(host_);
     if (blob_) cudaFree(blob_);
+}
+
+bool Card1Rows::reserve(int64_t tokens, std::string& err) {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || tokens <= 0) {
+        err = "D4: cannot reserve fallback buffers without a native pack and positive token count";
+        return false;
+    }
+    size_t max_blob = 0;
+    if (tokens > INT32_MAX) {
+        err = "D4: fallback token reservation exceeds the native-pick table limit";
+        return false;
+    }
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        max_blob = std::max(max_blob, (size_t) lay.blob_bytes((int64_t) l));
+        if (!np_.reserve((int64_t) l, tokens, 1, (int32_t) tokens, err)) return false;
+    }
+    if (cap_ < max_blob) {
+        if (host_) cudaFreeHost(host_);
+        if (blob_) cudaFree(blob_);
+        host_ = nullptr;
+        blob_ = nullptr;
+        cap_ = 0;
+        if (!ok_cuda(cudaHostAlloc((void**) &host_, max_blob, cudaHostAllocDefault), "fallback staging", err) ||
+            !ok_cuda(cudaMalloc(&blob_, max_blob), "fallback blob", err))
+            return false;
+        cap_ = max_blob;
+    }
+    return true;
 }
 
 bool Card1Rows::run(int64_t layer, const float* x_dev, int64_t T, const int32_t* experts, int n, const int32_t* off,
@@ -213,24 +268,56 @@ bool RemoteExperts::prefill_serve(const seabraid::Channel& ch, std::string& err)
     int prev = -1;
     if (!ok_cuda(cudaGetDevice(&prev), "cudaGetDevice", err) || !ok_cuda(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
     struct Back { int d; ~Back() { cudaSetDevice(d); } } back{prev};
-    if (!pf_gpu_ || pf_gpu_->tokens < limits.pf_tokens || pf_gpu_->k != limits.pf_k) {   // first request: size by the region's TOKENS
-        pf_gpu_.reset(new PrefillGpu);
-        PrefillGpu& g = *pf_gpu_;
-        g.tokens = limits.pf_tokens; g.k = limits.pf_k;
-        const size_t T = (size_t) g.tokens, K = (size_t) g.k;
-        if (!ok_cuda(cudaMalloc((void**) &g.x16, T * H * 2), "rows", err) || !ok_cuda(cudaMalloc((void**) &g.out16, T * H * 2), "sums", err) ||
-            !ok_cuda(cudaMalloc((void**) &g.x, T * H * 4), "rows f32", err) ||
-            !ok_cuda(cudaMalloc((void**) &g.rows, (size_t) kServeEntries * H * 4), "pick rows", err) ||
-            !ok_cuda(cudaMalloc((void**) &g.wt, T * K * 4), "weights", err) || !ok_cuda(cudaMalloc((void**) &g.row_of, T * K * 4), "row table", err) ||
-            !ok_cuda(cudaMalloc((void**) &g.bad, 4), "flag", err)) { pf_gpu_.reset(); return false; }
-    }
-    GpuBackend be{*pf_gpu_, cache_, stream_};
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (!warm_prefill(limits.pf_tokens, limits.pf_k, err)) return false;
+    GpuBackend be{*pf_gpu_, cache_, pf_stream_};
     return seabraid::serve_prefill(ch, be, n_expert_, kServeEntries, err);
+}
+
+bool RemoteExperts::warm_prefill(int64_t pf_tokens, int64_t pf_k, std::string& err) {
+    if (device_ < 0 || pf_tokens <= 0 || pf_k <= 0 || pf_stream_ == nullptr) {
+        err = "D4: invalid prefill reservation or missing prefill stream";
+        return false;
+    }
+    int previous = -1;
+    if (!ok_cuda(cudaGetDevice(&previous), "cudaGetDevice", err) ||
+        !ok_cuda(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
+    struct RestoreDevice {
+        int device;
+        ~RestoreDevice() { if (device >= 0) cudaSetDevice(device); }
+    } restore{previous};
+    if (pf_gpu_ && pf_gpu_->tokens >= pf_tokens && pf_gpu_->k == pf_k) return true;
+    pf_gpu_.reset(new PrefillGpu);
+    PrefillGpu& g = *pf_gpu_;
+    g.tokens = pf_tokens;
+    g.k = pf_k;
+    const size_t T = (size_t) g.tokens, K = (size_t) g.k;
+    if (!ok_cuda(cudaMalloc((void**) &g.x16, T * H * 2), "rows", err) ||
+        !ok_cuda(cudaMalloc((void**) &g.out16, T * H * 2), "sums", err) ||
+        !ok_cuda(cudaMalloc((void**) &g.x, T * H * 4), "rows f32", err) ||
+        !ok_cuda(cudaMalloc((void**) &g.rows, (size_t) kServeEntries * H * 4), "pick rows", err) ||
+        !ok_cuda(cudaMalloc((void**) &g.wt, T * K * 4), "weights", err) ||
+        !ok_cuda(cudaMalloc((void**) &g.row_of, T * K * 4), "row table", err) ||
+        !ok_cuda(cudaMalloc((void**) &g.bad, 4), "flag", err)) {
+        pf_gpu_.reset();
+        return false;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const int32_t max_groups = (int32_t) std::min<int64_t>(lay.n_expert, kServeEntries);
+    g.ptr.reserve((size_t) max_groups);
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        if (!g.np.reserve((int64_t) l, pf_tokens, max_groups, (int32_t) kServeEntries, err)) {
+            pf_gpu_.reset();
+            return false;
+        }
+    }
+    return true;
 }
 
 // ---- card 1 ----------------------------------------------------------------------------------------------------------------
 bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
-    pf_open_ = pf_dead_ = pf_pending_ = false;
+    pf_open_ = pf_pending_ = false;
+    pf_dead_.store(false, std::memory_order_release);
     if (!bl_) { err = "D4: the expert tier is not a seabraid expert process"; return false; }
     const seabraid::Header* h = bl_->header();
     const auto& limits = bl_->limits();
@@ -265,23 +352,29 @@ PrefillChoice RemoteExperts::prefill_choose(int64_t tokens, bool stream_all, int
     PrefillChoice none;
     if (!prefill_usable() || tokens <= 0) return none;
     if (pf_pending_) {   // a prompt that failed between a request and its answer left it in flight: drain it, never read it
-        if (!bl_wait([&] { return pf_seq_ == 0 || bl_->pf_answered(pf_seq_); }, 60)) pf_dead_ = true;
+        if (!bl_wait([&] { return pf_seq_ == 0 || bl_->pf_answered(pf_seq_); }, 60))
+            pf_dead_.store(true, std::memory_order_release);
         pf_pending_ = false;
-        if (pf_dead_) return none;
+        if (pf_dead_.load(std::memory_order_acquire)) return none;
     }
     // Liveness is the exit watch (pid + start time, never a signal-0 probe of a number a recycled pid can answer): one
     // predicate for every reader, seabraid_closed().
     if (seabraid_closed() != 0) {
-        pf_dead_ = true;   // between chunks: this chunk (and every later one) lends
+        pf_dead_.store(true, std::memory_order_release);   // between chunks: this chunk (and every later one) lends
         std::fprintf(stderr, "D4: the expert process (pid %d) is gone; the prompt lends\n", (int) bl_->header()->helper_pid);
         return none;
+    }
+    std::vector<uint8_t> held_snapshot;
+    {
+        std::shared_lock<std::shared_mutex> state_lock(bl_state_mu_);
+        held_snapshot = bl_held_;
     }
     const auto& lay = strata::kernels::cpu::expert_layout();
     PrefillCostIn c;
     c.tokens = tokens; c.layers = layers; c.k = k; c.n_expert = n_expert_; c.hidden = hidden; c.stream_all = stream_all;
     int64_t held = 0;
-    for (size_t i = 0; i < bl_held_.size(); ++i)
-        if (bl_held_[i]) { ++held; c.remote_bytes += (double) lay.blob_bytes((int64_t) (i / (size_t) n_expert_)); }
+    for (size_t i = 0; i < held_snapshot.size(); ++i)
+        if (held_snapshot[i]) { ++held; c.remote_bytes += (double) lay.blob_bytes((int64_t) (i / (size_t) n_expert_)); }
     // The pick share is MEASURED once requests have run (picks asked / pick slots offered); until then the held count's
     // share, which overstates it (card 1 keeps the hottest experts) and so leans the first chunks towards lending.
     c.pick_share = pf_slots_ > 0 ? (double) pf_picks_ / (double) pf_slots_
@@ -318,10 +411,14 @@ bool RemoteExperts::pf_range(std::string& err) {
 bool RemoteExperts::prefill_begin(int64_t layer, const void* rows, int32_t row_bytes, const float* w, const int32_t* ids,
                                   int64_t n_tok, int64_t k, const uint8_t* remote_e, std::string& err) {
     if (!prefill_usable()) { err = "D4: prompt reading on the expert card is off (closed or failed earlier)"; return false; }
-    if (pf_pending_ || k != pf_k_ || n_tok <= 0) { err = "D4: a request is in flight, or a wrong routing width"; pf_dead_ = true; return false; }
+    if (pf_pending_ || k != pf_k_ || n_tok <= 0) {
+        err = "D4: a request is in flight, or a wrong routing width";
+        pf_dead_.store(true, std::memory_order_release);
+        return false;
+    }
     pf_rows_ = rows; pf_row_bytes_ = row_bytes; pf_w_ = w; pf_ids_ = ids; pf_mask_ = remote_e;
     pf_layer_ = layer; pf_ntok_ = n_tok; pf_t0_ = 0;
-    if (!pf_range(err)) { pf_dead_ = true; return false; }
+    if (!pf_range(err)) { pf_dead_.store(true, std::memory_order_release); return false; }
     pf_pending_ = true;
     return true;
 }
@@ -336,7 +433,8 @@ bool RemoteExperts::prefill_end(uint16_t* sums16, std::string& err) {
         // process dying (bl_wait) and the wait gives up after 60 s, so card 1 never sums a stale region; it marks prompt reading on that card
         // dead (later chunks lend) and its caller computes this layer's picks itself.  Loud, once per failure.
         err = why;
-        pf_dead_ = true;
+        pf_dead_.store(true, std::memory_order_release);
+        bl_note_loss(5, "D4 prefill failed at layer " + std::to_string((long long) pf_layer_) + ": " + why);
         std::fprintf(stderr, "D4: FAILED at layer %lld (%s); card 1 computes this layer's expert-card picks itself and "
                              "every later chunk lends\n", (long long) pf_layer_, why.c_str());
         return false;
@@ -344,10 +442,12 @@ bool RemoteExperts::prefill_end(uint16_t* sums16, std::string& err) {
     while (true) {
         if (pf_seq_ != 0) {
             const auto t0 = std::chrono::steady_clock::now();
-            while (!bl_wait([&] { return bl_->pf_answered(pf_seq_); }, 0.5)) {
+            const double poll_s = std::min(0.5, pf_deadline_s_);
+            while (!bl_wait([&] { return bl_->pf_answered(pf_seq_); }, poll_s)) {
                 if (seabraid_closed() != 0)
                     return fail("the expert process (pid " + std::to_string(pid) + ") died");
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) return fail("no answer within 60 s");
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > pf_deadline_s_)
+                    return fail("no answer within " + std::to_string(pf_deadline_s_) + " s");
             }
             if (!h->pf_ok) return fail("the expert process: " + seabraid::bounded_text(h->pf_err, sizeof h->pf_err));
             // The echo: the picks it computed must be the picks asked, or a contribution would be silently missing.

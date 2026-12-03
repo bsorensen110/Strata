@@ -10184,6 +10184,35 @@ bool Prefill::reserve_uploads(int64_t T) {
     return ok;
 }
 
+bool Prefill::warm_remote_compute(int64_t T, std::string& err) {
+    if (impl_ == nullptr || rc_ == nullptr || !rc_->prefill_usable() || T <= 0) return true;
+    Impl& m = *impl_;
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        err = "D4: cudaGetDevice failed while reserving prompt buffers";
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (m.device >= 0 && previous != m.device && cudaSetDevice(m.device) != cudaSuccess) {
+        err = "D4: cudaSetDevice failed while reserving prompt buffers";
+        (void) cudaGetLastError();
+        return false;
+    }
+    struct RestoreDevice {
+        int device;
+        ~RestoreDevice() { if (device >= 0) cudaSetDevice(device); }
+    } restore{previous};
+    const int64_t reserve_tokens = std::max<int64_t>(T, m.T_max);
+    if (!m.d4.grow((size_t) reserve_tokens)) {
+        err = "D4: could not reserve pinned request buffers";
+        return false;
+    }
+    m.d4.ok_layer.assign((size_t) m.g->n_layers, 0);
+    m.d4.mask.assign((size_t) m.g->n_expert, 0);
+    if (!m.d4.fallback.reserve(reserve_tokens, err)) return false;
+    return true;
+}
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used

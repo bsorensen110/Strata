@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <string>
 #include <utility>
@@ -79,14 +80,15 @@ public:
     }
     /// A failed tier copy leaves the slot quarantined until the session ends.
     bool tier_suspect(int64_t layer, int64_t expert) const {
-        const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-        return layer >= 0 && expert >= 0 && expert < n_expert_ && i < tier_suspect_.size() && tier_suspect_[i] != 0;
+        std::shared_lock<std::shared_mutex> lock(cache_mu_);
+        return tier_suspect_locked(layer, expert);
     }
     /// Closed for the session: 1 timeout, 2 torn/stale residency, 3 exited, 4 deadline,
     /// 5 invalid answer, 6 absent at startup. Also detects an idle helper's exit.
     int seabraid_closed() const;
     bool rows_lost() const { return bl_rows_lost_ || private_rows_lost_; }
     void set_seabraid_deadline_for_test(double seconds) { bl_deadline_s_ = seconds; }
+    void set_prefill_deadline_for_test(double seconds) { pf_deadline_s_ = seconds; }
     /// seabraid: this tier is served by a helper process of another GPU vendor over shared memory.
     bool seabraid() const { return bl_ != nullptr; }
     bool seabraid_tier() const { return seabraid_ != nullptr; }
@@ -199,7 +201,7 @@ public:
     /// Checks the expert process offers a prefill region this engine can use (fp16 rows, `k` picks per token) and sets the
     /// cost model's rates.  False with an error naming both sides' values; the caller then reads prompts as before.
     bool prefill_open(int64_t k, std::string& err);
-    bool prefill_usable() const { return bl_ != nullptr && pf_open_ && !pf_dead_ && seabraid_closed() == 0; }
+    bool prefill_usable() const { return bl_ != nullptr && pf_open_ && !pf_dead_.load(std::memory_order_acquire) && seabraid_closed() == 0; }
     /// The per-chunk choice (byte/time model, remote_prefill.hpp), logged once per prompt.  Never compute when unusable.
     /// `row_bytes`: the row element size the chunk's layers will send (4 on a fused-path engine, else 2).
     PrefillChoice prefill_choose(int64_t tokens, bool stream_all, int64_t layers, int64_t hidden, int64_t k, int row_bytes = 2);
@@ -213,6 +215,8 @@ public:
     bool prefill_end(uint16_t* sums16, std::string& err);
     // EXPERT PROCESS SIDE (a local cache): serve the request in `ch`'s prefill region on this card.
     bool prefill_serve(const seabraid::Channel& ch, std::string& err);
+    /// Allocate the D4 serving buffers before publishing kLoaded.
+    bool warm_prefill(int64_t pf_tokens, int64_t pf_k, std::string& err);
     /// Opaque: the serving buffers, defined in remote_prefill.cpp with their deleter (so ~RemoteExperts needs neither).
     struct PrefillGpu;
     struct PrefillGpuDel { void operator()(PrefillGpu* p) const; };
@@ -227,6 +231,7 @@ public:
 
 private:
     friend class RemoteExpertOpt;
+    friend class RemoteExpertsConcurrencyTestAccess;
     struct SeabraidDelete { void operator()(seabraid::strata_adapter::QwenDecodeTier* ptr) const noexcept; };
     std::unique_ptr<seabraid::strata_adapter::QwenDecodeTier, SeabraidDelete> seabraid_;
     const seabraid::strata_adapter::ExecutorView* placement_view_ = nullptr;
@@ -248,10 +253,17 @@ private:
     bool seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, int64_t layers, int64_t experts, const std::string& why);
     bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                        const int32_t* kind, const int32_t* primary_res, std::string& err);
+    bool begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
+                    int64_t k, const int32_t* kind, const int32_t* primary_res,
+                    std::string& err, const float* router_weights);
+    bool finish_impl(float* out, std::string& err);
     bool seabraid_helper_finish(float* out, std::string& err);
     void seabraid_copy_reply();
     void seabraid_accept_rows(float* out);
     void seabraid_close(int why, const std::string& msg);
+    bool holds_locked(int64_t layer, int32_t expert) const;
+    bool physically_holds_locked(int64_t layer, int32_t expert) const;
+    bool tier_suspect_locked(int64_t layer, int64_t expert) const;
     /// A request's helper is gone, late or wrong: close the card and give the request's rows back to the caller (rows_lost()).
     /// WHY a function of its own: close alone leaves bl_pending_ set and says nothing about the rows; every loss site needs
     /// both, and one function is how they stay the same (D6: every unusable answer is treated one way).
@@ -279,6 +291,7 @@ private:
     std::unique_ptr<seabraid::PeerWatch> watch_;
     std::string bl_name_;                  ///< the channel's name, for the log lines that name the helper
     std::vector<uint8_t> bl_held_;
+    mutable std::shared_mutex bl_state_mu_;
     std::atomic<int> bl_closed_{0};        ///< see seabraid_closed(); atomic: the prompt path's stager reads holds() off-thread
     std::atomic<int> bl_off_{0};           ///< a loss code recorded off the engine thread, see bl_note_loss()
     bool bl_rows_lost_ = false;            ///< see rows_lost()
@@ -302,7 +315,8 @@ private:
     uint64_t bl_blob_seq_ = 0;
     RemoteExpertOpt* remote_opt_ = nullptr;
     // D4 card 1 side: the request in flight (ranges of at most pf_tokens tokens) and the model's measured inputs
-    bool pf_open_ = false, pf_dead_ = false, pf_pending_ = false;
+    bool pf_open_ = false, pf_pending_ = false;
+    std::atomic<bool> pf_dead_{false};
     const void* pf_rows_ = nullptr;
     int32_t pf_row_bytes_ = 2;
     const float* pf_w_ = nullptr;
@@ -311,6 +325,7 @@ private:
     int64_t pf_layer_ = 0, pf_ntok_ = 0, pf_k_ = 0, pf_t0_ = 0, pf_tn_ = 0, pf_asked_ = 0;
     uint64_t pf_seq_ = 0;
     double pf_share_ = -1, pf_rate_ = 0, pf_lend_Bps_ = 0, pf_wire_Bps_ = 0, pf_layer_s_ = 0;
+    double pf_deadline_s_ = 60.0;
     int pf_mode_ = 0;                           ///< 1: the model decides per chunk; 2: compute every eligible chunk (arms)
     int64_t pf_picks_ = 0, pf_slots_ = 0;       ///< measured share: picks asked / pick slots offered, all requests
     bool pf_range(std::string& err);            ///< pack + publish the range starting at pf_t0_
@@ -326,7 +341,11 @@ private:
     double ms_begin_ = 0, ms_wait_ = 0, ms_own_ = 0;
     std::chrono::steady_clock::time_point begin_end_{};   // when the last begin() returned (STRATA_ROUTE_HIST)
     ExpertCache cache_;
+    mutable std::shared_mutex cache_mu_;
+    std::shared_lock<std::shared_mutex> decode_cache_lock_;
+    std::unique_lock<std::shared_mutex> tier_cache_lock_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t pf_stream_ = nullptr;
     cudaStream_t read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies
     std::mutex read_mu_;                   ///< one cache reader at a time (the stager is threaded)
     float* h_x_ = nullptr;

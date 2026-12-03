@@ -1,0 +1,130 @@
+#include "strata/core/remote_experts.hpp"
+
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/window_limits.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+namespace strata::core {
+
+class RemoteExpertsConcurrencyTestAccess {
+public:
+    static bool attach(RemoteExperts& re, const std::string& suffix, std::string& err) {
+        auto ch = std::make_unique<seabraid::Channel>();
+        const std::string name = "/strata-m4-concurrency-" + std::to_string((long long) getpid()) + suffix;
+        if (!ch->create(name, strata::kernels::cpu::H, 128, 1, 2, strata::kernels::kWindowMaxT, 64, err, 1, 1))
+            return false;
+        re.bl_ = std::move(ch);
+        re.n_expert_ = 2;
+        {
+            std::unique_lock<std::shared_mutex> lock(re.bl_state_mu_);
+            re.bl_held_.assign(2, 1);
+            re.layers_present_.assign(1, 1);
+        }
+        re.pf_open_ = true;
+        re.pf_k_ = 1;
+        re.pf_mode_ = 2;
+        re.pf_lend_Bps_ = kD4LendBps;
+        re.pf_wire_Bps_ = kD4WireBps;
+        re.pf_rate_ = kD4PickRate;
+        re.pf_layer_s_ = kD4LayerS;
+        return true;
+    }
+
+    static void close(RemoteExperts& re) { re.seabraid_close(1, "injected test close"); }
+
+    static void prepare_reply(RemoteExperts& re, bool ok, int32_t picks) {
+        auto* h = re.bl_->header();
+        h->pf_ok = ok ? 1 : 0;
+        h->pf_picks = picks;
+        std::snprintf(h->pf_err, sizeof(h->pf_err), "injected prefill fault");
+        re.pf_pending_ = true;
+        re.pf_layer_ = 0;
+        re.pf_seq_ = 1;
+        re.pf_asked_ = 1;
+        re.pf_ntok_ = re.pf_tn_ = 1;
+        re.pf_t0_ = 0;
+        re.pf_k_ = 1;
+    }
+
+    static void answer(RemoteExperts& re) { re.bl_->pf_answer(1); }
+    static bool prompt_dead(const RemoteExperts& re) { return re.pf_dead_.load(std::memory_order_acquire); }
+};
+
+}  // namespace strata::core
+
+namespace {
+
+bool failure_case(bool timeout, bool good_echo) {
+    strata::core::RemoteExperts re;
+    std::string err;
+    if (!strata::core::RemoteExpertsConcurrencyTestAccess::attach(
+            re, timeout ? "-timeout" : good_echo ? "-echo" : "-error", err)) {
+        std::fprintf(stderr, "channel setup failed: %s\n", err.c_str());
+        return false;
+    }
+    strata::core::RemoteExpertsConcurrencyTestAccess::prepare_reply(re, good_echo, good_echo ? 0 : 1);
+    re.set_prefill_deadline_for_test(0.02);
+    std::thread helper;
+    if (!timeout) {
+        helper = std::thread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            strata::core::RemoteExpertsConcurrencyTestAccess::answer(re);
+        });
+    }
+    const bool ok = re.prefill_end(nullptr, err);
+    if (helper.joinable()) helper.join();
+    const bool closed = re.seabraid_closed() != 0;
+    const bool dead = strata::core::RemoteExpertsConcurrencyTestAccess::prompt_dead(re);
+    re.close();
+    return !ok && !err.empty() && closed && dead;
+}
+
+}  // namespace
+
+int main() {
+    strata::core::RemoteExperts re;
+    std::string err;
+    if (!strata::core::RemoteExpertsConcurrencyTestAccess::attach(re, "-state", err)) {
+        std::fprintf(stderr, "channel setup failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::atomic<bool> start{false};
+    std::atomic<int> failures{0};
+    std::thread readers[4];
+    for (auto& reader : readers) {
+        reader = std::thread([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < 10000; ++i) (void) re.holds(0, i & 1);
+        });
+    }
+    std::thread prompt([&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        (void) re.prefill_choose(1, true, 1, strata::kernels::cpu::H, 1);
+    });
+    std::thread tier([&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        strata::core::RemoteExpertsConcurrencyTestAccess::close(re);
+    });
+    start.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    prompt.join();
+    tier.join();
+    if (re.holds(0, 0) || failures.load() != 0) {
+        std::fprintf(stderr, "closed helper still reported residency\n");
+        return 1;
+    }
+    re.close();
+
+    if (!failure_case(false, false) || !failure_case(false, true) || !failure_case(true, false)) {
+        std::fprintf(stderr, "D4 failures did not propagate to decode state\n");
+        return 1;
+    }
+    return 0;
+}

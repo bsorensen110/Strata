@@ -496,6 +496,17 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  add_executable(batch_concurrent_read_policy_test tests/program/batch_concurrent_read_policy_test.cpp)
+  target_include_directories(batch_concurrent_read_policy_test PRIVATE include)
+  add_test(NAME batch_concurrent_read_policy_test COMMAND batch_concurrent_read_policy_test)
+  add_executable(placement_concurrent_read_gate_test tests/core/placement_concurrent_read_gate_test.cpp)
+  target_include_directories(placement_concurrent_read_gate_test PRIVATE include)
+  add_test(NAME placement_concurrent_read_gate_test COMMAND placement_concurrent_read_gate_test)
+  add_executable(remote_experts_concurrency_test tests/core/remote_experts_concurrency_test.cpp)
+  target_include_directories(remote_experts_concurrency_test PRIVATE include)
+  target_link_libraries(remote_experts_concurrency_test PRIVATE strata_engine)
+  add_test(NAME remote_experts_concurrency_test COMMAND remote_experts_concurrency_test)
+  set_tests_properties(remote_experts_concurrency_test PROPERTIES TIMEOUT 20)
   # the model's geometry from its metadata, and the check against the kernels' compiled shape (synthetic)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
@@ -1225,6 +1236,18 @@ if(STRATA_SEABRAID_SOURCE_DIR)
 endif()
 if(STRATA_SEABRAID_BUILD_HELPERS AND SEABRAID_STRATA_SOURCE_DIR AND TARGET strata)
   add_subdirectory("${SEABRAID_STRATA_SOURCE_DIR}/strata-ext" "${CMAKE_BINARY_DIR}/seabraid-strata-ext")
+  set(_seabraid_xv "${SEABRAID_STRATA_SOURCE_DIR}/strata-ext")
+  add_executable(seabraid-helper-xvendor
+    "${_seabraid_xv}/src/helper.cpp"
+    "${_seabraid_xv}/src/card_bench.cpp"
+    "${_seabraid_xv}/src/card_bench_run.cpp"
+    src/seabraid/helper_serve_xvendor.cpp)
+  target_include_directories(seabraid-helper-xvendor PRIVATE
+    "${_seabraid_xv}/include" "${_seabraid_xv}/src"
+    "${SEABRAID_STRATA_WIRE_INCLUDE}" ${_strata_gpu_include_directories})
+  target_link_libraries(seabraid-helper-xvendor PRIVATE
+    seabraid_file_fetch strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  seabraid_harden(seabraid-helper-xvendor EXE)
   # D7 re-tiering call site (seabraid_retier target, strata-ext).  Linked and defined here, in the directory that owns `strata`,
   # so a build without SEABRAID_STRATA_SOURCE_DIR (or with an older checkout) compiles none of the --retier code.
   if(TARGET seabraid_strata_placement_driver)
