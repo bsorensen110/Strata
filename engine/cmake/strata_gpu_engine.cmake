@@ -1389,6 +1389,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(native_wmma_gfx12_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_wmma_gfx12_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_wmma_gfx12_test COMMAND native_wmma_gfx12_test)
+
+  add_executable(verify_wmma_moe_parity src/kernels/verify_wmma_moe_parity.cpp)
+  target_include_directories(verify_wmma_moe_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(verify_wmma_moe_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME verify_wmma_moe_parity COMMAND verify_wmma_moe_parity)
+  set_tests_properties(verify_wmma_moe_parity PROPERTIES SKIP_RETURN_CODE 77)
   # #783 PR-d: the batched K/V append (INT8, Q4_0, the hybrid fold) against the per-cell appends, memcmp
   add_executable(kv_steps_parity src/kernels/kv_steps_parity.cpp)
   target_include_directories(kv_steps_parity PRIVATE ${_strata_gpu_include_directories})

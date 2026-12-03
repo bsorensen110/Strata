@@ -27,6 +27,8 @@ if(STRATA_BUILD_TESTS)
   endif()
   # P-5: src/kernels/cpu/expert_oracle_parts.hpp
   strata_clean_p2_test(expert_oracle_parts_test ${_cp2_dir}/expert_oracle_parts_test.cpp)
+  # VERIFY_WMMA_MOE host oracle: Q6_K exact int8 mapping, block pack/unpack round-trip, and precondition checks
+  strata_clean_p2_test(verify_wmma_moe_host_test ${_cp2_dir}/verify_wmma_moe_host_test.cpp)
   # P-7: the x86 tier (dot_avx2.cpp, act_avx512.cpp, kq_dots_avx2): against the plain / Avx2 kernels of the quant layer, bit for bit.  strata_quant is created
   # later in CMakeLists.txt, so the registration is deferred to the end of the directory scope.
   function(strata_clean_p2_quant_tests)
