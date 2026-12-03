@@ -54,6 +54,7 @@
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/private_decode_policy.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -1060,6 +1061,7 @@ struct Options {
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    bool batch_explicit_zero = false;
     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -3931,6 +3933,22 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+    const char* const private_qwen_helper = std::getenv("SEABRAID_QWEN_HELPER");
+    const bool private_qwen = private_qwen_helper != nullptr && private_qwen_helper[0] != '\0';
+    bool private_file_moves_flag = false;
+    if (private_qwen) {
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg(argv[i]);
+            if (arg == "--retier-file-moves" || arg.rfind("--retier-file-moves=", 0) == 0) {
+                private_file_moves_flag = true;
+                break;
+            }
+        }
+        if (private_file_moves_flag) {
+            std::fprintf(stderr, "strata generate: --retier-file-moves is not available in Wave 1 private Qwen mode\n");
+            return 2;
+        }
+    }
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -4117,12 +4135,28 @@ int main(int argc, char** argv) {
             // not readable here: the normal path below reports it
         }
 #if defined(STRATA_HAVE_QWEN35)
-        if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+        if (family == strata::ModelFamily::Qwen35Moe) {
+            if (private_qwen) {
+                std::fprintf(stderr, "strata: SEABRAID_QWEN_HELPER is supported only by the Flash-Next engine path\n");
+                return 2;
+            }
+            return strata::qwen35::run(argc, argv);
+        }
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
-        if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
+        if (family == strata::ModelFamily::Hy4Flash) {
+            if (private_qwen) {
+                std::fprintf(stderr, "strata: SEABRAID_QWEN_HELPER is supported only by the Flash-Next engine path\n");
+                return 2;
+            }
+            return strata::hy4_flash::run(argc, argv);
+        }
 #else
         if (family == strata::ModelFamily::Hy4Flash) {
+            if (private_qwen) {
+                std::fprintf(stderr, "strata: SEABRAID_QWEN_HELPER is supported only by the Flash-Next engine path\n");
+                return 2;
+            }
             std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
                                  "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
                                  "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
@@ -4367,8 +4401,14 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--batch") {
+            o.batch = std::atoi(next("--batch"));
+            o.batch_explicit_zero = o.batch == 0;
+        }
+        else if (a == "--slots") {
+            o.batch = std::atoi(next("--slots"));   // the same as --batch
+            o.batch_explicit_zero = false;
+        }
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -5345,9 +5385,12 @@ int main(int argc, char** argv) {
     }
     // seabraid: with SEABRAID_STRATA_SHM set, the first helper tier (--expert-cache-device1) is a helper PROCESS of another GPU
     // vendor reached over shared memory (src/seabraid/helper.cpp), not a GPU this process can see.
-    if (std::getenv("SEABRAID_STRATA_SHM") != nullptr && o.expert_cache_remote[0] > 0) {
+    if ((std::getenv("SEABRAID_STRATA_SHM") != nullptr || private_qwen) && o.expert_cache_remote[0] > 0) {
         remote_dev[0] = seabraid::kDeviceBase;
-        std::fprintf(stderr, "strata generate: seabraid: helper tier 1 is the process on %s\n", std::getenv("SEABRAID_STRATA_SHM"));
+        if (private_qwen)
+            std::fprintf(stderr, "strata generate: private Qwen helper tier 1 uses its dedicated helper process\n");
+        else
+            std::fprintf(stderr, "strata generate: seabraid: helper tier 1 is the process on %s\n", std::getenv("SEABRAID_STRATA_SHM"));
     }
 #if defined(STRATA_USE_HIP)
     {
@@ -5660,6 +5703,34 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
         return 2;
     }
+    if (private_qwen) {
+        strata::core::private_decode::Startup gate;
+        gate.serve = o.serve;
+        gate.batch_zero = o.batch == 0 && o.batch_explicit_zero;
+        gate.split = !o.layer_split.empty() || !o.split_device.empty();
+        gate.peer = o.peer_device >= 0;
+        gate.pipelined = o.pipeline_windows > 0;
+        gate.remote_opt = o.remote_expert_opt;
+        gate.explicit_slots = o.expert_cache_remote[0] > 0 && !o.expert_cache_remote_auto[0];
+        gate.extra_helpers = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0 ||
+                             o.expert_cache_remote_auto[1] || o.expert_cache_remote_auto[2];
+        gate.named_helper = std::getenv("SEABRAID_STRATA_SHM") != nullptr;
+        const char* hot_share = std::getenv("SEABRAID_STRATA_HOT_SHARE");
+        gate.hot_share = hot_share != nullptr && hot_share[0] != '\0';
+        gate.retier = o.retier.mode != seabraid::RetierMode::kOff ||
+                      o.retier.promote == seabraid::RetierPromote::kSeabraid;
+        gate.file_moves = private_file_moves_flag;
+#if defined(STRATA_HAVE_SEABRAID)
+        gate.adapter_available = true;
+#endif
+#if defined(STRATA_HYBRID)
+        gate.hybrid = true;
+#endif
+        if (const char* why = strata::core::private_decode::refusal(gate)) {
+            std::fprintf(stderr, "strata generate: %s\n", why);
+            return 2;
+        }
+    }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
     // part (and a second copy of the same experts) on it
     if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
@@ -5895,7 +5966,8 @@ int main(int argc, char** argv) {
     // SEABRAID_STRATA_HOT_SHARE: the helper's free figure as its preflight read it - the same header field seabraid_open sizes
     // the helper's plan from later, so the primary's fill can be decided against the helper's real capacity first
     double seabraid_helper_free_gib = -1.0;
-    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote)) {
+    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote) &&
+                                       !(private_qwen && r == 0)) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
         double free_gib = 0;
@@ -10900,15 +10972,24 @@ int main(int argc, char** argv) {
                     claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
-            if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
-                     g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
-                     o.expert_cache_remote_auto[(size_t) r])) {
+            const bool opened = private_qwen && r == 0
+                ? remote_experts[(size_t) r].open_seabraid(private_qwen_helper, o.pack, o.native_preset,
+                      o.expert_cache_remote[(size_t) r], g.n_layers, g.n_expert,
+                      by_device[(size_t) r], xcache, claimed, err)
+                : remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
+                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
+                      o.expert_cache_remote_auto[(size_t) r]);
+            if (!opened) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
-                                 "results return through pinned host rows\n", remote_dev[r],
-                         (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
+            if (private_qwen)
+                std::fprintf(stderr, "strata generate: private Qwen helper: %lld verified expert claims; no local helper GPU allocation\n",
+                             (long long) remote_experts[(size_t) r].resident());
+            else
+                std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
+                                     "results return through pinned host rows\n", remote_dev[r],
+                             (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
         }
         if (hot_primary >= 0) {   // SEABRAID_STRATA_HOT_SHARE: what really landed, and the two caches checked disjoint
             const strata::core::RemoteExperts& hre = remote_experts[0];
@@ -12761,7 +12842,7 @@ int main(int argc, char** argv) {
         static const bool bl_exclude = [] { const char* v = std::getenv("SEABRAID_STRATA_EXCLUDE_HELPER_RAM"); return v && v[0] == '1'; }();
         for (int r = 0; r < 3; ++r) {
             if (o.expert_cache_remote[(size_t) r] <= 0) continue;
-            if (remote_experts[(size_t) r].seabraid() && !bl_exclude) continue;
+            if (remote_experts[(size_t) r].process_tier() && !bl_exclude) continue;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (remote_experts[(size_t) r].holds(l, (int32_t) e)) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
@@ -26609,16 +26690,27 @@ int main(int argc, char** argv) {
                                      "of %lld windows\n", (long long) t2_rej[0], (long long) t2_hit[0], (long long) t2_rej[1],
                              (long long) t2_hit[1], (long long) t2_rej[2], (long long) t2_hit[2], (long long) t2_rej[3],
                              (long long) t2_hit[3], (long long) dec_windows);
-            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-                std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
-                                     "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
-                                     "waiting for it in this request\n", r + 1,
-                             (long long) (remote_experts[(size_t) r].computed() - remote_before[(size_t) r]),
-                             (long long) (remote_experts[(size_t) r].launched_layers() - launches_before[(size_t) r]),
-                             (double) (remote_experts[(size_t) r].returned_bytes() - compact_before[(size_t) r]) / 1048576.0,
-                             (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
-                             remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
-                             remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
+            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
+                const auto& remote = remote_experts[(size_t) r];
+                if (remote.seabraid_tier()) {
+                    std::fprintf(stderr, "strata serve: private Qwen helper: %lld submitted expert entries, %lld active layer launches, "
+                                         "%.1f MiB with full rows; wire bytes unavailable; host %.0f ms staging+launching, "
+                                         "%.0f ms waiting in this request\n",
+                                 (long long) (remote.computed() - remote_before[(size_t) r]),
+                                 (long long) (remote.launched_layers() - launches_before[(size_t) r]),
+                                 (double) (remote.full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
+                                 remote.ms_begin() - begin_before[(size_t) r], remote.ms_wait() - wait_before[(size_t) r]);
+                } else {
+                    std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
+                                         "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
+                                         "waiting for it in this request\n", r + 1,
+                                 (long long) (remote.computed() - remote_before[(size_t) r]),
+                                 (long long) (remote.launched_layers() - launches_before[(size_t) r]),
+                                 (double) (remote.returned_bytes() - compact_before[(size_t) r]) / 1048576.0,
+                                 (double) (remote.full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
+                                 remote.ms_begin() - begin_before[(size_t) r], remote.ms_wait() - wait_before[(size_t) r]);
+                }
+            }
 #if defined(STRATA_HYBRID)
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
                 const int64_t pin_rows = remote_experts[(size_t) r].pinned_rows() - pinned_before[(size_t) r];

@@ -96,7 +96,7 @@ RemoteExperts::~RemoteExperts() { close(); }
 #if defined(STRATA_HYBRID)
 bool RemoteExperts::claims(int64_t layer, int32_t expert) const {
     if (holds(layer, expert)) return true;
-    if (bl_ || pinned_src_ == nullptr) return false;
+    if (process_tier() || pinned_src_ == nullptr) return false;
     const int hip = strata_hybrid_hip_index(device_);
     return hip >= 0 && pinned_src_->apu_blob(hip, layer, expert) != nullptr;
 }
@@ -150,6 +150,17 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
 }
 
 void RemoteExperts::close() {
+    if (seabraid_) {
+        disable_seabraid();
+        seabraid_.reset();
+        private_rows_lost_ = false;
+        private_pending_ = false;
+        private_tokens_ = private_k_ = 0;
+        private_lost_.clear();
+        bl_resident_ = 0;
+        device_ = -1;
+        return;
+    }
 #if defined(STRATA_HYBRID)
     pinned_src_ = nullptr;
     pinned_rows_ = 0;
@@ -340,11 +351,12 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
-                          std::string& err) {
+                          std::string& err, const float* router_weights) {
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point& end; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { end = std::chrono::steady_clock::now(); acc += std::chrono::duration<double, std::milli>(end - t0).count(); } } timer{ms_begin_, begin_end_};
     if (bl_) return seabraid_helper_begin(layer, x, ids, n_tok, k, kind, primary_res, err);
+    if (seabraid_) return seabraid_begin(layer, x, ids, n_tok, k, router_weights, kind, primary_res, err);
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
@@ -461,6 +473,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 
 bool RemoteExperts::finish(float* out, std::string& err) {
     if (bl_) return seabraid_helper_finish(out, err);
+    if (seabraid_) return seabraid_finish(err);
     if (group_id_.empty()) return true;
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }

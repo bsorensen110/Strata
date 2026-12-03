@@ -2,6 +2,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/private_decode_policy.hpp"
 #include "strata/seabraid/channel.hpp"
 #include "strata/core/remote_prefill.hpp"
 
@@ -19,6 +20,7 @@
 #include <vector>
 
 namespace seabraid { class PeerWatch; }
+namespace seabraid::strata_adapter { class QwenDecodeTier; }
 
 #if defined(STRATA_HYBRID)
 extern "C" int strata_hybrid_is_hip_device(int ordinal);
@@ -44,21 +46,25 @@ public:
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,
               std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
+    bool open_seabraid(const char* helper, const std::string& pack, const std::string& native,
+                       int slots, int64_t layers, int64_t experts,
+                       const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
+                       std::vector<uint8_t>& claimed, std::string& err);
     void close();
+    void disable_seabraid() noexcept;
 
     /// `kind` is the primary verifier's classification (-1 = CPU candidate),
     /// or null on the one-token path. Entries already served on CUDA0 are excluded.
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
-               std::string& err);
-    bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
-    /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
-    bool holds(int64_t layer, int32_t expert) const {
-        if (bl_) return bl_closed_.load(std::memory_order_relaxed) == 0 && layer >= 0 && expert >= 0 && expert < n_expert_ &&
-                        (size_t) layer * (size_t) n_expert_ + (size_t) expert < bl_held_.size() &&
-                        bl_held_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != 0;
-        return cache_.slot_of(layer, expert) >= 0 && !tier_suspect(layer, expert);
+               std::string& err, const float* router_weights = nullptr);
+    bool owns(int64_t index) const {
+        if (private_rows_lost_) return private_lost_.owns((size_t) index);
+        if (seabraid_) return seabraid_owns((size_t) index);
+        return owned_[(size_t) index] != 0;
     }
+    /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
+    bool holds(int64_t layer, int32_t expert) const;
     /// A failed tier copy leaves the slot quarantined until the session ends.
     bool tier_suspect(int64_t layer, int64_t expert) const {
         const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -66,14 +72,14 @@ public:
     }
     /// Closed for the session: 1 timeout, 2 torn/stale residency, 3 exited, 4 deadline,
     /// 5 invalid answer, 6 absent at startup. Also detects an idle helper's exit.
-    int seabraid_closed() const {
-        const int c = bl_closed_.load(std::memory_order_relaxed);
-        return c != 0 ? c : bl_loss_code();
-    }
-    bool rows_lost() const { return bl_rows_lost_; }
+    int seabraid_closed() const;
+    bool rows_lost() const { return bl_rows_lost_ || private_rows_lost_; }
     void set_seabraid_deadline_for_test(double seconds) { bl_deadline_s_ = seconds; }
     /// seabraid: this tier is served by a helper process of another GPU vendor over shared memory.
     bool seabraid() const { return bl_ != nullptr; }
+    bool seabraid_tier() const { return seabraid_ != nullptr; }
+    bool process_tier() const { return seabraid() || seabraid_tier(); }
+    bool can_claim_decode(int64_t layer, int32_t expert) const;
 #if defined(STRATA_HYBRID)
     /// Cache membership, or a pinned row this HIP device can read. Decode uses this
     /// so the CPU and PCIe path leave the row. holds() stays the cache.
@@ -81,10 +87,10 @@ public:
 #endif
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
-    int64_t resident() const { return bl_ ? bl_resident_ : cache_.resident(); }
+    int64_t resident() const { return bl_ || seabraid_ ? bl_resident_ : cache_.resident(); }
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
-    double gib() const { return bl_ ? bl_gib_ : cache_.gib(); }
+    double gib() const { return bl_ ? bl_gib_ : (seabraid_ ? 0.0 : cache_.gib()); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
@@ -206,6 +212,17 @@ public:
 
 private:
     friend class RemoteExpertOpt;
+    struct SeabraidDelete { void operator()(seabraid::strata_adapter::QwenDecodeTier* ptr) const noexcept; };
+    std::unique_ptr<seabraid::strata_adapter::QwenDecodeTier, SeabraidDelete> seabraid_;
+    bool seabraid_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+                        const float* router_weights, const int32_t* kind, const int32_t* primary_res, std::string& err);
+    bool seabraid_finish(std::string& err);
+    bool seabraid_owns(size_t index) const;
+    bool private_rows_lost_ = false;
+    bool private_pending_ = false;
+    int64_t private_tokens_ = 0;
+    int64_t private_k_ = 0;
+    private_decode::LostMask private_lost_;
     // seabraid (device >= seabraid::kDeviceBase): the helper process's channel, what it holds, and a pending request
     bool seabraid_open(int slots, int64_t layers, int64_t experts,
                       const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
@@ -342,7 +359,8 @@ public:
 
     /// Whether any helper's VRAM cache holds (layer, expert) right now.
     bool from_helper(int64_t layer, int64_t expert) const {
-        for (const RemoteExperts* h : helpers_) if (h->holds(layer, (int32_t) expert)) return true;
+        for (const RemoteExperts* h : helpers_)
+            if (!h->seabraid_tier() && h->holds(layer, (int32_t) expert)) return true;
         return false;
     }
     /// Blobs / bytes this source has taken from the helpers so far (the per-request evidence line).

@@ -5691,7 +5691,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
                 : d.is_hit[(size_t) i] != 0) ? 0 : -1;
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
-            if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error)) {
+            if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error, weights)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
             for (int64_t i = 0; i < k; ++i)
@@ -5924,9 +5924,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         auto helper_holds = [&](int32_t e) {
             for (int r = 0; r < d.remote_count; ++r)
 #if defined(STRATA_HYBRID)
-                if (d.remote[r]->claims(d.layers, e)) return true;
+                if (d.remote[r]->seabraid_tier() ? d.remote[r]->can_claim_decode(d.layers, e)
+                                                 : d.remote[r]->claims(d.layers, e)) return true;
 #else
-                if (d.remote[r]->holds(d.layers, e)) return true;
+                if (d.remote[r]->seabraid_tier() ? d.remote[r]->can_claim_decode(d.layers, e)
+                                                 : d.remote[r]->holds(d.layers, e)) return true;
 #endif
             return false;
         };
@@ -5980,7 +5982,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
         bool seabraid_helper = false;
-        for (int r = 0; r < d.remote_count; ++r) seabraid_helper = seabraid_helper || d.remote[r]->seabraid();
+        for (int r = 0; r < d.remote_count; ++r) seabraid_helper = seabraid_helper || d.remote[r]->process_tier();
         if ((tail_rank > 0 || batch_tail_rank > 0 || draft_tail_rank > 0) && d.peer == nullptr &&
             (d.remote_count == 0 || seabraid_helper)) {
             for (int q = 0; q < nd; ++q) {
