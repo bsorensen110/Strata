@@ -1159,7 +1159,8 @@ endif()
 # External expert helpers (seabraid): an out-of-process helper serves the remote expert tier over a
 # shared-memory channel (include/strata/seabraid/channel.hpp), so a GPU of another vendor can hold experts.  The helper's own
 # sources live in the seabraid checkout; empty = not built.
+option(STRATA_SEABRAID_BUILD_HELPERS "Build Seabraid out-of-process helper and sums tools" OFF)
 set(SEABRAID_STRATA_SOURCE_DIR "" CACHE PATH "seabraid checkout that provides the external expert helper (empty: none)")
-if(SEABRAID_STRATA_SOURCE_DIR AND TARGET strata)
+if(STRATA_SEABRAID_BUILD_HELPERS AND SEABRAID_STRATA_SOURCE_DIR AND TARGET strata)
   add_subdirectory("${SEABRAID_STRATA_SOURCE_DIR}/strata-ext" "${CMAKE_BINARY_DIR}/seabraid-strata-ext")
 endif()
