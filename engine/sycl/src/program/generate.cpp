@@ -2796,7 +2796,7 @@ int main(int argc, char **argv) try {
             if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
                 std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
                                      "engine has no GPU kernels for\n", (long long) l,
-                             strata::ggml_type_name((uint32_t) f.gu_type), strata::ggml_type_name((uint32_t) f.d_type),
+                             strata::gguf_type_name((uint32_t) f.gu_type), strata::gguf_type_name((uint32_t) f.d_type),
                              f.gu_type, f.d_type);
                 return 1;
             }
@@ -3065,9 +3065,9 @@ int main(int argc, char **argv) try {
         }
         strata::core::set_native_embed(&native_embed);
         const std::string embd_type_desc = replaced_embd_type >= 0
-            ? std::string(strata::ggml_type_name((uint32_t) native_embed.type())) + " (token-embd-bf16.gguf, replacing " +
-              strata::ggml_type_name((uint32_t) replaced_embd_type) + ")"
-            : std::string(strata::ggml_type_name((uint32_t) native_embed.type()));
+            ? std::string(strata::gguf_type_name((uint32_t) native_embed.type())) + " (token-embd-bf16.gguf, replacing " +
+              strata::gguf_type_name((uint32_t) replaced_embd_type) + ")"
+            : std::string(strata::gguf_type_name((uint32_t) native_embed.type()));
         std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
                              "%s in mapped host memory (%.0f MiB, %.1f s)\n",
                      o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
@@ -4593,7 +4593,7 @@ int main(int argc, char **argv) try {
             return 1;
         }
         std::fprintf(stderr, "strata generate: experimental native %s head, %llu bytes, in %.1f s\n",   // (output.weight's GGUF type; it said Q5_K for every head, #6030)
-                     strata::ggml_type_name((uint32_t) native_head.type()), (unsigned long long) native_head.weight_bytes(),
+                     strata::gguf_type_name((uint32_t) native_head.type()), (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
     strata::uc_probe("after-head");

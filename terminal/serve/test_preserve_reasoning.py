@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from serve import frontend
 from serve.frontend import (ChatTemplate, _normalize_preserve_reasoning, openai_to_messages,
-                             anthropic_to_messages)
+                             anthropic_to_messages, use_family)
 from serve.responses import input_messages, template_kwargs
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
@@ -41,6 +42,24 @@ class PreserveReasoning(unittest.TestCase):
                 self.assertNotIn("Reasoning effort is set to", rendered)
         low_rendered = repo_tpl.render(messages, reasoning_effort="low")
         self.assertIn("Reasoning effort is set to low.", low_rendered)
+
+    def test_no_think_keeps_requested_reasoning_history(self):
+        self.addCleanup(use_family, frontend._FAMILY)
+        use_family(None)
+        history = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "answer", "reasoning_content": "prior thought"},
+            {"role": "user", "content": "second"},
+        ]
+        for preserve in (False, True):
+            for nested in (False, True):
+                with self.subTest(preserve=preserve, nested=nested):
+                    req = {"messages": history, "preserve_reasoning": preserve}
+                    req.update({"chat_template_kwargs": {"enable_thinking": False}} if nested
+                               else {"enable_thinking": False})
+                    messages, tools, kwargs = openai_to_messages(req)
+                    prompt = self.template.render(messages, tools=tools, **kwargs)
+                    self.assertEqual("prior thought" in prompt, preserve)
 
 
 if __name__ == "__main__":
