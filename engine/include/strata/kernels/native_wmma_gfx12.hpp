@@ -140,4 +140,20 @@ inline bool verify_wmma_moe_layout_eligible(
     return true;
 }
 
+/// Pure host precondition check for `hip_shared_wmma_i8_q80` (`STRATA_VERIFY_WMMA_SHARED`).
+/// Requires wide windows (`n_tok >= 8`), Q8_0 weights across gate/up/down, 32-aligned dims,
+/// and a non-aliasing intermediate q8_1 buffer (`h_q8_1 != x_q8_1`).
+inline bool verify_wmma_shared_q80_eligible(
+    int n_tok, int gate_type, int up_type, int down_type,
+    int64_t n_embd, int64_t n_ff,
+    const void* w_gate, const void* w_up, const void* w_down,
+    const void* x_q8_1, const void* h_q8_1, const float* out) noexcept {
+    if (n_tok < 8 || n_embd <= 0 || n_ff <= 0) return false;
+    if ((n_embd % 32) != 0 || (n_ff % 32) != 0) return false;
+    if (gate_type != 8 || up_type != 8 || down_type != 8) return false;
+    if (!w_gate || !w_up || !w_down || !x_q8_1 || !h_q8_1 || !out) return false;
+    if (h_q8_1 == x_q8_1) return false;
+    return true;
+}
+
 }  // namespace strata::kernels

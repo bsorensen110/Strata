@@ -25,10 +25,10 @@ namespace strata::kernels::hip_unsloth {
 namespace {
 
 constexpr int kMaxGridY = 65535;
+constexpr int kTileT = 16;
 
 #if STRATA_HIP_UNSLOTH_WMMA_GFX12
 
-constexpr int kTileT = 16;
 constexpr int kStageBlks = 8;  // 8 x 32 = 256 elements per K-stage (one Q4_K super-block)
 
 __device__ __forceinline__ int pack_q5_word(uint32_t nibs, uint32_t qh4) {
@@ -666,6 +666,199 @@ __global__ void __launch_bounds__(128) hip_grouped_wmma_i8_down_kernel(
 #endif
 }
 
+// ===========================================================================
+// 3. Dense Shared-Expert Q8_0 Fused Gate/Up+SwiGLU+q8_1 & Down Kernels (`STRATA_VERIFY_WMMA_SHARED`)
+//    Reuses `stage_q8_1_tile<false>`, `wmma_stage_step<8>`, `dp4a_stage_step<8>`, and
+//    `swiglu_q8_1_warp_store` across independent gate/up/down matrices without indirection tables.
+// ===========================================================================
+__global__ void __launch_bounds__(128) hip_shared_wmma_i8_gu_swiglu_q80_kernel(
+    const uint8_t* __restrict__ w_gate,
+    const uint8_t* __restrict__ w_up,
+    const block_q8_1* __restrict__ xq,
+    int n_tok, int64_t n_embd, int64_t n_ff, std::size_t gu_row,
+    block_q8_1* __restrict__ hq) {
+#if STRATA_HIP_UNSLOTH_WMMA_GFX12
+    __shared__ int2 s_x[kStageBlks][4][17];
+    __shared__ float s_dx[kStageBlks][17];
+    __shared__ int s_sumu[kStageBlks][17];
+    __shared__ float s_gu[2][kTileT][33];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int sr = lane >> 3;
+    const int sl = lane & 7;
+
+    const int t0 = static_cast<int>(blockIdx.y) * kTileT;
+    if (t0 >= n_tok) return;
+    const int rem = n_tok - t0;
+    const int nt = rem < kTileT ? rem : kTileT;
+
+    const int n_blocks = static_cast<int>(n_embd / 32);
+    const int hb = static_cast<int>(n_ff / 32);
+    const int ff0 = static_cast<int>(blockIdx.x) * 32;
+    const int is_up = wave >> 1;
+    const int row_in_32 = (wave & 1) * 16;
+    const int n_rows = static_cast<int>(n_ff);
+
+    const uint8_t* w_base = is_up ? w_up : w_gate;
+    const int global_wrow = ff0 + row_in_32 + l16;
+    const uint8_t* w_row_ptr = (global_wrow < n_rows)
+        ? (w_base + static_cast<std::size_t>(global_wrow) * gu_row)
+        : nullptr;
+
+    if (nt >= 8) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int k_blk0 = 0; k_blk0 < n_blocks; k_blk0 += kStageBlks) {
+            const int rem_b = n_blocks - k_blk0;
+            const int stage_blks = rem_b < kStageBlks ? rem_b : kStageBlks;
+            stage_q8_1_tile<false>(xq, nullptr, t0, nt, n_blocks, k_blk0, stage_blks,
+                                   tid, s_x, s_dx, s_sumu);
+            hip_lds_barrier();
+            wmma_stage_step<8>(w_row_ptr, k_blk0, stage_blks, l16, hi,
+                               s_x, s_dx, s_sumu, acc);
+            hip_lds_barrier();
+        }
+        if (l16 < nt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int local_r = row_in_32 + 8 * hi + i;
+                if (ff0 + local_r < n_rows) s_gu[is_up][l16][local_r] = acc[i];
+            }
+        }
+    } else {
+        float acc_dp[4][7];
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+#pragma unroll
+            for (int c = 0; c < 7; ++c) acc_dp[p][c] = 0.0f;
+
+        for (int k_blk0 = 0; k_blk0 < n_blocks; k_blk0 += kStageBlks) {
+            const int rem_b = n_blocks - k_blk0;
+            const int stage_blks = rem_b < kStageBlks ? rem_b : kStageBlks;
+            stage_q8_1_tile<false>(xq, nullptr, t0, nt, n_blocks, k_blk0, stage_blks,
+                                   tid, s_x, s_dx, s_sumu);
+            hip_lds_barrier();
+            dp4a_stage_step<8>(w_base, gu_row, ff0 + row_in_32, n_rows,
+                               k_blk0, stage_blks, nt, sr, sl,
+                               s_x, s_dx, s_sumu, acc_dp);
+            hip_lds_barrier();
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int local_r = row_in_32 + sr + 4 * p;
+            if (ff0 + local_r >= n_rows) continue;
+            for (int c = 0; c < nt; ++c) {
+                float v = acc_dp[p][c];
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
+                if (sl == 0) s_gu[is_up][c][local_r] = v;
+            }
+        }
+    }
+
+    hip_lds_barrier();
+    for (int e = wave; e < nt; e += 4) {
+        swiglu_q8_1_warp_store(s_gu[0][e][lane], s_gu[1][e][lane],
+                               hq + static_cast<std::size_t>(t0 + e) * hb + blockIdx.x, lane);
+    }
+#else
+    (void) w_gate; (void) w_up; (void) xq; (void) n_tok;
+    (void) n_embd; (void) n_ff; (void) gu_row; (void) hq;
+#endif
+}
+
+__global__ void __launch_bounds__(128) hip_shared_wmma_i8_down_q80_kernel(
+    const uint8_t* __restrict__ w_down,
+    const block_q8_1* __restrict__ hq,
+    int n_tok, int64_t n_embd, int64_t n_ff, std::size_t d_row,
+    float* __restrict__ out) {
+#if STRATA_HIP_UNSLOTH_WMMA_GFX12
+    __shared__ int2 s_x[kStageBlks][4][17];
+    __shared__ float s_dx[kStageBlks][17];
+    __shared__ int s_sumu[kStageBlks][17];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int sr = lane >> 3;
+    const int sl = lane & 7;
+
+    const int n_blocks = static_cast<int>(n_ff / 32);
+    const int n_rows = static_cast<int>(n_embd);
+    if (static_cast<int>(blockIdx.x) * 64 >= n_rows) return;
+    const int wave_row0 = static_cast<int>(blockIdx.x) * 64 + wave * 16;
+
+    const int t0 = static_cast<int>(blockIdx.y) * kTileT;
+    if (t0 >= n_tok) return;
+    const int rem = n_tok - t0;
+    const int nt = rem < kTileT ? rem : kTileT;
+
+    const int global_wrow = wave_row0 + l16;
+    const uint8_t* w_row_ptr = (global_wrow < n_rows)
+        ? (w_down + static_cast<std::size_t>(global_wrow) * d_row)
+        : nullptr;
+
+    if (nt >= 8) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int k_blk0 = 0; k_blk0 < n_blocks; k_blk0 += kStageBlks) {
+            const int rem_b = n_blocks - k_blk0;
+            const int stage_blks = rem_b < kStageBlks ? rem_b : kStageBlks;
+            stage_q8_1_tile<false>(hq, nullptr, t0, nt, n_blocks, k_blk0, stage_blks,
+                                   tid, s_x, s_dx, s_sumu);
+            hip_lds_barrier();
+            wmma_stage_step<8>(w_row_ptr, k_blk0, stage_blks, l16, hi,
+                               s_x, s_dx, s_sumu, acc);
+            hip_lds_barrier();
+        }
+        if (l16 < nt) {
+            const std::size_t dst_row = static_cast<std::size_t>(t0 + l16) * n_rows;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = wave_row0 + 8 * hi + i;
+                if (r < n_rows) out[dst_row + r] = acc[i];
+            }
+        }
+    } else {
+        float acc_dp[4][7];
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+#pragma unroll
+            for (int c = 0; c < 7; ++c) acc_dp[p][c] = 0.0f;
+
+        for (int k_blk0 = 0; k_blk0 < n_blocks; k_blk0 += kStageBlks) {
+            const int rem_b = n_blocks - k_blk0;
+            const int stage_blks = rem_b < kStageBlks ? rem_b : kStageBlks;
+            stage_q8_1_tile<false>(hq, nullptr, t0, nt, n_blocks, k_blk0, stage_blks,
+                                   tid, s_x, s_dx, s_sumu);
+            hip_lds_barrier();
+            dp4a_stage_step<8>(w_down, d_row, wave_row0, n_rows,
+                               k_blk0, stage_blks, nt, sr, sl,
+                               s_x, s_dx, s_sumu, acc_dp);
+            hip_lds_barrier();
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int r = wave_row0 + sr + 4 * p;
+            if (r >= n_rows) continue;
+            for (int c = 0; c < nt; ++c) {
+                float v = acc_dp[p][c];
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
+                if (sl == 0) out[static_cast<std::size_t>(t0 + c) * n_rows + r] = v;
+            }
+        }
+    }
+#else
+    (void) w_down; (void) hq; (void) n_tok;
+    (void) n_embd; (void) n_ff; (void) d_row; (void) out;
+#endif
+}
+
 bool hip_device_is_gfx12_wmma() {
     static std::atomic<int> cache[64];  // 0 unknown, 1 yes, 2 no
     int dev = 0;
@@ -852,6 +1045,39 @@ bool hip_grouped_wmma_i8_verify_moe(int gu_type, int d_type, int64_t n_embd, int
     return launch_down_i8(d_type, n_embd, n_ff, d_row, down_off, grp_ptr, grp_start,
                           n_groups, ent_dst, cap_groups, cap_entries, h_q8_1, out,
                           stream, grid_groups);
+}
+
+bool hip_shared_wmma_i8_q80_enabled() {
+    static const bool opt_in = [] {
+        const char* v = std::getenv("STRATA_VERIFY_WMMA_SHARED");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return opt_in && hip_device_is_gfx12_wmma();
+}
+
+bool hip_shared_wmma_i8_q80(int n_tok, const void* w_gate, const void* w_up, const void* w_down,
+                            const void* x_q8_1, void* h_q8_1, float* out,
+                            int64_t n_embd, int64_t n_ff, void* stream) {
+    if (!hip_shared_wmma_i8_q80_enabled()) return false;
+    if (!verify_wmma_shared_q80_eligible(n_tok, 8, 8, 8, n_embd, n_ff, w_gate, w_up, w_down, x_q8_1, h_q8_1, out)) {
+        return false;
+    }
+
+    const std::size_t gu_row = static_cast<std::size_t>(n_embd / 32) * 34u;
+    const std::size_t d_row = static_cast<std::size_t>(n_ff / 32) * 34u;
+    const unsigned ty = static_cast<unsigned>((n_tok + kTileT - 1) / kTileT);
+    const hipStream_t s = static_cast<hipStream_t>(stream);
+    const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
+    auto* hq = static_cast<block_q8_1*>(h_q8_1);
+
+    hip_shared_wmma_i8_gu_swiglu_q80_kernel<<<dim3(static_cast<unsigned>(n_ff / 32), ty, 1), 128, 0, s>>>(
+        static_cast<const uint8_t*>(w_gate), static_cast<const uint8_t*>(w_up), xq,
+        n_tok, n_embd, n_ff, gu_row, hq);
+    if (hipGetLastError() != hipSuccess) return false;
+
+    hip_shared_wmma_i8_down_q80_kernel<<<dim3(static_cast<unsigned>((n_embd + 63) / 64), ty, 1), 128, 0, s>>>(
+        static_cast<const uint8_t*>(w_down), hq, n_tok, n_embd, n_ff, d_row, out);
+    return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace strata::kernels::hip_unsloth

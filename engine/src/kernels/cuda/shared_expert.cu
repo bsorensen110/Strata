@@ -28,6 +28,9 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_unsloth_wmma.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -233,41 +236,63 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool gate_il = il_ok(nw.gate_type, (int) n_embd, (int) n_ff);
     const bool up_il = il_ok(nw.up_type, (int) n_embd, (int) n_ff);
     const bool down_il = il_ok(nw.down_type, (int) n_ff, (int) n_embd);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const bool use_shared_wmma_q80 =
+        strata::kernels::hip_unsloth::hip_shared_wmma_i8_q80_enabled() &&
+        n_tok >= 8 && nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 &&
+        (n_embd % 32) == 0 && (n_ff % 32) == 0 &&
+        (gate != nullptr || (x_q8_1_ready != nullptr && x_q8_1_ready != nw.q8_1) ||
+         (nw.x_q8_1 != nullptr && nw.x_q8_1 != nw.q8_1));
+#else
+    constexpr bool use_shared_wmma_q80 = false;
+#endif
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
     if (!x_q8_1) {
-        if (gate_il || up_il) native_quantize_q8_1_il(x, nw.q8_1, nw.q8_il, (int) n_embd, n_tok, stream);
+        if (!use_shared_wmma_q80 && (gate_il || up_il)) native_quantize_q8_1_il(x, nw.q8_1, nw.q8_il, (int) n_embd, n_tok, stream);
         else native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
-    } else if ((gate_il || up_il) && !q8_il_ready) {
+    } else if (!use_shared_wmma_q80 && (gate_il || up_il) && !q8_il_ready) {
         native_q8_1_interleave(x_q8_1, nw.q8_il, (int) n_embd, n_tok, stream);
     }
-    // gate and up in one launch where the pair applies (bitwise identical to the two calls)
-    const bool use_pair = (pair || default_pair) && nw.gate_type == nw.up_type;
-    if (use_pair && fused_swiglu_q81_enabled() &&
-        native_mmvq_pair_swiglu(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream)) {
-        if (down_il) native_quantize_q8_1_il(gate, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
-        else native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
-    } else {
-        if (!(use_pair &&
-              native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))) {
-            if (gate_il) native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-            else native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-            if (up_il) native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
-            else native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-        }
-        const int n = (int) (n_ff * n_tok);
-        if (fused_swiglu_q81_enabled()) {
-            if (down_il) native_swiglu_quantize_q8_1_il(gate, up, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
-            else native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-        } else {
-            native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+    bool shared_wmma_done = false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (use_shared_wmma_q80) {
+        // When !x_q8_1_ready && !nw.x_q8_1, x_q8_1 aliases nw.q8_1; stage SwiGLU into gate (>= 4*T*ff B > 1.125*T*ff B)
+        // so concurrent gu_swiglu CTAs reading x_q8_1 do not overwrite nw.q8_1 mid-flight.
+        void* hq = (x_q8_1 != nw.q8_1) ? nw.q8_1 : static_cast<void*>(gate);
+        shared_wmma_done = strata::kernels::hip_unsloth::hip_shared_wmma_i8_q80(
+            n_tok, nw.gate_data, nw.up_data, nw.down_data, x_q8_1, hq, out, n_embd, n_ff, stream);
+    }
+#endif
+    if (!shared_wmma_done) {
+        // gate and up in one launch where the pair applies (bitwise identical to the two calls)
+        const bool use_pair = (pair || default_pair) && nw.gate_type == nw.up_type;
+        if (use_pair && fused_swiglu_q81_enabled() &&
+            native_mmvq_pair_swiglu(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream)) {
             if (down_il) native_quantize_q8_1_il(gate, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
             else native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        } else {
+            if (!(use_pair &&
+                  native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))) {
+                if (gate_il) native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+                else native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+                if (up_il) native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
+                else native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+            }
+            const int n = (int) (n_ff * n_tok);
+            if (fused_swiglu_q81_enabled()) {
+                if (down_il) native_swiglu_quantize_q8_1_il(gate, up, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
+                else native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+            } else {
+                native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+                if (down_il) native_quantize_q8_1_il(gate, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
+                else native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+            }
         }
+        if (down_il) native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        else native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     }
-    if (down_il) native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
-    else native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));

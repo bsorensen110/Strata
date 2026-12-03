@@ -331,4 +331,14 @@ bool hip_grouped_wmma_i8_verify_moe(int gu_type, int d_type, int64_t n_embd, int
                                    const void* x_q8_1, void* h_q8_1, float* out, void* stream,
                                    int64_t grid_groups = 0);
 
+/// Opt-in gate for wide-window dense Q8_0 shared-expert WMMA (`STRATA_VERIFY_WMMA_SHARED`, default OFF).
+bool hip_shared_wmma_i8_q80_enabled();
+
+/// Dense shared-expert Q8_0 gate/up + fused SwiGLU + q8_1 + Q8_0 down projection on gfx12 Wave32 INT8 WMMA.
+/// Keeps narrow token windows (n_tok < 8) on the tuned MMVQ path by returning false immediately when n_tok < 8.
+/// `h_q8_1` must hold >= n_tok * (n_ff / 32) * 36 bytes and must not alias `x_q8_1`.
+bool hip_shared_wmma_i8_q80(int n_tok, const void* w_gate, const void* w_up, const void* w_down,
+                            const void* x_q8_1, void* h_q8_1, float* out,
+                            int64_t n_embd, int64_t n_ff, void* stream);
+
 }  // namespace strata::kernels::hip_unsloth
