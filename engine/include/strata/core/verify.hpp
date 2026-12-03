@@ -110,6 +110,7 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
+    void set_remote_experts(bool on) { has_remote_experts_ = on; }         // before init/capture
     uint32_t* h_seq() const { return h_seq_; }
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
@@ -505,6 +506,7 @@ public:
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
+    bool has_remote_experts_ = false;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;

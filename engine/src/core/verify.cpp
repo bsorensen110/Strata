@@ -14,6 +14,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/cpu_reduce_miss_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -1094,7 +1095,9 @@ bool Verifier::can_cpu_reduce_miss(int n, bool dec_batch) const noexcept {
     if (!dec_batch || !dec_batch_env) return false;
     if (prof_on_ || remote_opt_ != nullptr || peer_ != nullptr || device_plan_ || ar_on() || m_bal_ != nullptr) return false;
     if (!strata::kernels::native_moe_combine_enabled() || ss_ == nullptr || g_ == nullptr) return false;
-    return n >= 1 && n <= strata::kernels::kVerifyMaxT && ss_->k == 10 && (g_->n_embd & 3) == 0;
+    return cpu_reduce_miss_allowed(n >= 1 && n <= strata::kernels::kVerifyMaxT && ss_->k == 10 &&
+                                       (g_->n_embd & 3) == 0,
+                                   has_remote_experts_);
 }
 
 int64_t Verifier::plan_i32_count(int max_t, int64_t k_used, int64_t* dst2_off_out) noexcept {

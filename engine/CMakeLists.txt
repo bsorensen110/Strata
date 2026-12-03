@@ -320,6 +320,11 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(accept_hist_test PRIVATE cxx_std_17)
   add_test(NAME accept_hist_test COMMAND accept_hist_test)
 
+  add_executable(cpu_reduce_miss_policy_test tests/core/cpu_reduce_miss_policy_test.cpp)
+  target_include_directories(cpu_reduce_miss_policy_test PRIVATE include)
+  target_compile_features(cpu_reduce_miss_policy_test PRIVATE cxx_std_17)
+  add_test(NAME cpu_reduce_miss_policy_test COMMAND cpu_reduce_miss_policy_test)
+
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
   target_include_directories(batch_telemetry_test PRIVATE include)
   add_test(NAME batch_telemetry_test COMMAND batch_telemetry_test)

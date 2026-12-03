@@ -14289,6 +14289,7 @@ int main(int argc, char** argv) {
             split_drive.base = &drive;
             split_drive.n = n_stages;
             for (int st = 0; st < n_stages; ++st) {
+                stage_ver(st).set_remote_experts(drive.d.remote_count > 0);
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
@@ -14324,6 +14325,7 @@ int main(int argc, char** argv) {
                     vs.blob = thits.blob;
                     vs.slot_off = gs.cache.slot_offsets();
                     vs.n_slots = gs.cache.slots();
+                    gs.ver.set_remote_experts(drive.d.remote_count > 0);
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     gs.ver.set_pcie_mode(eff_pcie_mode);
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
@@ -14382,6 +14384,7 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+                gs.ver_b.set_remote_experts(drive.d.remote_count > 0);
                 gs.ver_b.set_pcie_mode(eff_pcie_mode);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
@@ -14403,6 +14406,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            ver_b.set_remote_experts(drive.d.remote_count > 0);
             ver_b.set_pcie_mode(eff_pcie_mode);
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
@@ -14414,6 +14418,7 @@ int main(int argc, char** argv) {
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
+        ver.set_remote_experts(drive.d.remote_count > 0);
         ver.set_remote_expert_opt(remote_opt.get());
         ver.set_pcie_mode(eff_pcie_mode);
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
