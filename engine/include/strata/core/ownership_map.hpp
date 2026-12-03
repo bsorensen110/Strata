@@ -32,6 +32,7 @@
 // THREADING.  Not synchronised.  The caller drives it from ONE thread at a window boundary with layer requests
 // drained and admission closed (in the engine: the engine thread, where every RungIO write already has to happen).
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,24 @@ public:
     // which is how a torn slot is restored.  The view moves ONLY on kOk.
     virtual IoStatus replace(int32_t layer, int32_t old_e, int32_t new_e, const std::vector<uint8_t>& bytes,
                              std::string& err) = 0;
+    virtual IoStatus replace_from_fallback(int32_t, int32_t, int32_t, std::string& err) {
+        err = "this rung reads no files";
+        return IoStatus::kRefused;
+    }
+    virtual bool reads_files() const { return false; }
+};
+
+class FileMover {
+public:
+    virtual ~FileMover() = default;
+    virtual bool active() const = 0;
+    virtual IoStatus move(int32_t layer, int32_t old_e, int32_t new_e, std::string& err) = 0;
+};
+
+class ReadCheck {
+public:
+    virtual ~ReadCheck() = default;
+    virtual bool read_ok(int32_t layer, int32_t expert, const uint8_t* bytes, size_t n, std::string& err) = 0;
 };
 
 // A same-layer exchange across ONE rung boundary: `up` moves from rung hi + 1 to rung hi, `down` from hi to hi + 1.

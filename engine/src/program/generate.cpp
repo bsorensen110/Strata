@@ -16249,9 +16249,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: %s\n", rerr.c_str());
                 return 2;
             }
+            if (o.retier.promote == seabraid::RetierPromote::kSeabraid) {
+                std::fprintf(stderr, "strata serve: --retier-promote seabraid requires the parked v7 engine integration\n");
+                return 2;
+            }
             // --retier-promote writes card 1's slots between windows: a layer split (another card's copy of the residency
             // table) or the peer tier (its own adapt copies) would need writes this first build does not make.  Refuse.
-            if (o.retier.promote && (!stages.empty() || peer.valid())) {
+            if (o.retier.promote != seabraid::RetierPromote::kOff && (!stages.empty() || peer.valid())) {
                 std::fprintf(stderr, "strata serve: --retier-promote: not with a layer split or --peer-device (card 1's slots only)\n");
                 return 2;
             }
@@ -25309,17 +25313,17 @@ int main(int argc, char** argv) {
                 // seabraid D7: the one window-boundary hook.  Engine thread; this window's adapt thread was joined at the end of the
                 // last one and the next is not started yet, so nothing else touches usage or the helper's residency here.  tick()
                 // applies a finished plan through seabraid_retier (which drains and fences) and snapshots heat for the next round.
-                if (retier_loop && !o.retier.promote)
+                if (retier_loop && o.retier.promote == seabraid::RetierPromote::kOff)
                     retier_loop->tick(drive.d.usage.data(), drive.d.usage.size(), retier_re->seabraid_held(), retier_re->seabraid_free_slots(), !ajob,
                                       [&](const seabraid::TierWireOp* ops, int32_t n, uint8_t* res, std::string& e) { return retier_re->seabraid_retier(ops, n, res, nullptr, e); });
                 // N-card ladder, the first live move (--retier-promote): card 2's hot experts up to card 1, card 1's coldest of
                 // the same layer down to card 2, each pair through the ownership map's prepare/commit.  Quiet = no adapt job AND
                 // no adapt copy in flight: a promotion writes card 1's own slots, which those copies also write.
-                if (retier_loop && o.retier.promote && retier_re->seabraid_closed() != 0 && !ladder_closed_said) {
+                if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() != 0 && !ladder_closed_said) {
                     ladder_closed_said = true;   // fail closed: no further rounds; the card's experts come from RAM / the drive
                     std::fprintf(stderr, "strata serve: retier promote: card 2 is CLOSED; no further rounds this session\n");
                 }
-                if (retier_loop && o.retier.promote && retier_re->seabraid_closed() == 0) {
+                if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() == 0) {
                     const bool quiet = !ajob && pending.empty();
                     if (!ladder_map) {
                         ladder_card1 = std::make_unique<strata::core::PrimaryRung>(xcache, host_res, g.n_expert, [&](std::string& e) {
