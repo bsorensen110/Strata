@@ -13,6 +13,21 @@
 
 namespace strata::core {
 
+std::vector<std::pair<std::string, std::string>> arch_opt_in_env(const char* gcn_arch) {
+    // Port note: hipfire CHANGELOG.md:856. Strata's IU8 route is opt-in and never a default.
+    static_assert(!kHipMoeIu8DefaultOn);
+    // Port note: hipfire x4/signed-dot4 receipts are opt-in and never a default.
+    static_assert(!kHipMoeX4DefaultOn);
+    static_assert(!kHipDot4GemvDefaultOn);
+    std::vector<std::pair<std::string, std::string>> t;
+    if (hip_moe_iu8_capable(gcn_arch)) t.push_back({kHipMoeIu8Env, "0"});
+    if (hip_projection_capable(gcn_arch)) {
+        t.push_back({kHipMoeX4Env, "0"});
+        t.push_back({kHipDot4GemvEnv, "0"});
+    }
+    return t;
+}
+
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch) {
     return arch_default_env(gcn_arch, strata::qwen_defaults_026());
 }
@@ -62,6 +77,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
+        // R9700 (gfx1201) A/B (bitwise-clean, +3.3% to +3.5% warm decode): Wave32 K-quant / Q5_1 MMVQ defaults.
+        t.push_back({"STRATA_RDNA_KQ_ALL", "1"});
+        t.push_back({"STRATA_RDNA_Q51", "1"});
+        t.push_back({"STRATA_RDNA_KQ_SHR", "1"});
         return t;
     }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;

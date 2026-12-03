@@ -111,7 +111,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
-      src/kernels/hip/hip_unsloth_dp4a.cu)
+      src/kernels/hip/hip_unsloth_dp4a.cu
+      src/kernels/hip/hip_grouped_wmma_i8.cu)
   endif()
   if(STRATA_ISA_FLOOR STREQUAL "avx")
     if(MSVC)
@@ -412,7 +413,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME expert_heat_bootstrap_test COMMAND expert_heat_bootstrap_test)
   set_tests_properties(expert_heat_bootstrap_test PROPERTIES TIMEOUT 60)
   add_executable(expert_cache_live_slot_test tests/core/expert_cache_live_slot_test.cpp)
-  target_include_directories(expert_cache_live_slot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(expert_cache_live_slot_test PRIVATE strata_engine)
   add_test(NAME expert_cache_live_slot_test COMMAND expert_cache_live_slot_test)
   set_tests_properties(expert_cache_live_slot_test PROPERTIES TIMEOUT 60)
   if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)

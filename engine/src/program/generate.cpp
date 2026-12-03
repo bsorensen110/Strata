@@ -33,6 +33,10 @@
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #endif
 #include "strata/core/page_cache_drop.hpp"
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/core/arch_defaults.hpp"
+#include "strata/prefill/hip_projection.hpp"
+#endif
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
@@ -897,6 +901,10 @@ struct Options {
     /// is reserved for a host thread that has nothing to do while the drain runs.
     bool no_host_worker = false;
     bool coupled_draft = strata::core::coupled_draft_env(); ///< Coupled draft sampling for MTP drafter under sampling
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    int hip_moe_x4 = -1;
+    int hip_dot4_gemv = -1;
+#endif
     bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
     std::string shared_expert_arena; ///< Linux: optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
@@ -1547,7 +1555,16 @@ void usage() {
                  "                       whole round (the arena: copy-in only).  Not bit-exact run to run.  Without the flag,\n"
                  "                       the expert arena on one CUDA GPU (no --batch) starts blocking and tries it for a\n"
                  "                       while when the swaps hold the windows up, keeping it only if it is faster; 0 = the\n"
-                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n");
+                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n"
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                 "  --hip-moe-x4 0|1     opt-in exact-gfx1201 projection fusion (default 0;\n"
+                 "                       STRATA_HIP_MOE_X4); requires exact symmetric weights\n"
+                 "  --hip-dot4-gemv 0|1  independent opt-in W6/A8 decode GEMV (default 0;\n"
+                 "                       STRATA_HIP_DOT4_GEMV); A8 model-quality gate still required\n"
+                 "  STRATA_HIP_RELAX_PACK=1 opt-in: admit any quant via bounded-error W6 repack;\n"
+                 "                       default 0; quality gate required before production use\n"
+#endif
+                 );
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -4206,6 +4223,16 @@ int main(int argc, char** argv) {
         else if (a == "--native-flash-attn-short") o.native_flash_attn_short = true;
         else if (a == "--native-qsa-indexer") o.native_qsa_indexer = true;
         else if (a == "--native-qsa") o.native_qsa = true;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        else if (a == "--hip-moe-x4" || a == "--hip-dot4-gemv") {
+            const char* value = next(a.c_str());
+            if ((value[0] != '0' && value[0] != '1') || value[1] != '\0') {
+                std::fprintf(stderr, "%s needs 0 or 1\n", a.c_str());
+                return 2;
+            }
+            (a == "--hip-moe-x4" ? o.hip_moe_x4 : o.hip_dot4_gemv) = value[0] - '0';
+        }
+#endif
         else if (a == "--native-rope") o.native_rope = true;
         else if (a == "--native-ple-postops") o.native_ple_postops = true;
         else if (a == "--native-router") o.native_router = true;
@@ -4576,6 +4603,18 @@ int main(int argc, char** argv) {
         }
         }
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    {
+        namespace i8 = strata::prefill::iu8;
+        i8::ProjectionModes modes;
+        if (!i8::resolve_projection_mode(o.hip_moe_x4, std::getenv(strata::core::kHipMoeX4Env), modes.x4) ||
+            !i8::resolve_projection_mode(o.hip_dot4_gemv, std::getenv(strata::core::kHipDot4GemvEnv), modes.dot4)) {
+            std::fprintf(stderr, "HIP projection options/environment need exact 0 or 1\n");
+            return 2;
+        }
+        i8::set_projection_modes(modes);
+    }
+#endif
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
@@ -13913,6 +13952,9 @@ int main(int argc, char** argv) {
         auto ver_holder = std::make_unique<strata::core::Verifier>();
         strata::core::Verifier& ver = *ver_holder;
         strata::core::VerifyHits vh;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        vh.hip_source = drive.d.src;
+#endif
         vh.d_res = thits.d_res;
         // STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with STRATA_ROUTE_RESIDENT=<margin>; changes the output): the MTP
         // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU)
@@ -14098,6 +14140,9 @@ int main(int argc, char** argv) {
                     GpuStage& gs = *stages[(size_t) st - 1];
                     const strata::core::OnDevice on(gs.dev);
                     strata::core::VerifyHits vs;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    vs.hip_source = drive.d.src;
+#endif
                     vs.d_res = gs.d_res;
                     vs.h_res = host_res.empty() ? nullptr : host_res.data();
                     vs.cache_base = gs.cache.device_slot(0);
@@ -14153,6 +14198,9 @@ int main(int argc, char** argv) {
                                    last ? nullptr : hand_b[(size_t) st]);
                 const strata::core::OnDevice on(gs.dev);
                 strata::core::VerifyHits vs;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                vs.hip_source = drive.d.src;
+#endif
                 vs.d_res = gs.d_res;
                 vs.h_res = host_res.empty() ? nullptr : host_res.data();
                 vs.cache_base = gs.cache.device_slot(0);
@@ -26826,6 +26874,9 @@ int main(int argc, char** argv) {
         auto ver_holder = std::make_unique<strata::core::Verifier>();
         strata::core::Verifier& ver = *ver_holder;
         strata::core::VerifyHits vh;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        vh.hip_source = drive.d.src;
+#endif
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;

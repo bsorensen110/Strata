@@ -1,5 +1,6 @@
 // src/kernels/native_wmma_gfx12_test.cpp - tests gfx12 wave32 INT8 WMMA lane-mapping oracle
-// and compares tiled Q8_0 / Q6_K CPU WMMA oracle against GPU native_mmvq for ncols = 9..16.
+// and compares tiled Q8_0 / Q6_K CPU WMMA oracle against GPU native_mmvq for ncols = 4..16.
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_wmma_gfx12.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -73,6 +74,115 @@ bool test_16x16x16_oracle() {
     return true;
 }
 
+float host_f16_to_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            bits = sign | (uint32_t(e + 127) << 23) | ((m & 0x03FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+bool test_q80_wmma_gate_and_padded_cpu_oracle() {
+    if (k::parse_rdna_q80_wmma_min_cols(nullptr, nullptr) != 8) return false;
+    if (k::parse_rdna_q80_wmma_min_cols(nullptr, "1") != 4) return false;
+    if (k::parse_rdna_q80_wmma_min_cols(nullptr, "0") != 8) return false;
+    if (k::parse_rdna_q80_wmma_min_cols("7", nullptr) != 7) return false;
+    if (k::parse_rdna_q80_wmma_min_cols("5", "1") != 5) return false;
+    if (k::parse_rdna_q80_wmma_min_cols("0", "1") != 4) return false;
+    if (k::parse_rdna_q80_wmma_min_cols("17", nullptr) != 8) return false;
+    if (k::parse_rdna_q80_wmma_min_cols("bad", "1") != 4) return false;
+
+    if (k::rdna_q80_wmma_gate_enabled(false, nullptr, nullptr, nullptr)) return false;
+    if (!k::rdna_q80_wmma_gate_enabled(true, nullptr, nullptr, nullptr)) return false;
+    if (k::rdna_q80_wmma_gate_enabled(true, "0", "4", "1")) return false;
+    if (!k::rdna_q80_wmma_gate_enabled(false, "1", nullptr, nullptr)) return false;
+    if (!k::rdna_q80_wmma_gate_enabled(false, nullptr, "7", nullptr)) return false;
+    if (!k::rdna_q80_wmma_gate_enabled(false, nullptr, nullptr, "1")) return false;
+    if (k::rdna_q80_wmma_gate_enabled(false, nullptr, "bad", "0")) return false;
+
+    // CPU parity for padded/masked Q8_0 WMMA columns (ncols = 4..7, odd n_out = 133).
+    constexpr int n_in = 128;
+    constexpr int n_out = 133;
+    constexpr int nblk = n_in / 32;
+    std::mt19937 rng(2026);
+    std::uniform_int_distribution<int> qdist(-120, 120), ex(6, 10), man(0, 1023), sgn(0, 1);
+    std::vector<uint8_t> w((size_t) n_out * nblk * 34);
+    for (int r = 0; r < n_out; ++r) {
+        for (int b = 0; b < nblk; ++b) {
+            uint8_t* bp = w.data() + ((size_t) r * nblk + b) * 34;
+            const uint16_t h = uint16_t((sgn(rng) ? 0x8000u : 0u) | (ex(rng) << 10) | man(rng));
+            std::memcpy(bp, &h, 2);
+            for (int i = 0; i < 32; ++i) bp[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(qdist(rng)));
+        }
+    }
+    for (int nc : {4, 5, 6, 7}) {
+        std::vector<uint8_t> xq((size_t) nc * nblk * 36);
+        for (int c = 0; c < nc; ++c) {
+            for (int b = 0; b < nblk; ++b) {
+                uint8_t* bp = xq.data() + ((size_t) c * nblk + b) * 36;
+                const uint16_t h = uint16_t((sgn(rng) ? 0x8000u : 0u) | (ex(rng) << 10) | man(rng));
+                std::memcpy(bp, &h, 2);
+                std::memset(bp + 2, 0, 2);
+                for (int i = 0; i < 32; ++i) bp[4 + i] = static_cast<uint8_t>(static_cast<int8_t>(qdist(rng)));
+            }
+        }
+        constexpr int kGuard = 32;
+        constexpr float kSentinel = -9999.0f;
+        std::vector<float> y_tiled((size_t) nc * n_out + kGuard, kSentinel);
+        k::native_wmma_gfx12_q8_0_cpu_ref_tiled(w.data(), xq.data(), y_tiled.data(), n_in, n_out, nc);
+        for (int g = 0; g < kGuard; ++g) {
+            if (y_tiled[(size_t) nc * n_out + g] != kSentinel) {
+                std::fprintf(stderr, "cpu padded Q8_0 oracle wrote past nc=%d\n", nc);
+                return false;
+            }
+        }
+        double num = 0.0, den = 0.0;
+        for (int c = 0; c < nc; ++c) {
+            for (int r = 0; r < n_out; ++r) {
+                double ref = 0.0;
+                for (int b = 0; b < nblk; ++b) {
+                    const uint8_t* wp = w.data() + ((size_t) r * nblk + b) * 34;
+                    const uint8_t* xp = xq.data() + ((size_t) c * nblk + b) * 36;
+                    uint16_t wd = 0, xd = 0;
+                    std::memcpy(&wd, wp, 2);
+                    std::memcpy(&xd, xp, 2);
+                    int32_t dot = 0;
+                    for (int i = 0; i < 32; ++i) {
+                        dot += int32_t(static_cast<int8_t>(wp[2 + i])) * int32_t(static_cast<int8_t>(xp[4 + i]));
+                    }
+                    ref += double(host_f16_to_f32(wd)) * double(host_f16_to_f32(xd)) * double(dot);
+                }
+                const double got = y_tiled[(size_t) c * n_out + r];
+                num += std::fabs(got - ref);
+                den += std::fabs(ref);
+            }
+        }
+        const double rel = num / (den + 1e-30);
+        if (!(rel < 1e-5)) {
+            std::fprintf(stderr, "cpu padded Q8_0 oracle nc=%d mismatch rel=%.2e\n", nc, rel);
+            return false;
+        }
+    }
+    std::printf("  q80_wmma_gate_and_padded_cpu_oracle: exact (nc=4..7)\n");
+    return true;
+}
+
 bool test_tiled_type(int type, const char* name, int n_in, int n_out, cudaStream_t s) {
     std::mt19937 rng(120 + type * 13 + n_out);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -103,7 +213,7 @@ bool test_tiled_type(int type, const char* name, int n_in, int n_out, cudaStream
     ck(cudaMemcpy(xq.data(), dxq, xq_bytes, cudaMemcpyDeviceToHost), "xq");
 
     bool ok = true;
-    for (int nc : {4, 8, 9, 12, 16}) {
+    for (int nc : {4, 5, 6, 7, 8, 9, 12, 16}) {
         if (nc > k::kWindowMaxT) continue;
         k::native_mmvq(type, dw, dxq, dy, n_in, n_out, nc, s);
         ck(cudaStreamSynchronize(s), "mmvq");
@@ -229,6 +339,7 @@ bool test_q8_0_segs(int n_in, cudaStream_t s) {
 int main() {
     std::printf("native_wmma_gfx12_test (available=%d)\n", (int) k::native_wmma_gfx12_available());
     if (!test_16x16x16_oracle()) return 1;
+    if (!test_q80_wmma_gate_and_padded_cpu_oracle()) return 1;
 
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");

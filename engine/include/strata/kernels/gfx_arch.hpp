@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::kernels {
@@ -40,5 +41,42 @@ inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1
 
 /// RDNA4 (Radeon AI PRO R9700 = gfx1201, RX 9070 / 9070 XT = gfx1201, RX 9060 = gfx1200).
 inline bool gfx_arch_is_gfx12(const char* gcn) { return gfx_arch_is(gcn, "gfx1200") || gfx_arch_is(gcn, "gfx1201"); }
+
+/// Parses an explicit column threshold (1..16) from `STRATA_RDNA_Q80_WMMA_MIN_COLS`; returns 0 if unset/invalid.
+inline int parse_rdna_q80_wmma_min_cols_override(const char* min_cols_env) noexcept {
+    if (min_cols_env == nullptr || min_cols_env[0] == '\0') return 0;
+    long v = 0;
+    for (const char* p = min_cols_env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (*p - '0');
+        if (v > 16) return 0;
+    }
+    return (v >= 1 && v <= 16) ? static_cast<int>(v) : 0;
+}
+
+/// Minimum verify-window columns before dispatching Q8_0 Wave32 WMMA (default 8; opt-in 4 via
+/// STRATA_HIP_Q80_WMMA_PAD=1, or 1..16 via STRATA_RDNA_Q80_WMMA_MIN_COLS).
+inline int parse_rdna_q80_wmma_min_cols(const char* min_cols_env, const char* pad_env) noexcept {
+    if (const int ov = parse_rdna_q80_wmma_min_cols_override(min_cols_env); ov > 0) return ov;
+    if (pad_env != nullptr && pad_env[0] == '1' && pad_env[1] == '\0') return 4;
+    return 8;
+}
+
+inline int rdna_q80_wmma_min_cols() noexcept {
+    return parse_rdna_q80_wmma_min_cols(std::getenv("STRATA_RDNA_Q80_WMMA_MIN_COLS"),
+                                        std::getenv("STRATA_HIP_Q80_WMMA_PAD"));
+}
+
+/// True when Q8_0 Wave32 WMMA is enabled: STRATA_RDNA_Q80_WMMA=0 disables; STRATA_RDNA_Q80_WMMA=1,
+/// STRATA_HIP_Q80_WMMA_PAD=1, or a valid STRATA_RDNA_Q80_WMMA_MIN_COLS opts in directly; otherwise
+/// falls back to `base_rdna_enabled` (STRATA_RDNA_Q6K=1 / STRATA_HIP_FAST_DEC=1).
+inline bool rdna_q80_wmma_gate_enabled(bool base_rdna_enabled, const char* wmma_env,
+                                       const char* min_cols_env, const char* pad_env) noexcept {
+    if (wmma_env != nullptr && wmma_env[0] == '0') return false;
+    if (wmma_env != nullptr && wmma_env[0] == '1' && wmma_env[1] == '\0') return true;
+    if (parse_rdna_q80_wmma_min_cols_override(min_cols_env) > 0) return true;
+    if (pad_env != nullptr && pad_env[0] == '1' && pad_env[1] == '\0') return true;
+    return base_rdna_enabled;
+}
 
 }  // namespace strata::kernels

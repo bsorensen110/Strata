@@ -75,6 +75,10 @@
 #include "strata/prefill/moe_ws.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/prefill/moe_iu8_pack.hpp"
+#include "strata/prefill/moe_iu8_gfx.hpp"
+#endif
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
@@ -779,6 +783,9 @@ int64_t g_ring_small_max = 0;
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
 inline bool fused_ring() {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (strata::prefill::iu8::usable()) return false;
+#endif
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
@@ -1619,6 +1626,10 @@ struct Prefill::Impl {
     std::vector<SubRange> sub;
     int64_t group_cap = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    std::vector<iu8::Layer> iu8_layers;
+    iu8::Workspace iu8_scratch;
+#endif
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
@@ -2510,6 +2521,34 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (m.iu8_layers.empty() && src && iu8::usable()) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        m.iu8_layers.resize((size_t) g.n_layers);
+        int armed_layers = 0;
+        double worst_rel_err = 0.0;
+        for (int l = stage_lb_; lay.native && l < stage_le_; ++l) {
+            const auto& f = lay.fmt[(size_t) l];
+            std::string why;
+            if (!iu8::load_layer(f.gu_type, f.d_type, (int) N, kFF, (int) g.n_expert,
+                                (size_t) f.bytes, (size_t) f.up_off, (size_t) f.down_off,
+                                [&](int e) { return src->blob(l, e); }, m.iu8_layers[(size_t) l], why))
+                std::fprintf(stderr, "HIP MoE IU8 layer %d refused: %s; keeping incumbent\n", l, why.c_str());
+            else if (iu8::relax_requested()) {
+                const auto& packed = m.iu8_layers[(size_t) l];
+                std::fprintf(stderr, "HIP MoE IU8 layer %d: all %lld experts relaxed-W6 (worst block rel err %.3g)\n",
+                             l, (long long) packed.experts.size(), packed.max_rel_err);
+                if (!packed.experts.empty()) ++armed_layers;
+                worst_rel_err = std::fmax(worst_rel_err, packed.max_rel_err);
+            } else
+                std::fprintf(stderr, "HIP MoE IU8 layer %d: all %lld experts symmetric-exact\n",
+                             l, (long long) g.n_expert);
+        }
+        if (iu8::relax_requested())
+            std::fprintf(stderr, "HIP MoE IU8: %d/%lld layers armed via relaxed W6 repack; worst rel err %.3g\n",
+                         armed_layers, (long long) (stage_le_ - stage_lb_), worst_rel_err);
+    }
+#endif
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
     for (int b = 0; next_ != nullptr && b < 2; ++b)
@@ -5841,10 +5880,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (!had_gu || m.Xr != nullptr);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && ((!had_gu && !had_d) || fold_ok) &&
                                            fused::native_supported(mmq_gt, mmq_dt);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    const bool iu8_candidate = no_peer && !m.fused_bufs && m.group_cap == 0 &&
+                        lay.native && !lay.fmt[(size_t) l].tail_off && !had_gu && !had_d && kFF % 128 == 0 &&
+                        (size_t) l < m.iu8_layers.size() &&
+                        m.iu8_layers[(size_t) l].experts.size() == (size_t) m.g->n_expert &&
+                        iu8::admitted((int) T, (int) N, m.cs);
+#endif
 #if defined(STRATA_PF_OWN_ONLY)
-                    const bool fused_l = ((use_mmq || fused_only) && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
+                    const bool fused_l = (((use_mmq || fused_only) && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                        && !iu8_candidate
+#endif
+                        ;
 #else
-                    const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
+                    const bool fused_l = ((use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                        && !iu8_candidate
+#endif
+                        ;
 #endif
                     bool dm16_used = false;   // STRATA_PF_DM16: this layer's down rows are FP16 (fused::dm_f16_used() after the experts)
                     bool fz_staged_l = false;   // P4-SMALL: this staged chunk's groups ran on the fused kernels (GU / H hold their tables and int8 rows)
@@ -6549,7 +6603,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool wmma_l = use_mmq && pf_wmma() && !fused_l &&
                                             (on_peer.empty() || (m.pp && m.pp->p2p && m.pp->compact && !had_gu && !had_d)) &&
                                             lay.native && (mmq_dt == 42 || mmq_dt == 20) && !lay.fmt[(size_t) l].tail_off &&
-                                            strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
+                                            strata::kernels::iq_row_bytes(mmq_gt, N) > 0
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                                            && !iu8_candidate
+#endif
+                                            ;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                        const bool iu8_l = !wmma_l && !fused_l && !m.fused_bufs &&
+                            m.group_cap == 0 && rows_local == T * K && order_peer.empty() && ws::mode() == 0 &&
+                            lay.native && !lay.fmt[(size_t) l].tail_off && !had_gu && !had_d &&
+                            (size_t) l < m.iu8_layers.size() &&
+                            m.iu8_layers[(size_t) l].experts.size() == (size_t) m.g->n_expert &&
+                            iu8::admitted((int) T, (int) N, m.cs) && kFF % 128 == 0;
+#endif
                         if (use_mmq && mmq_plan().wmma_only[(size_t) l] && !wmma_l) {
                             err = "prefill: an IQ1_M layer in the MMQ grouping needs the WMMA tiles, which this chunk cannot take";
                             return false;
@@ -6567,6 +6633,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
                         const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                                               !iu8_l &&
+#endif
                                                on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
@@ -6594,6 +6663,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                     ? (!m.pp || (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr))
                                                     : (m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr);
                         if (lay.native && strata::kernels::i8_order_allows(fused_l, fz_staged) && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) && i8_peer_ok &&
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                            !iu8_l &&
+#endif
                             m.group_cap == 0 && (!m.fused_bufs || !stream_all) && !lay.fmt[(size_t) l].tail_off && ws::mode() == 0 &&
                             !(m.cache && mmq_plan().direct[(size_t) l]) && i8_group_env && (!order.empty() || !order_peer.empty()) &&
                             (!strata::kernels::native_expert_i8_floor_gated() || strata::kernels::i8_chunk_default_allows(-1, true, true, (int64_t) T, stream_all_min())) &&   // the P100 class rule: from the stream floor up the unset default is the FP16 path (i8_expert_rule.hpp)
@@ -6697,7 +6769,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             else
                                 strata::kernels::native_expert_i8_quantize(m.mixed, T, N, m.fr_xq, m.cs);   // the kernels' own image (FP32 scales), 36 bytes per block as q8_1
                         }
-                        if (use_mmq || fz_staged) {   // (fz_staged without use_mmq: a fused-only layer with the entry on (staged_fo_on(), staged_fo_rule.hpp); the block builds the group bounds)
+                        if (use_mmq || fz_staged
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                            || iu8_l
+#endif
+                        ) {   // (fz_staged without use_mmq: a fused-only layer with the entry on (staged_fo_on(), staged_fo_rule.hpp); the block builds the group bounds)
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed` (APR:
                             // from its rotated copy `Xr`): each token quantized once and written to its K rows
                             // (slot_dev, the inverse of src_dev).
@@ -6710,6 +6786,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                                     xsrc = m.Xr;
                                 }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                                if (iu8_l) {
+                                    m.iu8_scratch.reserve((int) N, kFF, (int) (T * K));
+                                    iu8::quantize_scatter(xsrc, m.slot_dev, m.iu8_scratch.gate, (int) N, (int) N,
+                                                          (int) T, (int) K, m.cs);
+                                } else
+#endif
                                 if (fz_staged) {
                                     // (P4-SMALL: Xq already holds the per-token int8 rows, above)
                                 } else if (i8_l) {
@@ -6752,14 +6835,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     return false;
                                 }
                             }
-                            if (grp_mapped) {
-                                int32_t* bh = m.grp_host + 3 * m.grp_tk;
-                                std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
-                                copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
-                            } else {
-                                if (m.up_ring.h2d(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * 4, m.cs) != cudaSuccess) {   // #1996
-                                    err = "prefill: the group bounds' upload failed";
-                                    return false;
+                            if (use_mmq || fz_staged) {
+                                if (grp_mapped) {
+                                    int32_t* bh = m.grp_host + 3 * m.grp_tk;
+                                    std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
+                                    copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
+                                } else {
+                                    if (m.up_ring.h2d(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * 4, m.cs) != cudaSuccess) {   // #1996
+                                        err = "prefill: the group bounds' upload failed";
+                                        return false;
+                                    }
                                 }
                             }
                             // STRATA_MMQ_WS=1 (moe_ws.hpp, GP100): a layer whose routed experts are ALL resident, on this
@@ -7464,6 +7549,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 g8.reset();
                                 return true;
                             }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                            if (iu8_l) {
+                                if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                const size_t q = j % MMQ_GROUP;
+                                if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+                                const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
+                                const int ngx = (int) (q + 1);
+                                const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
+                                iu8::Product gu8, dn8;
+                                gu8.tokens = dn8.tokens = (int) T;
+                                if (!detail::mmq_iu8_tile_ranges(m.bounds_host.data() + j0, ngx, gu8) ||
+                                    !detail::mmq_iu8_tile_ranges(m.bounds_host.data() + n + 1 + g * (MMQ_GROUP + 1),
+                                                                 ngx, dn8)) {
+                                    err = "prefill: HIP IU8 sorted tile table is invalid";
+                                    return false;
+                                }
+                                for (int e = 0; e < ngx; ++e) {
+                                    const auto& expert = m.iu8_layers[(size_t) l].experts[(size_t) order[j0 + e]];
+                                    gu8.weights[e] = iu8::view(expert.gu);
+                                    dn8.weights[e] = iu8::view(expert.down);
+                                }
+                                pt.mark(kPfGemmGU, cs);
+                                gu8.total_rows = (int) (T * K); gu8.x = m.iu8_scratch.gate;
+                                gu8.dst = m.GU; gu8.ld = kFF2;
+                                iu8::run(gu8, m.cs);
+                                iu8::swiglu_quantize(m.GU + r0 * kFF2, m.H ? m.H + r0 * kFF : nullptr,
+                                                     m.iu8_scratch.down, kFF, (int) nr, m.cs);
+                                pt.mark(kPfGemmD, cs);
+                                dn8.total_rows = (int) nr; dn8.x = m.iu8_scratch.down;
+                                dn8.dst = m.Dm + r0 * N; dn8.ld = N;
+                                iu8::run(dn8, m.cs);
+                                return true;
+                            }
+#endif
                             if (use_mmq) {
                                 // gather the expert into its group slot (GGUF blocks, unchanged or converted)
                                 const size_t q = j % MMQ_GROUP;
