@@ -3824,7 +3824,7 @@ void RouterLookahead::run() {
         layer = layer0 + dj;
         if (dj > 0 && !stats_on_ && fs == nullptr && src_ != nullptr && host_res != nullptr) {
             bool any_cold = false;
-            const int32_t* hr = host_res + (size_t) (layer * n_expert_);
+            const int32_t* hr = host_res + (size_t) ((layer - layer0) * n_expert_);
             for (int64_t e = 0; e < n_expert_; ++e) {
                 if (hr[e] < 0 && !src_->has_resident_blob(layer, e)) { any_cold = true; break; }
             }
