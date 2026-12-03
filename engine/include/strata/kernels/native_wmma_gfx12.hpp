@@ -63,6 +63,13 @@ STRATA_Q6K_HD int q6k_unpack_word_i8(uint32_t ql4, uint32_t qh4, int ql_shift, i
     return q6k_sub32_bytes(u);
 }
 
+/// Unpack 4 consecutive Q5_K elements into packed non-negative signed int8_t ([0..31]) inside an int32_t word.
+STRATA_Q6K_HD int q5k_unpack_word_i8(uint32_t qs4, uint32_t qh4, int ql_shift, int qh_shift) noexcept {
+    const uint32_t low = (qs4 >> ql_shift) & 0x0F0F0F0Fu;
+    const uint32_t hi  = ((qh4 >> qh_shift) << 4) & 0x10101010u;
+    return static_cast<int>(low | hi);
+}
+
 #undef STRATA_Q6K_HD
 
 /// Minimum contiguous row size in bytes for grouped WMMA i8 expert projections.
@@ -72,6 +79,7 @@ inline std::size_t verify_wmma_moe_min_row_bytes(int ggml_type, int64_t k_dim) n
         case 7:  return (k_dim % 32 == 0) ? (static_cast<std::size_t>(k_dim / 32) * 24u) : 0u;    // Q5_1
         case 8:  return (k_dim % 32 == 0) ? (static_cast<std::size_t>(k_dim / 32) * 34u) : 0u;    // Q8_0
         case 12: return (k_dim % 256 == 0) ? (static_cast<std::size_t>(k_dim / 256) * 144u) : 0u; // Q4_K
+        case 13: return (k_dim % 256 == 0) ? (static_cast<std::size_t>(k_dim / 256) * 176u) : 0u; // Q5_K
         case 14: return (k_dim % 256 == 0) ? (static_cast<std::size_t>(k_dim / 256) * 210u) : 0u; // Q6_K
         default: return 0u;
     }
@@ -104,7 +112,7 @@ inline bool verify_wmma_moe_layout_eligible(
     if (cap_groups <= 0 || cap_entries < 8) return false;
     if (L.n_embd <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     if (L.gu_nib || L.had_block != 0 || L.tail_off != 0 || L.d_signs != nullptr) return false;
-    if (L.gu_type != 8 && L.gu_type != 14) return false;
+    if (L.gu_type != 8 && L.gu_type != 13 && L.gu_type != 14) return false;
     if (L.d_type != 7 && L.d_type != 8 && L.d_type != 12) return false;
 
     const std::size_t min_gu_row = verify_wmma_moe_min_row_bytes(L.gu_type, L.n_embd);

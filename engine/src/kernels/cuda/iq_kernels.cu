@@ -7451,7 +7451,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     constexpr bool hip_wmma_gu_done = false;
 #endif
-    if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
+    // Route VERIFY_WMMA_MOE-eligible layouts (e.g. Q5_K gu_type=13 when HIP_GROUPED_WMMA_I8=0)
+    // past SIMT v2k to native_wmma_expert_grouped, while keeping mid-pipeline hip_wmma_gu_done intact.
+    const bool skip_v2k_for_verify_wmma =
+        !hip_wmma_gu_done && g_exp_phase == 0 && verify_wmma_moe_on() && native_wmma_gfx12_available() &&
+        strata::kernels::verify_wmma_moe_layout_eligible(
+            L, cap_groups, cap_entries, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, x_q8_1, scratch, out);
+    if (!skip_v2k_for_verify_wmma && v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         static const bool fused_gu = [] { const char* v = std::getenv("STRATA_V2K_FUSED_GU"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
@@ -7468,6 +7474,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
             const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
             launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
+        else if (hip_wmma_gu_done && verify_wmma_moe_on()) {
+            // Preserve WMMA gu output in hq if paired down failed mid-pipeline.
+            const dim3 gd((unsigned) (L.n_embd / (8 * 4)), (unsigned) cap_groups);
+            if (L.d_type == 7) {
+                if (ts) s27_down_kernel<7, true, 4, true><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else    s27_down_kernel<7, true, 4, false><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else {
+                if (ts) s27_down_kernel<8, true, 4, true><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else    s27_down_kernel<8, true, 4, false><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
         }
         else if (fused_gu) {
             // s27_swiglu_q8_1_warp and s26_swiglu_q8_1_kernel share #pragma clang fp contract(off) and identical arithmetic for bit parity.
@@ -7502,7 +7519,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     if (!hip_wmma_gu_done && verify_wmma_moe_on() && native_wmma_gfx12_available() && !nib_layout(L) &&
-        (L.gu_type == 8 || L.gu_type == 14) &&
+        (L.gu_type == 8 || L.gu_type == 13 || L.gu_type == 14) &&
         native_wmma_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                    cap_groups, cap_entries, x_q8_1, scratch, out, stream)) {
         return;

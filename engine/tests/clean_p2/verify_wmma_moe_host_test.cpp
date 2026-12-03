@@ -1,8 +1,8 @@
 // tests/clean_p2/verify_wmma_moe_host_test.cpp - CPU-only oracle & precondition tests for VERIFY_WMMA_MOE.
 // Covers:
 //   1. Exact SWAR bytewise (q6 - 32) mapping [-32..31] across q6 in [0..63] without cross-byte carry.
-//   2. Q6_K (210-byte / 256-elem) pack/unpack round-trip + per-16 signed int8_t scale decode vs scalar oracle.
-//   3. Host emulation of gfx12 Wave32 INT8 WMMA stage & DP4A stage on synthetic multi-block Q6_K x Q8_1 rows.
+//   2. Q6_K (210-byte / 256-elem) & Q5_K (176-byte / 256-elem) pack/unpack round-trip vs scalar oracle.
+//   3. Host emulation of gfx12 Wave32 INT8 WMMA stage & DP4A stage on synthetic multi-block Q6_K & Q5_K x Q8_1 rows.
 //   4. Pure-host gate/layout/scratch precondition validation (`verify_wmma_moe_layout_eligible`).
 // No HIP/CUDA runtime libraries or GPU device access.
 
@@ -27,6 +27,15 @@ struct HostQ6KBlock {
     uint16_t d;
 };
 static_assert(sizeof(HostQ6KBlock) == 210, "Q6_K block must be 210 bytes");
+
+struct HostQ5KBlock {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+static_assert(sizeof(HostQ5KBlock) == 176, "Q5_K block must be 176 bytes");
 
 struct HostQ81Block {
     uint16_t d;
@@ -409,6 +418,248 @@ bool test_q6k_wmma_and_dp4a_stage_oracle() {
     return check_rel("q6k_wmma_emulated", wmma_out) && check_rel("q6k_dp4a_emulated", dp4a_out);
 }
 
+void pack_q4k_scale_min_host(int j, uint8_t sc, uint8_t m, uint8_t scales[12]) noexcept {
+    if (j < 4) {
+        scales[j] = static_cast<uint8_t>(sc & 63u);
+        scales[j + 4] = static_cast<uint8_t>(m & 63u);
+    } else {
+        scales[j + 4] = static_cast<uint8_t>((sc & 0x0Fu) | ((m & 0x0Fu) << 4));
+        scales[j - 4] |= static_cast<uint8_t>((sc >> 4) << 6);
+        scales[j] |= static_cast<uint8_t>((m >> 4) << 6);
+    }
+}
+
+void q4k_scale_min_host(const uint8_t scales[12], int qb, uint32_t& sc, uint32_t& m) noexcept {
+    if (qb < 4) {
+        sc = scales[qb] & 63u;
+        m = scales[qb + 4] & 63u;
+    } else {
+        sc = (scales[qb + 4] & 0x0Fu) | ((scales[qb - 4] >> 6) << 4);
+        m = (scales[qb + 4] >> 4) | ((scales[qb] >> 6) << 4);
+    }
+}
+
+bool test_q5k_swar_and_stage_oracle() {
+    // 1. Verify q5k_unpack_word_i8 across ql_shift in {0, 4}, qh_shift in 0..7, and neighboring noise bits.
+    std::mt19937 rng(0xBEEF1357u);
+    for (int qb = 0; qb < 8; ++qb) {
+        const int ql_shift = (qb & 1) * 4;
+        for (int trial = 0; trial < 200; ++trial) {
+            uint8_t vals[4]{};
+            uint32_t qs4 = static_cast<uint32_t>(rng()) & ~(0x0F0F0F0Fu << ql_shift);
+            uint32_t qh4 = static_cast<uint32_t>(rng()) & ~(0x01010101u << qb);
+            for (int k = 0; k < 4; ++k) {
+                vals[k] = static_cast<uint8_t>(rng() % 32u);
+                qs4 |= static_cast<uint32_t>(vals[k] & 0x0Fu) << (8 * k + ql_shift);
+                qh4 |= static_cast<uint32_t>((vals[k] >> 4) & 0x01u) << (8 * k + qb);
+            }
+            const uint32_t got = static_cast<uint32_t>(q5k_unpack_word_i8(qs4, qh4, ql_shift, qb));
+            for (int k = 0; k < 4; ++k) {
+                const int8_t gs = static_cast<int8_t>((got >> (8 * k)) & 0xFFu);
+                if (gs != static_cast<int8_t>(vals[k])) {
+                    std::fprintf(stderr, "q5k_unpack_word_i8 mismatch qb=%d k=%d: got=%d want=%u\n",
+                                 qb, k, int(gs), vals[k]);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. Multi-block Q5_K x Q8_1 (kIn=512, kOut=16, kCols=16): scalar ref vs emulated WMMA & DP4A stages.
+    constexpr int kIn = 512;
+    constexpr int kOut = 16;
+    constexpr int kCols = 16;
+    constexpr int kSuper = kIn / 256;
+    constexpr int kXBlks = kIn / 32;
+
+    std::uniform_int_distribution<int> qdist(0, 31);
+    std::uniform_int_distribution<int> sdist(4, 52);
+    std::uniform_real_distribution<float> ddist(1e-4f, 4e-3f);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+
+    std::vector<HostQ5KBlock> w(static_cast<std::size_t>(kOut) * kSuper);
+    for (auto& blk : w) {
+        const float d = ddist(rng);
+        blk.d = f16_from_f32(d);
+        blk.dmin = f16_from_f32(0.45f * d);
+        std::memset(blk.scales, 0, sizeof(blk.scales));
+        for (int qb = 0; qb < 8; ++qb) {
+            pack_q4k_scale_min_host(qb, static_cast<uint8_t>(sdist(rng)), static_cast<uint8_t>(sdist(rng)), blk.scales);
+        }
+        std::memset(blk.qh, 0, sizeof(blk.qh));
+        std::memset(blk.qs, 0, sizeof(blk.qs));
+        for (int qb = 0; qb < 8; ++qb) {
+            const int il = qb >> 1;
+            const int shift = (qb & 1) * 4;
+            for (int r = 0; r < 32; ++r) {
+                const int q5 = qdist(rng);
+                blk.qs[32 * il + r] |= static_cast<uint8_t>((q5 & 0x0F) << shift);
+                blk.qh[r] |= static_cast<uint8_t>(((q5 >> 4) & 1) << qb);
+            }
+        }
+    }
+
+    std::vector<float> x_f(static_cast<std::size_t>(kCols) * kIn);
+    for (float& v : x_f) v = xdist(rng);
+    std::vector<HostQ81Block> x_q8;
+    quantize_host_q8_1(x_f.data(), kIn, kCols, x_q8);
+
+    std::vector<double> ref(static_cast<std::size_t>(kCols) * kOut, 0.0);
+    for (int r = 0; r < kOut; ++r) {
+        for (int kbx = 0; kbx < kSuper; ++kbx) {
+            const HostQ5KBlock& wb = w[static_cast<std::size_t>(r) * kSuper + kbx];
+            const double d = static_cast<double>(f32_from_f16(wb.d));
+            const double dmin = static_cast<double>(f32_from_f16(wb.dmin));
+            for (int qb = 0; qb < 8; ++qb) {
+                uint32_t sc = 0, m = 0;
+                q4k_scale_min_host(wb.scales, qb, sc, m);
+                const double d_sc = d * static_cast<double>(sc);
+                const double m_sc = dmin * static_cast<double>(m);
+                const int il = qb >> 1;
+                const int shift = (qb & 1) * 4;
+                for (int c = 0; c < kCols; ++c) {
+                    const HostQ81Block& xb = x_q8[static_cast<std::size_t>(c) * kXBlks + kbx * 8 + qb];
+                    const double dx = static_cast<double>(f32_from_f16(xb.d));
+                    double s = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        const int q5 = ((wb.qs[32 * il + k] >> shift) & 0x0F) | (((wb.qh[k] >> qb) & 1) << 4);
+                        s += (d_sc * static_cast<double>(q5) - m_sc) * dx * static_cast<double>(xb.qs[k]);
+                    }
+                    ref[static_cast<std::size_t>(c) * kOut + r] += s;
+                }
+            }
+        }
+    }
+
+    auto sumu_q8 = [](const HostQ81Block& xb) -> int {
+        int s = 0;
+        for (int k = 0; k < 32; ++k) s += xb.qs[k];
+        return s;
+    };
+
+    // Emulate wmma_stage_step<13>
+    std::vector<float> wmma_out(static_cast<std::size_t>(kCols) * kOut, 0.0f);
+    for (int kbx = 0; kbx < kSuper; ++kbx) {
+        float sumf_d[16][16]{};
+        float sumf_m[16][16]{};
+        for (int il = 0; il < 4; ++il) {
+            for (int p = 0; p < 2; ++p) {
+                const int qb = 2 * il + p;
+                const int shift = p * 4;
+                int8_t a0_lane[32][8]{}, b0_lane[32][8]{}, a1_lane[32][8]{}, b1_lane[32][8]{};
+                int32_t ci[32][8]{};
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int l16 = lane & 15;
+                    const int hi = lane >> 4;
+                    const HostQ5KBlock& wb = w[static_cast<std::size_t>(l16) * kSuper + kbx];
+                    const uint32_t w0 = static_cast<uint32_t>(q5k_unpack_word_i8(
+                        load_le32_u16(wb.qs + 32 * il + 4 * (2 * hi + 0)),
+                        load_le32_u16(wb.qh + 4 * (2 * hi + 0)), shift, qb));
+                    const uint32_t w1 = static_cast<uint32_t>(q5k_unpack_word_i8(
+                        load_le32_u16(wb.qs + 32 * il + 4 * (2 * hi + 1)),
+                        load_le32_u16(wb.qh + 4 * (2 * hi + 1)), shift, qb));
+                    const uint32_t w2 = static_cast<uint32_t>(q5k_unpack_word_i8(
+                        load_le32_u16(wb.qs + 32 * il + 4 * (4 + 2 * hi + 0)),
+                        load_le32_u16(wb.qh + 4 * (4 + 2 * hi + 0)), shift, qb));
+                    const uint32_t w3 = static_cast<uint32_t>(q5k_unpack_word_i8(
+                        load_le32_u16(wb.qs + 32 * il + 4 * (4 + 2 * hi + 1)),
+                        load_le32_u16(wb.qh + 4 * (4 + 2 * hi + 1)), shift, qb));
+                    const HostQ81Block& xb = x_q8[static_cast<std::size_t>(l16) * kXBlks + kbx * 8 + qb];
+                    for (int j = 0; j < 4; ++j) {
+                        a0_lane[lane][j] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu);
+                        a0_lane[lane][4 + j] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu);
+                        b0_lane[lane][j] = xb.qs[8 * hi + j];
+                        b0_lane[lane][4 + j] = xb.qs[8 * hi + 4 + j];
+                        a1_lane[lane][j] = static_cast<int8_t>((w2 >> (8 * j)) & 0xFFu);
+                        a1_lane[lane][4 + j] = static_cast<int8_t>((w3 >> (8 * j)) & 0xFFu);
+                        b1_lane[lane][j] = xb.qs[16 + 8 * hi + j];
+                        b1_lane[lane][4 + j] = xb.qs[16 + 8 * hi + 4 + j];
+                    }
+                }
+                int32_t d0[32][8]{}, d1[32][8]{};
+                emulate_16x16x16_i8_host(a0_lane, b0_lane, d0);
+                emulate_16x16x16_i8_host(a1_lane, b1_lane, d1);
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int l16 = lane & 15;
+                    const int hi = lane >> 4;
+                    const HostQ81Block& xb = x_q8[static_cast<std::size_t>(l16) * kXBlks + kbx * 8 + qb];
+                    const float dx = f32_from_f16(xb.d);
+                    const int sumu = sumu_q8(xb);
+                    for (int i = 0; i < 8; ++i) {
+                        const int r = 8 * hi + i;
+                        const HostQ5KBlock& wb = w[static_cast<std::size_t>(r) * kSuper + kbx];
+                        uint32_t sc = 0, m = 0;
+                        q4k_scale_min_host(wb.scales, qb, sc, m);
+                        ci[lane][i] = d0[lane][i] + d1[lane][i];
+                        sumf_d[r][l16] = std::fmaf(dx, static_cast<float>(ci[lane][i] * static_cast<int>(sc)), sumf_d[r][l16]);
+                        sumf_m[r][l16] = std::fmaf(dx, static_cast<float>(sumu * static_cast<int>(m)), sumf_m[r][l16]);
+                    }
+                }
+            }
+        }
+        for (int r = 0; r < kOut; ++r) {
+            const HostQ5KBlock& wb = w[static_cast<std::size_t>(r) * kSuper + kbx];
+            const float dw = f32_from_f16(wb.d);
+            const float mw = f32_from_f16(wb.dmin);
+            for (int c = 0; c < kCols; ++c) {
+                wmma_out[static_cast<std::size_t>(c) * kOut + r] =
+                    std::fmaf(dw, sumf_d[r][c], std::fmaf(-mw, sumf_m[r][c], wmma_out[static_cast<std::size_t>(c) * kOut + r]));
+            }
+        }
+    }
+
+    // Emulate dp4a_stage_step<13>
+    std::vector<float> dp4a_out(static_cast<std::size_t>(kCols) * kOut, 0.0f);
+    for (int r = 0; r < kOut; ++r) {
+        for (int kbx = 0; kbx < kSuper; ++kbx) {
+            const HostQ5KBlock& wb = w[static_cast<std::size_t>(r) * kSuper + kbx];
+            const float d = f32_from_f16(wb.d);
+            const float dmin = f32_from_f16(wb.dmin);
+            for (int qb = 0; qb < 8; ++qb) {
+                uint32_t sc = 0, m = 0;
+                q4k_scale_min_host(wb.scales, qb, sc, m);
+                const float d_sc = d * static_cast<float>(sc);
+                const float m_sc = dmin * static_cast<float>(m);
+                const int shift = (qb & 1) * 4;
+                const uint8_t* qs = wb.qs + (qb >> 1) * 32;
+                for (int c = 0; c < kCols; ++c) {
+                    const HostQ81Block& xb = x_q8[static_cast<std::size_t>(c) * kXBlks + kbx * 8 + qb];
+                    const float dx = f32_from_f16(xb.d);
+                    const int sumu = sumu_q8(xb);
+                    int sumi = 0;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t wq = static_cast<uint32_t>(
+                            q5k_unpack_word_i8(load_le32_u16(qs + 4 * j), load_le32_u16(wb.qh + 4 * j), shift, qb));
+                        for (int b = 0; b < 4; ++b) {
+                            const int8_t wi = static_cast<int8_t>((wq >> (8 * b)) & 0xFFu);
+                            sumi += static_cast<int>(wi) * static_cast<int>(xb.qs[4 * j + b]);
+                        }
+                    }
+                    dp4a_out[static_cast<std::size_t>(c) * kOut + r] = std::fmaf(
+                        dx, std::fmaf(d_sc, static_cast<float>(sumi), -m_sc * static_cast<float>(sumu)),
+                        dp4a_out[static_cast<std::size_t>(c) * kOut + r]);
+                }
+            }
+        }
+    }
+
+    double err_w2 = 0.0, err_d2 = 0.0, ref2 = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double ew = static_cast<double>(wmma_out[i]) - ref[i];
+        const double ed = static_cast<double>(dp4a_out[i]) - ref[i];
+        err_w2 += ew * ew;
+        err_d2 += ed * ed;
+        ref2 += ref[i] * ref[i];
+    }
+    const double rel_w = std::sqrt(err_w2) / (std::sqrt(ref2) + 1e-30);
+    const double rel_d = std::sqrt(err_d2) / (std::sqrt(ref2) + 1e-30);
+    if (!std::isfinite(rel_w) || !std::isfinite(rel_d) || rel_w > 1e-5 || rel_d > 1e-5) {
+        std::fprintf(stderr, "Q5_K stage oracle failed: rel_wmma=%.3e rel_dp4a=%.3e\n", rel_w, rel_d);
+        return false;
+    }
+    return true;
+}
+
 bool test_host_preconditions() {
     auto make_layout = [](int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
         NativeExpertLayout L{};
@@ -427,12 +678,15 @@ bool test_host_preconditions() {
     int dummy = 1;
     void* p = &dummy;
 
-    // Valid matrix: gu in {8, 14} x d in {7, 8, 12} with matching K alignments.
+    // Valid matrix: gu in {8, 13, 14} x d in {7, 8, 12} with matching K alignments.
     struct Case { int gu; int d; int64_t embd; int64_t ff; int64_t cap; };
     const Case valid_cases[] = {
         {8, 7, 2560, 640, 8},
         {8, 8, 2560, 640, 16},
         {8, 12, 2048, 512, 8},
+        {13, 7, 2560, 640, 16},
+        {13, 8, 2560, 640, 8},
+        {13, 12, 2048, 512, 16},
         {14, 7, 2560, 640, 16},
         {14, 8, 2560, 640, 8},
         {14, 12, 2048, 512, 16},
@@ -450,8 +704,11 @@ bool test_host_preconditions() {
     if (verify_wmma_moe_layout_eligible(base, 2, 7, p, p, p, p, p, p, p, p)) return false;
     if (verify_wmma_moe_layout_eligible(base, 0, 8, p, p, p, p, p, p, p, p)) return false;
     if (verify_wmma_moe_layout_eligible(make_layout(12, 8, 2560, 640), 2, 8, p, p, p, p, p, p, p, p)) return false;
+    if (verify_wmma_moe_layout_eligible(make_layout(13, 13, 2048, 512), 2, 8, p, p, p, p, p, p, p, p)) return false;
+    if (verify_wmma_moe_layout_eligible(make_layout(13, 14, 2048, 512), 2, 8, p, p, p, p, p, p, p, p)) return false;
     if (verify_wmma_moe_layout_eligible(make_layout(14, 14, 2048, 512), 2, 8, p, p, p, p, p, p, p, p)) return false;
     if (verify_wmma_moe_layout_eligible(make_layout(8, 12, 2560, 640), 2, 8, p, p, p, p, p, p, p, p)) return false;  // n_ff 640 % 256 != 0
+    if (verify_wmma_moe_layout_eligible(make_layout(13, 8, 288, 640), 2, 8, p, p, p, p, p, p, p, p)) return false;   // n_embd 288 % 256 != 0
     if (verify_wmma_moe_layout_eligible(make_layout(14, 8, 288, 640), 2, 8, p, p, p, p, p, p, p, p)) return false;   // n_embd 288 % 256 != 0
 
     { NativeExpertLayout x = base; x.gu_nib = true; if (verify_wmma_moe_layout_eligible(x, 1, 8, p, p, p, p, p, p, p, p)) return false; }
@@ -497,10 +754,14 @@ int main() {
         std::fprintf(stderr, "FAILED: test_q6k_wmma_and_dp4a_stage_oracle\n");
         return 1;
     }
+    if (!test_q5k_swar_and_stage_oracle()) {
+        std::fprintf(stderr, "FAILED: test_q5k_swar_and_stage_oracle\n");
+        return 1;
+    }
     if (!test_host_preconditions()) {
         std::fprintf(stderr, "FAILED: test_host_preconditions\n");
         return 1;
     }
-    std::printf("verify_wmma_moe_host_test: PASSED (SWAR q6-32 oracle, Q6_K round-trip, WMMA/DP4A emulation, preconditions)\n");
+    std::printf("verify_wmma_moe_host_test: PASSED (SWAR q6-32 & q5k oracle, Q6_K/Q5_K WMMA/DP4A emulation, preconditions)\n");
     return 0;
 }

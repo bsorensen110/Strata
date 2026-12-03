@@ -3,7 +3,9 @@
 //
 // Compares end-to-end `native_expert_grouped(...)` with STRATA_VERIFY_WMMA_MOE=1 (candidate)
 // against an isolated subprocess running with STRATA_VERIFY_WMMA_MOE=0 (generic path) and a
-// CPU scalar oracle across Q8_0 (8) and Q6_K (14) gate/up with Q5_1 (7), Q8_0 (8), Q4_K (12) down.
+// CPU scalar oracle across Q8_0 (8), Q5_K (13), and Q6_K (14) gate/up with Q5_1 (7), Q8_0 (8), Q4_K (12) down.
+// Also verifies the live v2k gate (STRATA_HIP_GROUPED_WMMA_I8=1 with VERIFY_WMMA_MOE=0 vs 1) on Q5_K (13),
+// including mid-pipeline q36geo down=13 fallback preserving hip_wmma_gu_done.
 // Exercises cap_entries in {7, 8, 16, 24}, nt tile boundaries {7, 8, 15, 16}, non-zero grp_start[0],
 // empty/unused groups, sentinel preservation, negative precondition fallback, and rel <= 2.4e-5
 // with s2_expert_grouped-style differing float/byte reporting.
@@ -48,6 +50,13 @@ struct SynQ4_K {
     uint8_t scales[12];
     uint8_t qs[128];
 };
+struct SynQ5_K {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
 struct SynQ6_K {
     uint8_t ql[128];
     uint8_t qh[64];
@@ -57,6 +66,7 @@ struct SynQ6_K {
 static_assert(sizeof(SynQ5_1) == 24);
 static_assert(sizeof(SynQ8_0) == 34);
 static_assert(sizeof(SynQ4_K) == 144);
+static_assert(sizeof(SynQ5_K) == 176);
 static_assert(sizeof(SynQ6_K) == 210);
 
 void ck(cudaError_t e, const char* what) {
@@ -170,6 +180,35 @@ void fill_q4_k_rows(uint8_t* dst, int64_t n_rows, int64_t k_dim, float scale_hi,
     }
 }
 
+void fill_q5_k_rows(uint8_t* dst, int64_t n_rows, int64_t k_dim, float scale_hi, std::mt19937& rng) {
+    std::uniform_int_distribution<int> qdist(0, 31);
+    std::uniform_int_distribution<int> sdist(4, 24);
+    std::uniform_real_distribution<float> ddist(scale_hi * 0.25f, scale_hi);
+    const int64_t nb = k_dim / 256;
+    auto* blocks = reinterpret_cast<SynQ5_K*>(dst);
+    for (int64_t i = 0; i < n_rows * nb; ++i) {
+        const float d = ddist(rng);
+        blocks[i].d = f16_from_f32(d);
+        blocks[i].dmin = f16_from_f32(0.45f * d);
+        std::memset(blocks[i].scales, 0, sizeof(blocks[i].scales));
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t sc = static_cast<uint8_t>(sdist(rng));
+            pack_q4k_scale_min(j, sc, sc, blocks[i].scales);
+        }
+        std::memset(blocks[i].qh, 0, sizeof(blocks[i].qh));
+        std::memset(blocks[i].qs, 0, sizeof(blocks[i].qs));
+        for (int qb = 0; qb < 8; ++qb) {
+            const int il = qb >> 1;
+            const int shift = (qb & 1) * 4;
+            for (int r = 0; r < 32; ++r) {
+                const int q5 = qdist(rng);
+                blocks[i].qs[32 * il + r] |= static_cast<uint8_t>((q5 & 0x0F) << shift);
+                blocks[i].qh[r] |= static_cast<uint8_t>(((q5 >> 4) & 1) << qb);
+            }
+        }
+    }
+}
+
 void fill_q6_k_rows(uint8_t* dst, int64_t n_rows, int64_t k_dim, float scale_hi, std::mt19937& rng) {
     std::uniform_int_distribution<int> qdist(-32, 31);
     std::uniform_int_distribution<int> sdist(-32, 32);
@@ -200,6 +239,7 @@ void fill_matrix(int type, uint8_t* dst, int64_t n_rows, int64_t k_dim, float sc
         case 7: fill_q5_1_rows(dst, n_rows, k_dim, scale_hi, rng); break;
         case 8: fill_q8_0_rows(dst, n_rows, k_dim, scale_hi, rng); break;
         case 12: fill_q4_k_rows(dst, n_rows, k_dim, scale_hi, rng); break;
+        case 13: fill_q5_k_rows(dst, n_rows, k_dim, scale_hi, rng); break;
         case 14: fill_q6_k_rows(dst, n_rows, k_dim, scale_hi, rng); break;
         default: std::abort();
     }
@@ -246,6 +286,25 @@ double dequant_row_dot(int type, const uint8_t* w_row, int64_t k_dim, const floa
                 for (int l = 0; l < 32; ++l) {
                     const int q4 = (b[blk].qs[32 * il + l] >> shift) & 0x0F;
                     acc += (d_sc * static_cast<double>(q4) - m_sc) * static_cast<double>(x[blk * 256 + j * 32 + l]);
+                }
+            }
+        }
+    } else if (type == 13) {
+        const auto* b = reinterpret_cast<const SynQ5_K*>(w_row);
+        for (int64_t blk = 0; blk < k_dim / 256; ++blk) {
+            const double d = static_cast<double>(f32_from_f16(b[blk].d));
+            const double dmin = static_cast<double>(f32_from_f16(b[blk].dmin));
+            auto sb = [&](int idx) -> uint32_t { return b[blk].scales[idx]; };
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t sc = (j < 4) ? (sb(j) & 63u) : ((sb(j + 4) & 15u) | ((sb(j - 4) >> 6) << 4));
+                const uint32_t m = (j < 4) ? (sb(j + 4) & 63u) : ((sb(j + 4) >> 4) | ((sb(j) >> 6) << 4));
+                const double d_sc = d * static_cast<double>(sc);
+                const double m_sc = dmin * static_cast<double>(m);
+                const int il = j >> 1;
+                const int shift = (j & 1) * 4;
+                for (int l = 0; l < 32; ++l) {
+                    const int q5 = ((b[blk].qs[32 * il + l] >> shift) & 0x0F) | (((b[blk].qh[l] >> j) & 1) << 4);
+                    acc += (d_sc * static_cast<double>(q5) - m_sc) * static_cast<double>(x[blk * 256 + j * 32 + l]);
                 }
             }
         }
@@ -311,6 +370,13 @@ std::vector<ParityCase> build_cases() {
         {"q6k_q8_512x256_cap24_16_7",   0x3001u, 14, 8,  512,  256, 1, 24, 1, 0, {23},      true},
         {"q8_q4k_512x256_cap24_16_8",   0x3002u, 8,  12, 512,  256, 1, 24, 1, 0, {24},      true},
         {"q6k_q8_512x256_cap7_fallback",0x3003u, 14, 8,  512,  256, 1, 7,  1, 0, {7},       false},
+        {"q5k_q8_2560x640_cap8_nt8",    0x4001u, 13, 8,  2560, 640, 1, 8,  1, 0, {8},       true},
+        {"q5k_q51_2560x640_cap8_nt7_1", 0x4002u, 13, 7,  2560, 640, 2, 8,  2, 0, {7, 1},    true},
+        {"q5k_q8_2560x640_cap16_nt15",  0x4003u, 13, 8,  2560, 640, 1, 16, 1, 0, {15},      true},
+        {"q5k_q51_2560x640_cap16_nt16", 0x4004u, 13, 7,  2560, 640, 1, 16, 1, 0, {16},      true},
+        {"q5k_q4k_2048x512_cap16_7_8",  0x4005u, 13, 12, 2048, 512, 3, 16, 2, 1, {7, 8},    true},
+        {"q5k_q8_512x256_cap24_16_7",   0x4006u, 13, 8,  512,  256, 1, 24, 1, 0, {23},      true},
+        {"q5k_q8_512x256_cap7_fallback",0x4007u, 13, 8,  512,  256, 1, 7,  1, 0, {7},       false},
     };
 }
 
@@ -319,7 +385,7 @@ CaseResult run_one_case(const ParityCase& pc, bool compute_cpu_ref, bool also_te
     std::mt19937 rng(pc.seed);
 
     const float gu_scale = (pc.gu_type == 14) ? 0.00025f : 0.0018f;
-    const float d_scale = (pc.d_type == 12) ? 0.0015f : (pc.d_type == 7 ? 0.006f : 0.002f);
+    const float d_scale = (pc.d_type == 12 || pc.d_type == 13) ? 0.0015f : (pc.d_type == 7 ? 0.006f : 0.002f);
 
     const int n_exp = std::max<int>(2, pc.n_groups_active + 1);
     std::vector<uint8_t> h_blobs(static_cast<std::size_t>(n_exp) * L.bytes, 0);
@@ -484,6 +550,7 @@ CaseResult run_one_case(const ParityCase& pc, bool compute_cpu_ref, bool also_te
         { NativeExpertLayout bad = L; bad.gu_nib = true; check_reject("gu_nib=true", bad, pc.cap_groups, pc.cap_entries); }
         { NativeExpertLayout bad = L; bad.had_block = 32; check_reject("had_block=32", bad, pc.cap_groups, pc.cap_entries); }
         { NativeExpertLayout bad = L; bad.tail_off = 128; check_reject("tail_off=128", bad, pc.cap_groups, pc.cap_entries); }
+        { NativeExpertLayout bad = L; bad.d_type = 13; check_reject("d_type=13", bad, pc.cap_groups, pc.cap_entries); }
         { NativeExpertLayout bad = L; bad.d_type = 14; check_reject("d_type=14", bad, pc.cap_groups, pc.cap_entries); }
         { NativeExpertLayout bad = L; bad.gu_type = 12; check_reject("gu_type=12", bad, pc.cap_groups, pc.cap_entries); }
         { NativeExpertLayout bad = L; bad.up_off = 0; check_reject("up_off=0", bad, pc.cap_groups, pc.cap_entries); }
@@ -551,84 +618,144 @@ int run_child_generic(int fd) {
     return 0;
 }
 
+int run_child_v2k_gate(int fd) {
+    const uint8_t avail = native_wmma_gfx12_available() ? 1u : 0u;
+    if (!write_all(fd, &avail, sizeof(avail))) return 2;
+    if (!avail) {
+        ::close(fd);
+        return 77;
+    }
+    const ParityCase layer2{"q5k_q8_2560x640_cap16_nt15", 0x4003u, 13, 8, 2560, 640, 1, 16, 1, 0, {15}, true};
+    const ParityCase q36geo{"q5k_q5k_2048x512_q36_midfall", 0x4102u, 13, 13, 2048, 512, 1, 16, 1, 0, {15}, false};
+    const CaseResult r_l2 = run_one_case(layer2, false, false);
+    const CaseResult r_q36 = run_one_case(q36geo, false, false);
+    auto send_case = [&](const CaseResult& r) -> bool {
+        const uint64_t on = r.out.size();
+        const uint64_t hn = r.hq.size();
+        return write_all(fd, &on, sizeof(on)) &&
+               write_all(fd, r.out.data(), on * sizeof(float)) &&
+               write_all(fd, &hn, sizeof(hn)) &&
+               write_all(fd, r.hq.data(), hn);
+    };
+    if (!send_case(r_l2) || !send_case(r_q36)) return 2;
+    ::close(fd);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--child-generic") == 0) {
         return run_child_generic(std::atoi(argv[2]));
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--child-v2k-gate") == 0) {
+        return run_child_v2k_gate(std::atoi(argv[2]));
+    }
 
-    // Spawn generic reference process BEFORE any HIP/CUDA initialization in the parent.
-    int pipefd[2]{-1, -1};
-    if (::pipe(pipefd) != 0) {
-        std::perror("pipe");
+    auto spawn_child = [&](const char* arg1, const char* env_moe, const char* env_grouped,
+                           int& read_fd, pid_t& out_pid) -> bool {
+        int pipefd[2]{-1, -1};
+        if (::pipe(pipefd) != 0) {
+            std::perror("pipe");
+            return false;
+        }
+        const pid_t p = ::fork();
+        if (p < 0) {
+            std::perror("fork");
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            return false;
+        }
+        if (p == 0) {
+            ::close(pipefd[0]);
+            ::setenv("STRATA_VERIFY_WMMA_MOE", env_moe, 1);
+            ::setenv("STRATA_HIP_GROUPED_WMMA_I8", env_grouped, 1);
+            char fd_buf[32];
+            std::snprintf(fd_buf, sizeof(fd_buf), "%d", pipefd[1]);
+            char self_arg[] = "/proc/self/exe";
+            char a1[32];
+            std::snprintf(a1, sizeof(a1), "%s", arg1);
+            char* c_argv[] = {self_arg, a1, fd_buf, nullptr};
+            ::execv("/proc/self/exe", c_argv);
+            ::execv(argv[0], c_argv);
+            ::_exit(127);
+        }
+        ::close(pipefd[1]);
+        read_fd = pipefd[0];
+        out_pid = p;
+        return true;
+    };
+
+    // Spawn reference subprocesses BEFORE any HIP/CUDA initialization in the parent.
+    int pipefd_gen = -1, fd_v2k_off = -1, fd_v2k_on = -1;
+    pid_t pid = -1, pid_v2k_off = -1, pid_v2k_on = -1;
+    if (!spawn_child("--child-generic", "0", "0", pipefd_gen, pid) ||
+        !spawn_child("--child-v2k-gate", "0", "1", fd_v2k_off, pid_v2k_off) ||
+        !spawn_child("--child-v2k-gate", "1", "1", fd_v2k_on, pid_v2k_on)) {
         return 2;
     }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        std::perror("fork");
-        return 2;
-    }
-    if (pid == 0) {
-        ::close(pipefd[0]);
-        ::setenv("STRATA_VERIFY_WMMA_MOE", "0", 1);
-        ::setenv("STRATA_HIP_GROUPED_WMMA_I8", "0", 1);
-        char fd_buf[32];
-        std::snprintf(fd_buf, sizeof(fd_buf), "%d", pipefd[1]);
-        char arg0[] = "/proc/self/exe";
-        char arg1[] = "--child-generic";
-        char* child_argv[] = {arg0, arg1, fd_buf, nullptr};
-        ::execv("/proc/self/exe", child_argv);
-        ::execv(argv[0], child_argv);
-        ::_exit(127);
-    }
-    ::close(pipefd[1]);
 
     // Configure parent env for candidate path BEFORE touching HIP/CUDA.
     ::setenv("STRATA_VERIFY_WMMA_MOE", "1", 1);
     ::setenv("STRATA_HIP_GROUPED_WMMA_I8", "0", 1);
 
-    uint8_t child_avail = 0u;
-    if (!read_all(pipefd[0], &child_avail, sizeof(child_avail))) {
-        std::fprintf(stderr, "verify_wmma_moe_parity: failed reading availability from generic child\n");
-        ::close(pipefd[0]);
+    uint8_t child_avail = 0u, avail_v2k_off = 0u, avail_v2k_on = 0u;
+    if (!read_all(pipefd_gen, &child_avail, sizeof(child_avail)) ||
+        !read_all(fd_v2k_off, &avail_v2k_off, sizeof(avail_v2k_off)) ||
+        !read_all(fd_v2k_on, &avail_v2k_on, sizeof(avail_v2k_on))) {
+        std::fprintf(stderr, "verify_wmma_moe_parity: failed reading availability from child\n");
+        ::close(pipefd_gen);
+        ::close(fd_v2k_off);
+        ::close(fd_v2k_on);
         int status = 0;
         ::waitpid(pid, &status, 0);
+        ::waitpid(pid_v2k_off, &status, 0);
+        ::waitpid(pid_v2k_on, &status, 0);
         return 2;
     }
 
-    if (!native_wmma_gfx12_available() || !child_avail) {
+    if (!native_wmma_gfx12_available() || !child_avail || !avail_v2k_off || !avail_v2k_on) {
         std::printf("verify_wmma_moe_parity: SKIP (requires gfx12 Wave32 INT8 WMMA hardware)\n");
-        ::close(pipefd[0]);
+        ::close(pipefd_gen);
+        ::close(fd_v2k_off);
+        ::close(fd_v2k_on);
         int status = 0;
         ::waitpid(pid, &status, 0);
+        ::waitpid(pid_v2k_off, &status, 0);
+        ::waitpid(pid_v2k_on, &status, 0);
         return 77;
     }
 
     const auto cases = build_cases();
     int failures = 0;
+    std::vector<float> layer2_wmma_out;
+    std::vector<uint8_t> layer2_wmma_hq;
     std::printf("verify_wmma_moe_parity: STRATA_VERIFY_WMMA_MOE=1 vs generic path (tol rel <= 2.4e-5)\n");
 
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const ParityCase& pc = cases[ci];
         uint64_t gen_out_n = 0, gen_hq_n = 0;
-        if (!read_all(pipefd[0], &gen_out_n, sizeof(gen_out_n))) {
+        if (!read_all(pipefd_gen, &gen_out_n, sizeof(gen_out_n))) {
             std::fprintf(stderr, "short pipe read for %s\n", pc.name);
             return 2;
         }
         std::vector<float> gen_out(static_cast<std::size_t>(gen_out_n));
-        if (!read_all(pipefd[0], gen_out.data(), gen_out.size() * sizeof(float)) ||
-            !read_all(pipefd[0], &gen_hq_n, sizeof(gen_hq_n))) {
+        if (!read_all(pipefd_gen, gen_out.data(), gen_out.size() * sizeof(float)) ||
+            !read_all(pipefd_gen, &gen_hq_n, sizeof(gen_hq_n))) {
             std::fprintf(stderr, "short pipe read payload for %s\n", pc.name);
             return 2;
         }
         std::vector<uint8_t> gen_hq(static_cast<std::size_t>(gen_hq_n));
-        if (!read_all(pipefd[0], gen_hq.data(), gen_hq.size())) {
+        if (!read_all(pipefd_gen, gen_hq.data(), gen_hq.size())) {
             std::fprintf(stderr, "short pipe read hq for %s\n", pc.name);
             return 2;
         }
 
-        const CaseResult cand = run_one_case(pc, true, ci == 0 || ci == 5);
+        const CaseResult cand = run_one_case(pc, true, ci == 0 || ci == 5 || ci == 13);
+        if (std::strcmp(pc.name, "q5k_q8_2560x640_cap16_nt15") == 0) {
+            layer2_wmma_out = cand.out;
+            layer2_wmma_hq = cand.hq;
+        }
         if (cand.out.size() != gen_out.size() || cand.hq.size() != gen_hq.size()) {
             std::fprintf(stderr, "size mismatch on %s\n", pc.name);
             return 2;
@@ -675,12 +802,80 @@ int main(int argc, char** argv) {
         if (!ok) ++failures;
     }
 
-    ::close(pipefd[0]);
-    int status = 0;
-    if (::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        std::fprintf(stderr, "verify_wmma_moe_parity: generic child exited abnormally\n");
+    ::close(pipefd_gen);
+
+    auto read_payload = [](int fd, std::vector<float>& out, std::vector<uint8_t>& hq) -> bool {
+        uint64_t on = 0, hn = 0;
+        if (!read_all(fd, &on, sizeof(on))) return false;
+        out.resize(static_cast<std::size_t>(on));
+        if (!read_all(fd, out.data(), out.size() * sizeof(float)) || !read_all(fd, &hn, sizeof(hn))) return false;
+        hq.resize(static_cast<std::size_t>(hn));
+        return read_all(fd, hq.data(), hq.size());
+    };
+    std::vector<float> v2k_off_l2_out, v2k_off_q36_out, v2k_on_l2_out, v2k_on_q36_out;
+    std::vector<uint8_t> v2k_off_l2_hq, v2k_off_q36_hq, v2k_on_l2_hq, v2k_on_q36_hq;
+    if (!read_payload(fd_v2k_off, v2k_off_l2_out, v2k_off_l2_hq) ||
+        !read_payload(fd_v2k_off, v2k_off_q36_out, v2k_off_q36_hq) ||
+        !read_payload(fd_v2k_on, v2k_on_l2_out, v2k_on_l2_hq) ||
+        !read_payload(fd_v2k_on, v2k_on_q36_out, v2k_on_q36_hq)) {
+        std::fprintf(stderr, "verify_wmma_moe_parity: short pipe read from v2k gate child\n");
         return 2;
     }
+    ::close(fd_v2k_off);
+    ::close(fd_v2k_on);
+
+    int status = 0, st_off = 0, st_on = 0;
+    if (::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        ::waitpid(pid_v2k_off, &st_off, 0) < 0 || !WIFEXITED(st_off) || WEXITSTATUS(st_off) != 0 ||
+        ::waitpid(pid_v2k_on, &st_on, 0) < 0 || !WIFEXITED(st_on) || WEXITSTATUS(st_on) != 0) {
+        std::fprintf(stderr, "verify_wmma_moe_parity: child exited abnormally\n");
+        return 2;
+    }
+
+    auto rel_vecs = [](const std::vector<float>& a, const std::vector<float>& b, std::size_t& diff_floats) -> double {
+        double e2 = 0.0, b2 = 0.0;
+        diff_floats = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e9;
+            if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) ++diff_floats;
+            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            e2 += d * d;
+            b2 += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return std::sqrt(e2) / (std::sqrt(b2) + 1e-30);
+    };
+    auto count_diff_bytes = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> std::size_t {
+        std::size_t d = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) d += (a[i] != b[i]);
+        return d;
+    };
+
+    // 1. Live v2k + VERIFY_WMMA_MOE=0 stays off WMMA <13> gu; VERIFY_WMMA_MOE=1 matches (VERIFY=1, GROUPED=0) bitwise.
+    std::size_t l2_off_vs_on_diff = 0, l2_v2k_on_diff = 0;
+    const double l2_off_vs_on_rel = rel_vecs(v2k_off_l2_out, v2k_on_l2_out, l2_off_vs_on_diff);
+    const std::size_t l2_off_hq_diff = count_diff_bytes(v2k_off_l2_hq, layer2_wmma_hq);
+    const double l2_v2k_on_rel = rel_vecs(v2k_on_l2_out, layer2_wmma_out, l2_v2k_on_diff);
+    const std::size_t l2_v2k_on_hq_diff = count_diff_bytes(v2k_on_l2_hq, layer2_wmma_hq);
+    const bool ok_v2k_off = l2_off_vs_on_rel <= 2.4e-5 && l2_off_hq_diff > 0;
+    const bool ok_v2k_on = l2_v2k_on_diff == 0 && l2_v2k_on_hq_diff == 0 && l2_v2k_on_rel == 0.0;
+    std::printf("  %-30s rel=%.3e diff_hq=%zu/%zu B (expect >0 vs WMMA)  %s\n",
+                "q5k_v2k_live_gate_off", l2_off_vs_on_rel, l2_off_hq_diff, layer2_wmma_hq.size(),
+                ok_v2k_off ? "PASS" : "FAIL");
+    std::printf("  %-30s diff_out=%zu/%zu diff_hq=%zu/%zu B  %s\n",
+                "q5k_v2k_live_gate_on", l2_v2k_on_diff, layer2_wmma_out.size(),
+                l2_v2k_on_hq_diff, layer2_wmma_hq.size(), ok_v2k_on ? "PASS" : "FAIL");
+    if (!ok_v2k_off) ++failures;
+    if (!ok_v2k_on) ++failures;
+
+    // 2. q36geo mid-pipeline fallback (WMMA <13> gu succeeded, down=13 fell back): hq differs cleanly and out matches within tol.
+    std::size_t q36_diff = 0;
+    const double q36_rel = rel_vecs(v2k_on_q36_out, v2k_off_q36_out, q36_diff);
+    const std::size_t q36_hq_diff = count_diff_bytes(v2k_on_q36_hq, v2k_off_q36_hq);
+    const bool ok_q36 = q36_rel <= 2.4e-5 && q36_hq_diff > 0;
+    std::printf("  %-30s rel=%.3e diff_out=%zu/%zu diff_hq=%zu/%zu B  %s\n",
+                "q5k_q36geo_down13_fallback", q36_rel, q36_diff, v2k_on_q36_out.size(),
+                q36_hq_diff, v2k_on_q36_hq.size(), ok_q36 ? "PASS" : "FAIL");
+    if (!ok_q36) ++failures;
 
     std::printf("verify_wmma_moe_parity: %d failures\n%s\n", failures, failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

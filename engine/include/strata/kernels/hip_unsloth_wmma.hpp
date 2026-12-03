@@ -297,6 +297,7 @@ bool hip_grouped_wmma_i8_type_supported(int ggml_type) noexcept;
 
 /// Fused grouped gate/up + SwiGLU + q8_1 quantization via RDNA4 gfx12 INT8 WMMA for verify windows.
 /// Uses 16x16x16 Wave32 INT8 WMMA when a group's token tile has >= 8 entries and Wave32 DP4A for < 8.
+/// `gu_type == 13` (Q5_K) is enabled only when `STRATA_VERIFY_WMMA_MOE` is active so live prod keeps s27 unless promoted.
 /// Returns false cleanly if unsupported or disabled so the caller falls back.
 bool hip_grouped_wmma_i8_gu_swiglu(int gu_type, int64_t n_embd, int64_t n_ff,
                                    std::size_t gu_row, std::size_t up_off,
@@ -318,7 +319,7 @@ bool hip_grouped_wmma_i8_down(int d_type, int64_t n_embd, int64_t n_ff,
                               int64_t grid_groups = 0);
 
 /// Full grouped expert MLP (gate/up + SwiGLU + q8_1 + down) for `STRATA_VERIFY_WMMA_MOE=1`
-/// on RDNA4 gfx12 Wave32 INT8 WMMA (`gu_type` in {8=Q8_0, 14=Q6_K}, `d_type` in {7=Q5_1, 8=Q8_0, 12=Q4_K}).
+/// on RDNA4 gfx12 Wave32 INT8 WMMA (`gu_type` in {8=Q8_0, 13=Q5_K, 14=Q6_K}, `d_type` in {7=Q5_1, 8=Q8_0, 12=Q4_K}).
 /// Uses Wave32 INT8 WMMA when a 16-entry token tile has nt >= 8 and Wave32 DP4A when nt < 8.
 /// Validates all host preconditions before launching; returns false cleanly without touching scratch/out.
 bool hip_grouped_wmma_i8_verify_moe(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,

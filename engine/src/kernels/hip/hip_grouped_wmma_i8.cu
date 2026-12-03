@@ -194,29 +194,48 @@ __device__ __forceinline__ void wmma_stage_step(
                 acc[i] = fmaf(dx_col, fmaf(dw, static_cast<float>(ci[i]), mw * sumu_col), acc[i]);
             }
         }
-    } else if constexpr (TY == 12) {
-        // Q4_K (144 B / 256 elems): stage_blks == 8
+    } else if constexpr (TY == 12 || TY == 13) {
+        // Q4_K (144 B / 256 elems) & Q5_K (176 B / 256 elems): stage_blks == 8
         (void) stage_blks;
         const int kbx = k_blk0 >> 3;
         float my_d = 0.0f, my_m = 0.0f;
         uint32_t sc0 = 0, sc1 = 0, sc2 = 0;
-        const block_q4_K* wb = nullptr;
+        const block_q4_K* wb4 = nullptr;
+        const block_q5_K* wb5 = nullptr;
+        uint32_t qh00 = 0, qh01 = 0, qh10 = 0, qh11 = 0;
         if (w_row_ptr != nullptr) {
-            wb = reinterpret_cast<const block_q4_K*>(w_row_ptr) + kbx;
-            const float2 dm = __half22float2(wb->dm);
-            my_d = dm.x;
-            my_m = dm.y;
-            sc0 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 0));
-            sc1 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 1));
-            sc2 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 2));
+            if constexpr (TY == 13) {
+                wb5 = reinterpret_cast<const block_q5_K*>(w_row_ptr) + kbx;
+                const float2 dm = __half22float2(wb5->dm);
+                my_d = dm.x;
+                my_m = dm.y;
+                sc0 = static_cast<uint32_t>(hip_ld_b2(wb5->scales, 0));
+                sc1 = static_cast<uint32_t>(hip_ld_b2(wb5->scales, 1));
+                sc2 = static_cast<uint32_t>(hip_ld_b2(wb5->scales, 2));
+                qh00 = static_cast<uint32_t>(hip_ld_b2(wb5->qh, 2 * hi + 0));
+                qh01 = static_cast<uint32_t>(hip_ld_b2(wb5->qh, 2 * hi + 1));
+                qh10 = static_cast<uint32_t>(hip_ld_b2(wb5->qh, 4 + 2 * hi + 0));
+                qh11 = static_cast<uint32_t>(hip_ld_b2(wb5->qh, 4 + 2 * hi + 1));
+            } else {
+                wb4 = reinterpret_cast<const block_q4_K*>(w_row_ptr) + kbx;
+                const float2 dm = __half22float2(wb4->dm);
+                my_d = dm.x;
+                my_m = dm.y;
+                sc0 = static_cast<uint32_t>(hip_ld_b2(wb4->scales, 0));
+                sc1 = static_cast<uint32_t>(hip_ld_b2(wb4->scales, 1));
+                sc2 = static_cast<uint32_t>(hip_ld_b2(wb4->scales, 2));
+            }
         }
+        (void) qh00; (void) qh01; (void) qh10; (void) qh11;
+        const bool has_wb = (w_row_ptr != nullptr);
+        const uint8_t* qs_base = has_wb ? (TY == 13 ? wb5->qs : wb4->qs) : nullptr;
         float sumf_d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float sumf_m[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
         for (int il = 0; il < 4; ++il) {
             uint32_t q00 = 0, q01 = 0, q10 = 0, q11 = 0;
-            if (wb != nullptr) {
-                const uint8_t* qs = wb->qs + 32 * il;
+            if (has_wb) {
+                const uint8_t* qs = qs_base + 32 * il;
                 q00 = static_cast<uint32_t>(hip_ld_b2(qs, 2 * hi + 0));
                 q01 = static_cast<uint32_t>(hip_ld_b2(qs, 2 * hi + 1));
                 q10 = static_cast<uint32_t>(hip_ld_b2(qs, 4 + 2 * hi + 0));
@@ -226,10 +245,18 @@ __device__ __forceinline__ void wmma_stage_step(
             for (int p = 0; p < 2; ++p) {
                 const int qb = 2 * il + p;
                 const int shift = p * 4;
-                const frag_t a0 = {static_cast<int>((q00 >> shift) & 0x0F0F0F0Fu),
-                                   static_cast<int>((q01 >> shift) & 0x0F0F0F0Fu)};
-                const frag_t a1 = {static_cast<int>((q10 >> shift) & 0x0F0F0F0Fu),
-                                   static_cast<int>((q11 >> shift) & 0x0F0F0F0Fu)};
+                frag_t a0, a1;
+                if constexpr (TY == 13) {
+                    a0 = {q5k_unpack_word_i8(q00, qh00, shift, qb),
+                          q5k_unpack_word_i8(q01, qh01, shift, qb)};
+                    a1 = {q5k_unpack_word_i8(q10, qh10, shift, qb),
+                          q5k_unpack_word_i8(q11, qh11, shift, qb)};
+                } else {
+                    a0 = {static_cast<int>((q00 >> shift) & 0x0F0F0F0Fu),
+                          static_cast<int>((q01 >> shift) & 0x0F0F0F0Fu)};
+                    a1 = {static_cast<int>((q10 >> shift) & 0x0F0F0F0Fu),
+                          static_cast<int>((q11 >> shift) & 0x0F0F0F0Fu)};
+                }
                 const int2 x0 = s_x[qb][0 + hi][l16];
                 const int2 x1 = s_x[qb][2 + hi][l16];
                 const frag_t b0 = {x0.x, x0.y};
@@ -239,7 +266,7 @@ __device__ __forceinline__ void wmma_stage_step(
                 ci = Traits::mma(a1, b1, ci);
 
                 uint32_t sc_j = 0, m_j = 0;
-                if (wb != nullptr) q4k_scale_min(sc0, sc1, sc2, qb, sc_j, m_j);
+                if (has_wb) q4k_scale_min(sc0, sc1, sc2, qb, sc_j, m_j);
                 const int scm_packed = static_cast<int>(sc_j | (m_j << 8));
                 const float dx_col = s_dx[qb][l16];
                 const int sumu_col = s_sumu[qb][l16];
@@ -350,22 +377,29 @@ __device__ __forceinline__ void dp4a_stage_step(
                                     fmaf(dm.x, static_cast<float>(sumi), dm.y * static_cast<float>(s_sumu[sl][c])),
                                     acc_dp[p][c]);
             }
-        } else if constexpr (TY == 12) {
-            const auto* wb = reinterpret_cast<const block_q4_K*>(w_row) + (k_blk0 >> 3);
-            const float2 dm = __half22float2(wb->dm);
-            const uint32_t sc0 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 0));
-            const uint32_t sc1 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 1));
-            const uint32_t sc2 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 2));
+        } else if constexpr (TY == 12 || TY == 13) {
+            const auto* wb4 = reinterpret_cast<const block_q4_K*>(w_row) + (k_blk0 >> 3);
+            const auto* wb5 = reinterpret_cast<const block_q5_K*>(w_row) + (k_blk0 >> 3);
+            const float2 dm = __half22float2(TY == 13 ? wb5->dm : wb4->dm);
+            const uint8_t* scales = (TY == 13) ? wb5->scales : wb4->scales;
+            const uint32_t sc0 = static_cast<uint32_t>(hip_ld_b2(scales, 0));
+            const uint32_t sc1 = static_cast<uint32_t>(hip_ld_b2(scales, 1));
+            const uint32_t sc2 = static_cast<uint32_t>(hip_ld_b2(scales, 2));
             uint32_t sc_j = 0, m_j = 0;
             q4k_scale_min(sc0, sc1, sc2, sl, sc_j, m_j);
             const float d_sc = dm.x * static_cast<float>(sc_j);
             const float m_sc = dm.y * static_cast<float>(m_j);
-            const uint8_t* qs = wb->qs + (sl >> 1) * 32;
+            const uint8_t* qs = ((TY == 13) ? wb5->qs : wb4->qs) + (sl >> 1) * 32;
             const int shift = (sl & 1) * 4;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const uint32_t raw = static_cast<uint32_t>(hip_ld_b2(qs, j));
-                wq[j] = static_cast<int>((raw >> shift) & 0x0F0F0F0Fu);
+                if constexpr (TY == 13) {
+                    const uint32_t qh4 = static_cast<uint32_t>(hip_ld_b2(wb5->qh, j));
+                    wq[j] = q5k_unpack_word_i8(raw, qh4, shift, sl);
+                } else {
+                    wq[j] = static_cast<int>((raw >> shift) & 0x0F0F0F0Fu);
+                }
             }
             for (int c = 0; c < nt; ++c) {
                 const int sumi = dot_s_x_8(wq, s_x[sl], c);
@@ -690,6 +724,10 @@ bool launch_gu_swiglu_i8(int gu_type, int64_t n_embd, int64_t n_ff,
             hip_grouped_wmma_i8_gu_swiglu_kernel<12><<<grid, 128, 0, s>>>(
                 grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
             break;
+        case 13:
+            hip_grouped_wmma_i8_gu_swiglu_kernel<13><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
+            break;
         case 14:
             hip_grouped_wmma_i8_gu_swiglu_kernel<14><<<grid, 128, 0, s>>>(
                 grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
@@ -708,7 +746,7 @@ bool launch_down_i8(int d_type, int64_t n_embd, int64_t n_ff,
                     const void* h_q8_1, float* out, void* stream,
                     int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries < 8 || n_embd <= 0) return false;
-    if (d_type == 14 || !type_shape_ok(d_type, n_ff) || d_row == 0u || down_off == 0u) return false;
+    if (d_type == 13 || d_type == 14 || !type_shape_ok(d_type, n_ff) || d_row == 0u || down_off == 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
 
     const unsigned gy = compute_grid_y(cap_groups, grid_groups);
@@ -733,6 +771,14 @@ bool launch_down_i8(int d_type, int64_t n_embd, int64_t n_ff,
             return false;
     }
     return hipGetLastError() == hipSuccess;
+}
+
+bool verify_wmma_moe_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_VERIFY_WMMA_MOE");
+        return v != nullptr && (v[0] == '\0' || std::atoi(v) != 0);
+    }();
+    return on;
 }
 
 }  // namespace
@@ -761,6 +807,9 @@ bool hip_grouped_wmma_i8_gu_swiglu(int gu_type, int64_t n_embd, int64_t n_ff,
                                    const void* x_q8_1, void* h_q8_1, void* stream,
                                    int64_t grid_groups) {
     if (!hip_grouped_wmma_i8_enabled() || gu_type == 14) return false;
+    // Q5_K (type 13) gate/up enters WMMA only under the STRATA_VERIFY_WMMA_MOE campaign knob so
+    // live prod (STRATA_HIP_GROUPED_WMMA_I8=1, STRATA_VERIFY_WMMA_MOE=0) stays byte-identical on s27.
+    if (gu_type == 13 && !verify_wmma_moe_enabled()) return false;
     return launch_gu_swiglu_i8(gu_type, n_embd, n_ff, gu_row, up_off, grp_ptr, grp_start,
                                n_groups, ent_tok, cap_groups, cap_entries, x_q8_1, h_q8_1,
                                stream, grid_groups);
@@ -788,7 +837,7 @@ bool hip_grouped_wmma_i8_verify_moe(int gu_type, int d_type, int64_t n_embd, int
                                    const void* x_q8_1, void* h_q8_1, float* out, void* stream,
                                    int64_t grid_groups) {
     if (!hip_device_is_gfx12_wmma()) return false;
-    if (gu_type != 8 && gu_type != 14) return false;
+    if (gu_type != 8 && gu_type != 13 && gu_type != 14) return false;
     if (d_type != 7 && d_type != 8 && d_type != 12) return false;
     if (cap_groups <= 0 || cap_entries < 8 || n_embd <= 0 || n_ff <= 0 || (n_ff % 32) != 0) return false;
     if (!type_shape_ok(gu_type, n_embd) || !type_shape_ok(d_type, n_ff)) return false;
