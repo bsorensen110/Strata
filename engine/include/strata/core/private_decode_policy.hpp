@@ -22,6 +22,7 @@ struct Startup {
     bool named_helper = false;
     bool hot_share = false;
     bool retier = false;
+    bool placement = false;
     bool file_moves = false;
     bool adapter_available = false;
 };
@@ -39,8 +40,9 @@ inline const char* refusal(const Startup& s) noexcept {
     if (s.extra_helpers) return "SEABRAID_QWEN_HELPER does not support additional helper slots";
     if (s.named_helper) return "SEABRAID_QWEN_HELPER cannot be combined with SEABRAID_STRATA_SHM";
     if (s.hot_share) return "SEABRAID_QWEN_HELPER cannot be combined with SEABRAID_STRATA_HOT_SHARE";
-    if (s.retier) return "private Qwen decode does not support --retier in Wave 1";
-    if (s.file_moves) return "--retier-file-moves is not available in Wave 1";
+    if (s.retier && !s.placement) return "private Qwen decode supports --retier only with --retier-promote seabraid";
+    if (s.placement && s.named_helper) return "private Qwen placement cannot be combined with SEABRAID_STRATA_SHM";
+    if (s.file_moves) return "--retier-file-moves requires a named Seabraid helper";
     return nullptr;
 }
 

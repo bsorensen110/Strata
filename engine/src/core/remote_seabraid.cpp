@@ -1,4 +1,7 @@
 #include "strata/core/remote_experts.hpp"
+#if defined(STRATA_HAVE_SEABRAID)
+#include "executor_view.hpp"
+#endif
 
 #include "strata/core/geometry.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -98,6 +101,15 @@ void RemoteExperts::disable_seabraid() noexcept {
 }
 
 bool RemoteExperts::holds(int64_t layer, int32_t expert) const {
+    if (!physically_holds(layer, expert)) return false;
+#if defined(STRATA_HAVE_SEABRAID)
+    return placement_view_ == nullptr || placement_view_->routes_to(layer, expert, placement_rung_);
+#else
+    return true;
+#endif
+}
+
+bool RemoteExperts::physically_holds(int64_t layer, int32_t expert) const {
     if (seabraid_) {
 #if defined(STRATA_HAVE_SEABRAID)
         return seabraid_->holds(layer, expert);
@@ -121,6 +133,25 @@ int RemoteExperts::seabraid_closed() const {
     }
     const int c = bl_closed_.load(std::memory_order_relaxed);
     return c != 0 ? c : bl_loss_code();
+}
+
+SeabraidFileFacts RemoteExperts::seabraid_file_facts() const noexcept {
+    SeabraidFileFacts facts;
+    if (bl_ == nullptr) return facts;
+    const seabraid::Header* header = bl_->header();
+    facts.io = header->file_io;
+    facts.count = header->file_count;
+    facts.table_id = header->file_table_id;
+    facts.direct_bytes = __atomic_load_n(&header->file_direct_bytes, __ATOMIC_RELAXED);
+    facts.buffered_bytes = __atomic_load_n(&header->file_buffered_bytes, __ATOMIC_RELAXED);
+    facts.reads = __atomic_load_n(&header->file_reads, __ATOMIC_RELAXED);
+    return facts;
+}
+
+bool RemoteExperts::drain_for_placement(std::string& err) {
+    if (bl_ != nullptr && bl_pending_ && !seabraid_helper_finish(nullptr, err)) return false;
+    if (seabraid_ != nullptr && private_pending_ && !seabraid_finish(err)) return false;
+    return seabraid_closed() == 0;
 }
 
 bool RemoteExperts::seabraid_owns(size_t index) const {

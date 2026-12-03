@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace seabraid { class PeerWatch; }
-namespace seabraid::strata_adapter { class QwenDecodeTier; }
+namespace seabraid::strata_adapter { class ExecutorView; class QwenDecodeTier; }
 
 #if defined(STRATA_HYBRID)
 extern "C" int strata_hybrid_is_hip_device(int ordinal);
@@ -29,6 +29,11 @@ extern "C" int strata_hybrid_hip_index(int ordinal);
 
 namespace strata::core {
 class RemoteExpertOpt;
+
+struct SeabraidFileFacts {
+    int32_t io = 0, count = 0;
+    uint64_t table_id = 0, direct_bytes = 0, buffered_bytes = 0, reads = 0;
+};
 
 /// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all
 /// dense weights and state; results return through the existing pinned CPU rows.
@@ -65,6 +70,13 @@ public:
     }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const;
+    /// Physical residency without the placement publisher's executor filter.
+    bool physically_holds(int64_t layer, int32_t expert) const;
+    /// Bind this process tier to its fixed rung in the placement publisher.
+    void attach_view(const seabraid::strata_adapter::ExecutorView* view, uint8_t rung) {
+        placement_view_ = view;
+        placement_rung_ = rung;
+    }
     /// A failed tier copy leaves the slot quarantined until the session ends.
     bool tier_suspect(int64_t layer, int64_t expert) const {
         const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -78,6 +90,7 @@ public:
     /// seabraid: this tier is served by a helper process of another GPU vendor over shared memory.
     bool seabraid() const { return bl_ != nullptr; }
     bool seabraid_tier() const { return seabraid_ != nullptr; }
+    seabraid::strata_adapter::QwenDecodeTier* seabraid_ptr() const noexcept { return seabraid_.get(); }
     bool process_tier() const { return seabraid() || seabraid_tier(); }
     bool can_claim_decode(int64_t layer, int32_t expert) const;
 #if defined(STRATA_HYBRID)
@@ -178,6 +191,8 @@ public:
     /// file moves for it) or kTierFailed (closes the card, as for seabraid_retier_blob).  ENGINE THREAD ONLY.
     bool seabraid_retier_file(const seabraid::TierWireOp& op, const seabraid::FileRef& ref, const uint64_t* file_size,
                              int32_t file_count, uint8_t& res, std::string& err);
+    SeabraidFileFacts seabraid_file_facts() const noexcept;
+    bool drain_for_placement(std::string& err);
 
     // ---- D4 (STRATA_PREFILL_REMOTE_COMPUTE): while a prompt is read, the expert process computes the experts it holds
     // (remote_prefill.cpp).  CARD 1 SIDE (a seabraid tier):
@@ -214,6 +229,8 @@ private:
     friend class RemoteExpertOpt;
     struct SeabraidDelete { void operator()(seabraid::strata_adapter::QwenDecodeTier* ptr) const noexcept; };
     std::unique_ptr<seabraid::strata_adapter::QwenDecodeTier, SeabraidDelete> seabraid_;
+    const seabraid::strata_adapter::ExecutorView* placement_view_ = nullptr;
+    uint8_t placement_rung_ = 0;
     bool seabraid_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                         const float* router_weights, const int32_t* kind, const int32_t* primary_res, std::string& err);
     bool seabraid_finish(std::string& err);

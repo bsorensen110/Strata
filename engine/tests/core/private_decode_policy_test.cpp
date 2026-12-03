@@ -61,6 +61,12 @@ int main() {
     invalid.retier = true;
     CHECK(std::string(refusal(invalid)).find("--retier") != std::string::npos);
     invalid = valid;
+    invalid.retier = true;
+    invalid.placement = true;
+    CHECK(refusal(invalid) == nullptr);
+    invalid.named_helper = true;
+    CHECK(std::string(refusal(invalid)).find("SEABRAID_STRATA_SHM") != std::string::npos);
+    invalid = valid;
     invalid.file_moves = true;
     CHECK(std::string(refusal(invalid)).find("--retier-file-moves") != std::string::npos);
 

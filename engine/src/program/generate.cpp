@@ -81,6 +81,16 @@
 #include "strata/seabraid/retier_loop.hpp"
 #include "strata/core/ownership_rungs.hpp"
 #endif
+#if defined(STRATA_HAVE_SEABRAID)
+#include "strata/seabraid/channel_names.hpp"
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+#include "placement_driver.hpp"
+#include "strata/core/placement_stop_policy.hpp"
+#include "private_helper_rung.hpp"
+#include "file_moves.hpp"
+#include "strata/seabraid/file_stamp.hpp"
+#endif
+#endif
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -3945,7 +3955,7 @@ int main(int argc, char** argv) {
             }
         }
         if (private_file_moves_flag) {
-            std::fprintf(stderr, "strata generate: --retier-file-moves is not available in Wave 1 private Qwen mode\n");
+            std::fprintf(stderr, "strata generate: --retier-file-moves requires a named Seabraid helper\n");
             return 2;
         }
     }
@@ -5387,6 +5397,13 @@ int main(int argc, char** argv) {
     // vendor reached over shared memory (src/seabraid/helper.cpp), not a GPU this process can see.
     if ((std::getenv("SEABRAID_STRATA_SHM") != nullptr || private_qwen) && o.expert_cache_remote[0] > 0) {
         remote_dev[0] = seabraid::kDeviceBase;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        if (o.retier.promote == seabraid::RetierPromote::kSeabraid &&
+            std::getenv("SEABRAID_STRATA_SHM") != nullptr) {
+            for (int r = 1; r < 3; ++r)
+                if (o.expert_cache_remote[(size_t) r] > 0) remote_dev[r] = seabraid::kDeviceBase + r;
+        }
+#endif
         if (private_qwen)
             std::fprintf(stderr, "strata generate: private Qwen helper tier 1 uses its dedicated helper process\n");
         else
@@ -5717,8 +5734,11 @@ int main(int argc, char** argv) {
         gate.named_helper = std::getenv("SEABRAID_STRATA_SHM") != nullptr;
         const char* hot_share = std::getenv("SEABRAID_STRATA_HOT_SHARE");
         gate.hot_share = hot_share != nullptr && hot_share[0] != '\0';
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
         gate.retier = o.retier.mode != seabraid::RetierMode::kOff ||
                       o.retier.promote == seabraid::RetierPromote::kSeabraid;
+        gate.placement = o.retier.promote == seabraid::RetierPromote::kSeabraid;
+#endif
         gate.file_moves = private_file_moves_flag;
 #if defined(STRATA_HAVE_SEABRAID)
         gate.adapter_available = true;
@@ -11039,7 +11059,11 @@ int main(int argc, char** argv) {
     Drive drive;
 #if defined(STRATA_HAVE_SEABRAID_RETIER)
     std::unique_ptr<seabraid::RetierLoop> retier_loop;     // seabraid D7: stays null unless --retier is on and checked
-    strata::core::RemoteExperts* retier_re = nullptr;     // the helper tier the loop drives
+    strata::core::RemoteExperts* retier_re = nullptr;     // the helper tier the loop drives (legacy modes: the only one)
+    // Pyramid: every process tier in rung order (tier r = rung r + 1).  Legacy modes refuse more than one
+    // (retier_check_helpers); the placement driver takes all of them.
+    std::array<strata::core::RemoteExperts*, 3> retier_res{};
+    int retier_count = 0;
     // --retier-promote (N-card ladder M3): ONE map of who executes each expert (card 1, card 2, fallback) and the two
     // live rungs every promotion goes through.  Built at the first window boundary (it needs the serve loop's res_upload).
     std::unique_ptr<strata::core::OwnershipMap> ladder_map;
@@ -11048,13 +11072,37 @@ int main(int argc, char** argv) {
     std::vector<int8_t> ladder_rungs;                     // the last snapshot handed to the planner
     int64_t ladder_stale = 0, ladder_both = 0;
     bool ladder_fatal = false, ladder_closed_said = false;
+#if defined(STRATA_HAVE_SEABRAID)
+    const char* exclude_helper_ram_env = std::getenv("SEABRAID_STRATA_EXCLUDE_HELPER_RAM");
+    const bool placement_ram_excludes_helpers =
+        exclude_helper_ram_env != nullptr && std::atoi(exclude_helper_ram_env) == 1;
+    seabraid::strata_adapter::ExecutorView placement_view;
+    std::unique_ptr<seabraid::strata_adapter::PlacementDriver> placement;
+    std::unique_ptr<strata::core::RungIO> placement_lead, placement_fallback;
+    std::vector<std::unique_ptr<strata::core::RungIO>> placement_helpers;
+    std::vector<strata::core::RemoteRung*> placement_remote_rungs;
+    strata::core::FallbackRung* placement_fallback_rung = nullptr;
+    std::shared_ptr<seabraid::strata_adapter::PackSums> placement_sums;
+    std::vector<std::unique_ptr<seabraid::strata_adapter::FileMoves>> placement_file_movers;
+#endif
+#if defined(STRATA_HAVE_SEABRAID)
+    const bool placement_requested = o.retier.promote == seabraid::RetierPromote::kSeabraid;
+#else
+    constexpr bool placement_requested = false;
+#endif
 #endif
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
     // SEABRAID_STRATA_HOT_SHARE forces it on: the helper then holds hot experts, which the adaptive tier would otherwise promote
     // into the primary (a copy in both caches, and the split undone one swap at a time).
-    const bool disjoint_adapt = hot_primary >= 0 ||
+    const bool placement_forces_disjoint =
+#if defined(STRATA_HAVE_SEABRAID_RETIER) && defined(STRATA_HAVE_SEABRAID)
+        placement_requested;
+#else
+        false;
+#endif
+    const bool disjoint_adapt = placement_forces_disjoint || hot_primary >= 0 ||
         [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
     if (hot_primary >= 0)
         std::fprintf(stderr, "seabraid: hot-share: the adaptive tiers keep the helper's experts out of the primary "
@@ -13252,9 +13300,13 @@ int main(int argc, char** argv) {
         if (const char* dv = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE"); dv != nullptr && std::atoi(dv) != 0) {
             for (strata::core::RemoteExperts* r : prefill_helpers)
                 if (r->seabraid()) d4_remote = r;
+            int d4_processes = 0;
+            for (strata::core::RemoteExperts* r : prefill_helpers) d4_processes += r->process_tier() ? 1 : 0;
             std::string d4err;
             if (d4_remote == nullptr || srcp == nullptr || multi_gpu || !stages.empty() || o.batch > 0)
                 d4err = "needs a seabraid expert process, an expert source and a serial single-GPU prompt path";
+            else if (d4_processes > 1)   // WHY refuse: computing on one of k helpers would be a hidden rule (D4 fan-out is N-card M5)
+                d4err = "computes on ONE expert process; SEABRAID_STRATA_SHM lists " + std::to_string(d4_processes) + " (unset it or run one helper)";
             else
                 (void) d4_remote->prefill_open(K, d4err);
             if (!d4err.empty()) {
@@ -16327,16 +16379,68 @@ int main(int argc, char** argv) {
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
 #if defined(STRATA_HAVE_SEABRAID_RETIER)
-        if (o.retier.mode != seabraid::RetierMode::kOff) {   // seabraid D7: fail fast, before the first request, never run with zero heat
-            for (int r = 0; r < 3; ++r)
-                if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].seabraid()) retier_re = &remote_experts[(size_t) r];
+        if (o.retier.mode != seabraid::RetierMode::kOff) {
+            bool helper_open = false;
+            int active_helpers = 0;
+            for (int r = 0; r < 3; ++r) {
+                if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+                ++active_helpers;
+                auto& helper = remote_experts[(size_t) r];
+                if (helper.process_tier()) {
+                    if (placement_requested &&
+                        (helper.seabraid_closed() != 0 ||
+                         (helper.seabraid_ptr() != nullptr && helper.seabraid_ptr()->retired()))) {
+                        std::fprintf(stderr, "strata serve: Seabraid placement requires every configured helper to be live at startup\n");
+                        return 2;
+                    }
+                    if (retier_re == nullptr) retier_re = &helper;
+                    helper_open = true;
+                    if (placement_requested) retier_res[(size_t) retier_count++] = &helper;
+                }
+            }
+#if defined(STRATA_HAVE_SEABRAID)
+            if (placement_requested) {
+                std::string channel_error;
+                const char* channel_list = std::getenv("SEABRAID_STRATA_SHM");
+                if (private_qwen) {
+                    if (active_helpers != 1 || retier_count != 1 || !remote_experts[0].seabraid_tier() ||
+                        (channel_list != nullptr && channel_list[0] != '\0')) {
+                        std::fprintf(stderr, "strata serve: private Seabraid placement requires exactly one private helper and no named channels\n");
+                        return 2;
+                    }
+                } else {
+                    std::vector<std::string> channels;
+                    if (!seabraid::parse_channel_list(channel_list, channels, channel_error)) {
+                        std::fprintf(stderr, "strata serve: Seabraid placement channel list: %s\n", channel_error.c_str());
+                        return 2;
+                    }
+                    if (channels.size() != (size_t) active_helpers || retier_count != active_helpers) {
+                        std::fprintf(stderr, "strata serve: Seabraid placement needs one --expert-cache-device slot for each named channel (got %zu channels, %d slots)\n",
+                                     channels.size(), active_helpers);
+                        return 2;
+                    }
+                    for (int r = 0; r < active_helpers; ++r)
+                        if (!remote_experts[(size_t) r].seabraid()) {
+                            std::fprintf(stderr, "strata serve: Seabraid placement cannot mix named helpers with in-process remote tiers\n");
+                            return 2;
+                        }
+                }
+#if defined(STRATA_HYBRID)
+                if (peer.valid()) {
+                    std::fprintf(stderr, "strata serve: Seabraid placement cannot use hybrid-pinned remote execution\n");
+                    return 2;
+                }
+#endif
+            }
+#endif
             std::string rerr;
-            if (!seabraid::retier_check(o.retier, o.adapt_every, o.adapt_swaps, drive.d.usage.size(), g.n_layers * g.n_expert, retier_re != nullptr, rerr)) {
+            if (!seabraid::retier_check(o.retier, o.adapt_every, o.adapt_swaps, drive.d.usage.size(),
+                                        g.n_layers * g.n_expert, helper_open, rerr)) {
                 std::fprintf(stderr, "strata serve: %s\n", rerr.c_str());
                 return 2;
             }
-            if (o.retier.promote == seabraid::RetierPromote::kSeabraid) {
-                std::fprintf(stderr, "strata serve: --retier-promote seabraid requires the parked v7 engine integration\n");
+            if (!seabraid::retier_check_helpers(o.retier, active_helpers, rerr)) {
+                std::fprintf(stderr, "strata serve: %s\n", rerr.c_str());
                 return 2;
             }
             // --retier-promote writes card 1's slots between windows: a layer split (another card's copy of the residency
@@ -16345,7 +16449,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: --retier-promote: not with a layer split or --peer-device (card 1's slots only)\n");
                 return 2;
             }
-            retier_loop = std::make_unique<seabraid::RetierLoop>(o.retier, g.n_layers, g.n_expert);   // built on the engine thread: the only one that may tick it
+            if (!placement_requested)
+                retier_loop = std::make_unique<seabraid::RetierLoop>(o.retier, g.n_layers, g.n_expert);
             std::fprintf(stderr, "strata serve: seabraid re-tiering %s: a round every %d windows, %d moves, margin %.2f, cooldown %d rounds, layer ceiling %.3f\n",
                          o.retier.mode == seabraid::RetierMode::kZeroOp ? "ZERO-OP (no ops are sent)" : "ON", o.retier.every_windows,
                          o.retier.policy.max_moves_per_round, o.retier.policy.promote_margin, o.retier.policy.cooldown_rounds,
@@ -16545,6 +16650,250 @@ int main(int argc, char** argv) {
             }
             return r;
         };
+#if defined(STRATA_HAVE_SEABRAID_RETIER) && defined(STRATA_HAVE_SEABRAID)
+        struct EngineFileBackend final : seabraid::strata_adapter::FileBackend {
+            strata::core::RemoteExperts& helper;
+            strata::core::FileExpertSource& source;
+            EngineFileBackend(strata::core::RemoteExperts& h, strata::core::FileExpertSource& s) : helper(h), source(s) {}
+            HelperFacts helper_facts() noexcept override {
+                const auto f = helper.seabraid_file_facts();
+                return {f.io, f.count, f.table_id, f.direct_bytes, f.buffered_bytes, f.reads};
+            }
+            bool extents(int32_t layer, int32_t expert, seabraid::FileExtent out[3], int& count) override {
+                strata::core::FileExpertSource::FileExtent extents[3]{};
+                if (!source.file_extents(layer, expert, extents, count)) return false;
+                for (int i = 0; i < count; ++i)
+                    out[i] = {extents[i].file, extents[i].length, extents[i].offset};
+                return true;
+            }
+            bool in_ram(int32_t layer, int32_t expert) override { return source.has_resident(layer, expert); }
+            bool send(int32_t layer, int32_t old_expert, int32_t new_expert, const seabraid::FileRef& ref,
+                      const uint64_t* file_sizes, int32_t file_count, uint8_t& result, std::string& error) override {
+                seabraid::TierWireOp op{};
+                op.kind = seabraid::kTierSwap;
+                op.layer_old = layer; op.expert_old = old_expert;
+                op.layer_new = layer; op.expert_new = new_expert;
+                return helper.seabraid_retier_file(op, ref, file_sizes, file_count, result, error);
+            }
+            int closed() noexcept override { return helper.seabraid_closed(); }
+        };
+        struct EngineHost final : seabraid::strata_adapter::PlacementHost {
+            const std::array<strata::core::RemoteExperts*, 3>& helpers;
+            int helper_count;
+            strata::core::FileExpertSource& source;
+            const std::vector<int32_t>& lead_residency;
+            int64_t experts;
+            bool exclude_helper_ram;
+            const std::vector<std::unique_ptr<seabraid::strata_adapter::FileMoves>>& file_movers;
+            const std::vector<strata::core::RemoteRung*>& remote_rungs;
+            strata::core::FallbackRung*& fallback;
+            bool warned_ram = false;
+
+            EngineHost(const std::array<strata::core::RemoteExperts*, 3>& h, int n,
+                       strata::core::FileExpertSource& s, const std::vector<int32_t>& r, int64_t e, bool exclude,
+                       const std::vector<std::unique_ptr<seabraid::strata_adapter::FileMoves>>& movers,
+                       const std::vector<strata::core::RemoteRung*>& rungs, strata::core::FallbackRung*& fb)
+                : helpers(h), helper_count(n), source(s), lead_residency(r), experts(e), exclude_helper_ram(exclude),
+                  file_movers(movers), remote_rungs(rungs), fallback(fb) {}
+
+            bool drain(std::string& error) noexcept override {
+                const cudaError_t device = cudaDeviceSynchronize();
+                if (device != cudaSuccess) { error = cudaGetErrorString(device); return false; }
+                for (int i = 0; i < helper_count; ++i)
+                    if (helpers[(size_t) i] == nullptr || !helpers[(size_t) i]->drain_for_placement(error)) return false;
+                return true;
+            }
+            void lead_cells(std::vector<uint8_t>& is_lead) noexcept override {
+                std::fill(is_lead.begin(), is_lead.end(), 0);
+                for (size_t i = 0; i < lead_residency.size() && i < is_lead.size(); ++i)
+                    is_lead[i] = lead_residency[i] >= 0;
+            }
+            bool helper_cells(uint8_t rung, std::vector<uint8_t>& held) noexcept override {
+                if (rung == 0 || rung > (uint8_t) helper_count) return false;
+                auto* helper = helpers[(size_t) rung - 1];
+                if (helper == nullptr || helper->seabraid_closed() != 0 ||
+                    (helper->seabraid_ptr() != nullptr && helper->seabraid_ptr()->retired())) return false;
+                for (size_t i = 0; i < held.size(); ++i)
+                    held[i] = helper->physically_holds((int64_t) (i / (size_t) experts), (int32_t) (i % (size_t) experts));
+                return true;
+            }
+            bool helper_alive(uint8_t rung) noexcept override {
+                if (rung == 0 || rung > (uint8_t) helper_count) return false;
+                auto* helper = helpers[(size_t) rung - 1];
+                return helper != nullptr && helper->seabraid_closed() == 0 &&
+                       (helper->seabraid_ptr() == nullptr || !helper->seabraid_ptr()->retired());
+            }
+            void after_commit(const seabraid_placement_outcome_v1& outcome) noexcept override {
+                if (exclude_helper_ram || !seabraid::strata_adapter::ram_follows(outcome) ||
+                    !source.complement_ready() || !source.has_resident(outcome.layer, outcome.promote) ||
+                    source.has_resident(outcome.layer, outcome.displace)) return;
+                if (source.replace_resident(outcome.layer, outcome.displace, outcome.promote) || warned_ram) return;
+                warned_ram = true;
+                std::fprintf(stderr, "strata serve: WARN placement: the RAM copy could not follow a lead/helper move "
+                                     "(layer %u); the pack remains available\n", outcome.layer);
+            }
+            void after_round() noexcept override {
+                seabraid::strata_adapter::log_file_io([&] {
+                    std::vector<const seabraid::strata_adapter::FileMoves*> rows;
+                    rows.reserve(file_movers.size());
+                    for (const auto& mover : file_movers) rows.push_back(mover.get());
+                    return rows;
+                }());
+                for (size_t i = 0; i < file_movers.size() && i < remote_rungs.size(); ++i) {
+                    const auto facts = helpers[i]->seabraid_file_facts();
+                    const auto& mover = *file_movers[i];
+                    std::fprintf(stderr, "strata serve: placement file helper rung=%zu reads=%llu direct_bytes=%llu "
+                                         "buffered_bytes=%llu bad_sums=%llu reference_asks=%lld reference_acks=%llu "
+                                         "byte_fallback=%lld\n",
+                                 i + 1, (unsigned long long) facts.reads, (unsigned long long) facts.direct_bytes,
+                                 (unsigned long long) facts.buffered_bytes, (unsigned long long) mover.bad_sums(),
+                                 (long long) remote_rungs[i]->file_reference_asks(), (unsigned long long) mover.applied(),
+                                 (long long) remote_rungs[i]->file_byte_fallbacks());
+                }
+                if (fallback != nullptr)
+                    std::fprintf(stderr, "strata serve: placement RAM install misses=%lld\n",
+                                 (long long) fallback->ram_install_misses());
+            }
+        } placement_host(retier_res, retier_count, src, host_res, (int64_t) g.n_expert,
+                        placement_ram_excludes_helpers, placement_file_movers, placement_remote_rungs,
+                        placement_fallback_rung);
+
+        if (placement_requested) {
+            const size_t cells = (size_t) (g.n_layers * g.n_expert);
+            if (retier_count < 1 || retier_count > 3 || host_res.size() != cells || drive.d.usage.size() != cells ||
+                xcache.slots() <= 0 || o.batch > 0 || o.pipeline_windows > 0 || o.adapt_async ||
+                !stages.empty() || peer.valid() || multi_gpu) {
+                std::fprintf(stderr, "strata serve: Seabraid placement requires a primary cache, heat, serial windows, and no split or peer tier\n");
+                return 2;
+            }
+            std::vector<size_t> slot_bytes;
+            slot_bytes.reserve((size_t) g.n_layers);
+            for (int64_t layer = 0; layer < g.n_layers; ++layer) {
+                if (strata::core::nibble::layer(layer).on) {
+                    std::fprintf(stderr, "strata serve: Seabraid placement does not support nibble-packed expert slots (layer %lld)\n",
+                                 (long long) layer);
+                    return 2;
+                }
+                const int64_t bytes = strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                if (bytes <= 0) {
+                    std::fprintf(stderr, "strata serve: Seabraid placement has invalid blob geometry at layer %lld\n",
+                                 (long long) layer);
+                    return 2;
+                }
+                slot_bytes.push_back((size_t) bytes);
+            }
+
+            seabraid::strata_adapter::PlacementDriverConfig config;
+            config.every_windows = (uint32_t) o.retier.every_windows;
+            config.policy = seabraid_placement_policy_v2{};
+            config.policy.abi_version = SEABRAID_PLACEMENT_POLICY_V2_VERSION;
+            config.policy.struct_size = sizeof config.policy;
+            config.policy.max_moves_per_round = (uint16_t) o.retier.policy.max_moves_per_round;
+            config.policy.ladder_boundaries = 0;
+            config.policy.fallback_boundary = (uint8_t) o.retier.fallback_boundary;
+            config.policy.max_hops_per_round = (uint8_t) o.retier.max_hops;
+            config.policy.cooldown_rounds = (uint64_t) o.retier.policy.cooldown_rounds;
+            config.policy.promote_margin = o.retier.policy.promote_margin;
+            config.policy.max_helper_layer_share = o.retier.policy.max_helper_layer_share;
+            if (const char* q = std::getenv("SEABRAID_PLACEMENT_QUAL"); q != nullptr && *q != '\0')
+                config.qual_heat_path = q;
+            if (o.retier.file_moves != 0) {
+                seabraid::strata_adapter::PackSums::Facts facts;
+                facts.layers = g.n_layers;
+                facts.experts = g.n_expert;
+                for (const size_t bytes : slot_bytes) facts.blob_bytes.push_back((uint32_t) bytes);
+                std::string stamp_error;
+                if (seabraid::sums::stamp_files(src.file_paths(), facts.files, stamp_error))
+                    placement_sums = seabraid::strata_adapter::PackSums::load(
+                        seabraid::strata_adapter::PackSums::pack_file(o.pack), facts);
+                else
+                    std::fprintf(stderr, "strata serve: WARN file moves OFF: %s\n", stamp_error.c_str());
+            }
+
+            std::vector<uint8_t> owners(cells, (uint8_t) (retier_count + 1));
+            for (size_t i = 0; i < cells; ++i) {
+                const int64_t layer = (int64_t) (i / (size_t) g.n_expert);
+                const int32_t expert = (int32_t) (i % (size_t) g.n_expert);
+                const int32_t slot = xcache.slot_of(layer, expert);
+                if ((host_res[i] >= 0) != (slot >= 0) || host_res[i] != slot) {
+                    std::fprintf(stderr, "strata serve: placement primary residency disagrees at layer %lld expert %d\n",
+                                 (long long) layer, expert);
+                    return 1;
+                }
+                if (slot >= 0 && xcache.slot_room(slot) < (int64_t) slot_bytes[(size_t) layer]) {
+                    std::fprintf(stderr, "strata serve: placement primary slot is too small at layer %lld expert %d\n",
+                                 (long long) layer, expert);
+                    return 1;
+                }
+                if (slot >= 0) { owners[i] = 0; continue; }
+                for (int r = 0; r < retier_count; ++r)
+                    if (retier_res[(size_t) r]->physically_holds(layer, expert)) {
+                        owners[i] = (uint8_t) (r + 1);
+                        break;
+                    }
+            }
+
+            placement_lead = std::make_unique<strata::core::PrimaryRung>(xcache, host_res, g.n_expert,
+                [&](std::string& error) {
+                    const cudaError_t result = res_upload();
+                    if (result != cudaSuccess) error = cudaGetErrorString(result);
+                    return result == cudaSuccess;
+                });
+            placement_helpers.reserve((size_t) retier_count);
+            for (int r = 0; r < retier_count; ++r) {
+                auto* helper = retier_res[(size_t) r];
+                if (auto* tier = helper->seabraid_ptr()) {
+                    tier->set_blob_bytes(slot_bytes);
+                    std::string error;
+                    auto rung = seabraid::strata_adapter::PrivateHelperRung::open(
+                        *tier, [&src](int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) {
+                            return bytes == (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer) &&
+                                   src.copy_blob(layer, expert, dst);
+                        }, (size_t) g.n_layers, slot_bytes, config.helper_op_timeout_ms, error);
+                    if (!rung) {
+                        std::fprintf(stderr, "strata serve: placement private helper: %s\n", error.c_str());
+                        return 1;
+                    }
+                    placement_helpers.push_back(std::move(rung));
+                } else {
+                    auto rung = std::make_unique<strata::core::RemoteRung>(*helper, src, config.verify_writes);
+                    if (o.retier.file_moves != 0 && placement_sums) {
+                        auto mover = std::make_unique<seabraid::strata_adapter::FileMoves>(
+                            placement_sums, std::make_unique<EngineFileBackend>(*helper, src), (unsigned) (r + 1));
+                        rung->set_file_moves(mover.get(), placement_sums.get());
+                        placement_file_movers.push_back(std::move(mover));
+                    }
+                    placement_remote_rungs.push_back(rung.get());
+                    placement_helpers.push_back(std::move(rung));
+                }
+            }
+
+            auto fallback = std::make_unique<strata::core::FallbackRung>(src, placement_ram_excludes_helpers);
+            if (placement_sums) fallback->set_read_check(placement_sums.get());
+            placement_fallback_rung = fallback.get();
+            config.fallback_counters = [fb = placement_fallback_rung](int64_t& ram, int64_t& file) {
+                ram = fb->ram_hits(); file = fb->file_reads();
+            };
+            std::vector<strata::core::RungIO*> cards;
+            cards.reserve((size_t) retier_count + 1);
+            cards.push_back(placement_lead.get());
+            for (const auto& rung : placement_helpers) cards.push_back(rung.get());
+            for (int r = 0; r < retier_count; ++r)
+                retier_res[(size_t) r]->attach_view(&placement_view, (uint8_t) (r + 1));
+            std::string placement_error;
+            placement = seabraid::strata_adapter::PlacementDriver::open(
+                (uint32_t) g.n_layers, (uint32_t) g.n_expert, std::move(owners), std::move(cards),
+                placement_fallback_rung, std::move(slot_bytes), config, placement_view, placement_error);
+            if (!placement) {
+                std::fprintf(stderr, "strata serve: placement open failed: %s\n", placement_error.c_str());
+                return 1;
+            }
+            placement_fallback = std::move(fallback);
+            std::fprintf(stderr, "strata serve: Seabraid placement published epoch %llu, %d helper rung(s), fallback %s\n",
+                         (unsigned long long) placement_view.epoch(), retier_count,
+                         o.retier.fallback_boundary ? "enabled" : "disabled");
+        }
+#endif
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) {
@@ -25284,6 +25633,18 @@ int main(int argc, char** argv) {
                     const char* e = std::getenv("STRATA_RAM_ADAPT");
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
+                // Pyramid: with SEABRAID_STRATA_EXCLUDE_HELPER_RAM=1 a cell a helper executes is never a RAM candidate (in or out) and
+                // an install never lands on one; before, only the lead's cells were skipped (r[e] >= 0).
+                std::vector<int32_t> ram_res;   // host_res with every helper-executed cell marked taken (empty: host_res as is)
+                auto helper_cell = [&](int64_t l, int64_t e) {
+#if defined(STRATA_HAVE_SEABRAID_RETIER) && defined(STRATA_HAVE_SEABRAID)
+                    if (placement && placement_ram_excludes_helpers)
+                        for (int r = 0; r < retier_count; ++r)
+                            if (placement_view.routes_to(l, e, (uint8_t) (r + 1))) return true;
+#endif
+                    (void) l; (void) e;
+                    return false;
+                };
                 if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
@@ -25293,7 +25654,12 @@ int main(int argc, char** argv) {
                     // a drive read, one in the page cache STRATA_RAM_ADAPT_CACHED_W of that), against what the evicted
                     // one is expected to cost; up to STRATA_RAM_ADAPT_PER_LAYER pairs a layer.  The reads run on the
                     // source's I/O thread, not here.
-                    ram_adapt2.installed += src.ram_install(host_res.data(), g.n_expert);
+                    for (int64_t i = 0; i < g.n_layers * g.n_expert; ++i)
+                        if (helper_cell(i / g.n_expert, i % g.n_expert)) {
+                            if (ram_res.empty()) ram_res = host_res;
+                            ram_res[(size_t) i] = 0;
+                        }
+                    ram_adapt2.installed += src.ram_install(ram_res.empty() ? host_res.data() : ram_res.data(), g.n_expert);
                     for (float& x : ram_adapt2.seed) x *= 0.95f;
                     struct Cand { float score; int32_t e; };
                     struct RamSwap2 { float gain; int32_t layer, in, out; };
@@ -25306,7 +25672,7 @@ int main(int argc, char** argv) {
                         ins.clear();
                         outs.clear();
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                            if (r[e] >= 0) continue;   // in VRAM
+                            if (r[e] >= 0 || helper_cell(l, e)) continue;   // in VRAM (the lead's or a helper's)
                             const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
                             if (src.has_resident(l, e)) outs.push_back({ue, e});
                             else if (ue >= 2.0f) ins.push_back({ue, e});
@@ -25373,7 +25739,7 @@ int main(int argc, char** argv) {
                         ins.clear();
                         outs.clear();
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                            if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
+                            if (r[e] >= 0 || helper_cell(l, e)) continue;   // in VRAM (the lead's or a helper's): the RAM copy does not hold it
                             if (src.has_resident(l, e)) outs.push_back(e);
                             else if (u[e] >= kRamAdaptRouted) ins.push_back(e);
                         }
@@ -25399,6 +25765,17 @@ int main(int argc, char** argv) {
                 // seabraid D7: the one window-boundary hook.  Engine thread; this window's adapt thread was joined at the end of the
                 // last one and the next is not started yet, so nothing else touches usage or the helper's residency here.  tick()
                 // applies a finished plan through seabraid_retier (which drains and fences) and snapshots heat for the next round.
+#if defined(STRATA_HAVE_SEABRAID)
+                if (placement) {
+                    const bool quiet = !ajob && pending.empty() && !aflipped &&
+                                       !agate.active.load(std::memory_order_acquire);
+                    const bool tick_ok = placement->tick(drive.d.usage.data(), drive.d.usage.size(), quiet, placement_host);
+                    if (strata::core::placement_driver_should_stop(tick_ok, placement->state())) {
+                        std::printf("ERR Seabraid placement lost the primary rung or driver; stopping before another window\n");
+                        return 1;
+                    }
+                }
+#endif
                 if (retier_loop && o.retier.promote == seabraid::RetierPromote::kOff)
                     retier_loop->tick(drive.d.usage.data(), drive.d.usage.size(), retier_re->seabraid_held(), retier_re->seabraid_free_slots(), !ajob,
                                       [&](const seabraid::TierWireOp* ops, int32_t n, uint8_t* res, std::string& e) { return retier_re->seabraid_retier(ops, n, res, nullptr, e); });
@@ -25417,7 +25794,7 @@ int main(int argc, char** argv) {
                             if (r != cudaSuccess) e = cudaGetErrorString(r);
                             return r == cudaSuccess;
                         });
-                        ladder_card2 = std::make_unique<strata::core::RemoteRung>(*retier_re);
+                        ladder_card2 = std::make_unique<strata::core::RemoteRung>(*retier_re, src, false);
                         ladder_map = std::make_unique<strata::core::OwnershipMap>();
                         std::string e;
                         if (!ladder_map->init(g.n_layers, g.n_expert, 3, strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e)) {

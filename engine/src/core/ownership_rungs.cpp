@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+
 namespace strata::core {
 
 namespace {
@@ -85,11 +87,21 @@ IoStatus RemoteRung::stage(int32_t layer, int32_t expert, std::vector<uint8_t>& 
         out.clear();
         return IoStatus::kRefused;
     }
+    // A manifest is loaded: main's own read must be the expert the manifest names, or this cell never moves (still served as ever).
+    if (check_ != nullptr && !check_->read_ok(layer, expert, out.data(), out.size(), err)) { out.clear(); return IoStatus::kRefused; }
     return IoStatus::kOk;
 }
 
+IoStatus RemoteRung::replace_from_fallback(int32_t layer, int32_t old_e, int32_t new_e, std::string& err) {
+    if (mover_ == nullptr) { err = "file moves are off for this card"; return IoStatus::kRefused; }
+    ++file_reference_asks_;
+    if (re_.seabraid_closed() != 0) { err = "file moves are off for this card"; ++file_byte_fallbacks_; return IoStatus::kRefused; }
+    const IoStatus status = mover_->move(layer, old_e, new_e, err);
+    if (status == IoStatus::kRefused) ++file_byte_fallbacks_;
+    return status;   // REFUSED = bytes follow in the same swap; the mover maps the helper's answer
+}
+
 IoStatus RemoteRung::replace(int32_t layer, int32_t old_e, int32_t new_e, const std::vector<uint8_t>& bytes, std::string& err) {
-    (void) bytes;   // no blob-load op on the wire yet: the card reads new_e from its own source (same pack, same bytes)
     // An in-place rewrite would be SWAP(old, old), which ExpertCache::replace turns into "not resident"; the map never
     // asks a channel card for one (it closes a torn channel card instead), and this refuses it in case that changes.
     if (old_e == new_e) { err = "an in-place slot rewrite has no wire form"; return IoStatus::kRefused; }
@@ -99,14 +111,59 @@ IoStatus RemoteRung::replace(int32_t layer, int32_t old_e, int32_t new_e, const 
     op.layer_old = layer; op.expert_old = old_e;
     op.layer_new = layer; op.expert_new = new_e;
     uint8_t res = (uint8_t) seabraid::kTierPending;
-    const bool ok = re_.seabraid_retier(&op, 1, &res, nullptr, err);
+    // WHY send the bytes: they are the engine's verified copy, and the helper reads its slot back before it acks, so no
+    // card trusts its own pack read for a placement move (wire v8 kTierSwapBlob, compat 0017).
+    const bool ok = send_bytes_ ? re_.seabraid_retier_blob(op, bytes.data(), bytes.size(), res, err)
+                                : re_.seabraid_retier(&op, 1, &res, nullptr, err);
     switch (re_.seabraid_closed()) {   // seabraid_retier closes the card itself on a timeout or a torn slot
+        case 0: break;
         case 1: return IoStatus::kTimeout;
+        // 2 torn slot or stale residency; 3 the helper exited (the exit watch), 4 a missed layer deadline, 5 a helper error or
+        // bad echo, 6 gone at start: every other code is a card that cannot take this move, and a round that was not acked is a
+        // failed one, never a refusal the map would retry on a card that is gone.
         case 2: return IoStatus::kFailed;
-        default: break;
+        default:
+            if (send_bytes_) return IoStatus::kFailed;
+            break;
     }
     if (ok && res == (uint8_t) seabraid::kTierApplied) return IoStatus::kOk;
     return IoStatus::kRefused;   // kTierRejected: the helper refused before touching the slot
+}
+
+IoStatus FallbackRung::stage(int32_t layer, int32_t expert, std::vector<uint8_t>& out, std::string& err) {
+    out.resize((size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+    const bool ram = src_.has_resident(layer, expert);
+    if (!src_.copy_blob(layer, expert, out.data())) {   // a read touches nothing: refused
+        err = "the engine could not read layer " + std::to_string(layer) + " expert " + std::to_string(expert);
+        out.clear();
+        return IoStatus::kRefused;
+    }
+    if (check_ != nullptr && !check_->read_ok(layer, expert, out.data(), out.size(), err)) { out.clear(); return IoStatus::kRefused; }
+    ++(ram ? ram_hits_ : file_reads_);
+    return IoStatus::kOk;
+}
+
+IoStatus FallbackRung::replace(int32_t layer, int32_t old_e, int32_t new_e, const std::vector<uint8_t>& bytes, std::string& err) {
+    if (old_e == new_e || bytes.size() != (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer)) {
+        err = "the fallback takes one same-layer swap of a whole blob";
+        return IoStatus::kRefused;
+    }
+    if (src_.ram_queued(layer, old_e) || src_.ram_queued(layer, new_e)) {   // a RAM_ADAPT2 read owns that place this window
+        err = "a RAM read is queued for layer " + std::to_string(layer) + " expert " + std::to_string(old_e) + " or " + std::to_string(new_e);
+        return IoStatus::kRefused;
+    }
+    // WHY ACK without touching RAM otherwise: F serves every cell from the pack, so "F now serves new" is already true;
+    // a failed install below leaves the copy exactly as it was (install_resident is one copy into a 1:1 place, or nothing).
+    if (excludes_helper_ram_ && src_.has_resident(layer, old_e) && !src_.has_resident(layer, new_e)) {
+        if (src_.replace_resident_from(layer, new_e, old_e, bytes.data())) {
+            ++ram_installs_;
+        } else {   // WHY count and say: a silent miss reads as "RAM follows" while the arriving expert is quietly served from the pack
+            ++ram_install_misses_;
+            std::fprintf(stderr, "strata serve: WARN placement: the RAM copy could not take layer %d expert %d (swap still commits; served from the pack), %lld so far\n",
+                         (int) layer, (int) new_e, (long long) ram_install_misses_);
+        }
+    }
+    return IoStatus::kOk;
 }
 
 std::vector<int8_t> derive_rungs(const std::vector<int32_t>& host_res, const RemoteExperts& card2, int64_t layers, int64_t experts,

@@ -945,6 +945,10 @@ public:
     /// STRATA_RAM_ADAPT: the same move as replace_resident, but `in` is copied out of the finished stage buffer
     /// a demand read left it in (no file read).  False, nothing changed, when `in` is not staged or still filling.
     bool replace_resident_staged(int64_t layer, int64_t in, int64_t out);
+    /// Pyramid (the fallback rung): the same move, with `in`'s bytes supplied by the caller (`bytes`, blob_bytes(layer) of
+    /// them: a verified copy the placement round staged), so no file read.  Same preconditions; false, nothing changed, when
+    /// any fails.  The public face of install_resident.
+    bool replace_resident_from(int64_t layer, int64_t in, int64_t out, const uint8_t* bytes) { return install_resident(layer, in, out, bytes); }
     int64_t ram_adapts() const { return ram_adapts_; }
     int64_t ram_staged() const { return ram_staged_; }   ///< of ram_adapts(): copied out of a stage buffer
     // ---- 149-prefetch (STRATA_RAM_ADAPT2): the same promotion, staged.  `ram_stage` queues the read of `in` on an I/O thread
