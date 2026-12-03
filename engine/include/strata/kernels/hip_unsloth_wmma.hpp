@@ -317,4 +317,17 @@ bool hip_grouped_wmma_i8_down(int d_type, int64_t n_embd, int64_t n_ff,
                               const void* h_q8_1, float* out, void* stream,
                               int64_t grid_groups = 0);
 
+/// Full grouped expert MLP (gate/up + SwiGLU + q8_1 + down) for `STRATA_VERIFY_WMMA_MOE=1`
+/// on RDNA4 gfx12 Wave32 INT8 WMMA (`gu_type` in {8=Q8_0, 14=Q6_K}, `d_type` in {7=Q5_1, 8=Q8_0, 12=Q4_K}).
+/// Uses Wave32 INT8 WMMA when a 16-entry token tile has nt >= 8 and Wave32 DP4A when nt < 8.
+/// Validates all host preconditions before launching; returns false cleanly without touching scratch/out.
+bool hip_grouped_wmma_i8_verify_moe(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                                   std::size_t gu_row, std::size_t up_off,
+                                   std::size_t d_row, std::size_t down_off,
+                                   const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                                   int64_t cap_groups, int64_t cap_entries,
+                                   const void* x_q8_1, void* h_q8_1, float* out, void* stream,
+                                   int64_t grid_groups = 0);
+
 }  // namespace strata::kernels::hip_unsloth

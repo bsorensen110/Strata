@@ -13,6 +13,7 @@
 
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
+#include "strata/kernels/native_wmma_gfx12.hpp"
 
 #define GGML_COMMON_DECL_HIP
 #include "strata/quant/strata-quant-common.h"
@@ -54,15 +55,39 @@ __device__ __forceinline__ void q4k_scale_min(
     }
 }
 
-__device__ __forceinline__ int dot_s_x_8(const int wq[8], const int2 s_x_blk[4][17], int col) {
+template <int M0, int M1>
+__device__ __forceinline__ int dot_s_x_range(
+    const int wq[8], const int2 s_x_blk[4][17], int col) {
     int sumi = 0;
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = M0; m < M1; ++m) {
         const int2 xv = s_x_blk[m][col];
         sumi = hip_dp4a(wq[2 * m + 0], xv.x, sumi);
         sumi = hip_dp4a(wq[2 * m + 1], xv.y, sumi);
     }
     return sumi;
+}
+
+__device__ __forceinline__ int dot_s_x_8(const int wq[8], const int2 s_x_blk[4][17], int col) {
+    return dot_s_x_range<0, 4>(wq, s_x_blk, col);
+}
+
+__device__ __forceinline__ void unpack_q6k_8(
+    const block_q6_K* wb, int qb, int slot8, int& w0, int& w1) {
+    const int half = qb >> 2;
+    const int ni = (qb >> 1) & 1;
+    const int quad = qb & 1;
+    const int ql_shift = 4 * ni;
+    const int qh_shift = 2 * quad + 4 * ni;
+    const int idx32 = 8 * slot8;
+    const uint8_t* qlp = wb->ql + 64 * half + 32 * quad + idx32;
+    const uint8_t* qhp = wb->qh + 32 * half + idx32;
+    const uint32_t ql0 = static_cast<uint32_t>(hip_ld_b2(qlp, 0));
+    const uint32_t ql1 = static_cast<uint32_t>(hip_ld_b2(qlp, 1));
+    const uint32_t qh0 = static_cast<uint32_t>(hip_ld_b2(qhp, 0));
+    const uint32_t qh1 = static_cast<uint32_t>(hip_ld_b2(qhp, 1));
+    w0 = q6k_unpack_word_i8(ql0, qh0, ql_shift, qh_shift);
+    w1 = q6k_unpack_word_i8(ql1, qh1, ql_shift, qh_shift);
 }
 
 template <bool USE_ENT_TOK>
@@ -169,7 +194,7 @@ __device__ __forceinline__ void wmma_stage_step(
                 acc[i] = fmaf(dx_col, fmaf(dw, static_cast<float>(ci[i]), mw * sumu_col), acc[i]);
             }
         }
-    } else {
+    } else if constexpr (TY == 12) {
         // Q4_K (144 B / 256 elems): stage_blks == 8
         (void) stage_blks;
         const int kbx = k_blk0 >> 3;
@@ -235,6 +260,47 @@ __device__ __forceinline__ void wmma_stage_step(
             const float mw = __shfl(my_m, src_lane, 32);
             acc[i] = fmaf(dw, sumf_d[i], fmaf(-mw, sumf_m[i], acc[i]));
         }
+    } else if constexpr (TY == 14) {
+        // Q6_K (210 B / 256 elems): stage_blks == 8; centered int8 (q6 - 32) needs no s_sumu offset.
+        (void) stage_blks;
+        (void) s_sumu;
+        const int kbx = k_blk0 >> 3;
+        float my_d = 0.0f;
+        const block_q6_K* wb = nullptr;
+        if (w_row_ptr != nullptr) {
+            wb = reinterpret_cast<const block_q6_K*>(w_row_ptr) + kbx;
+            my_d = __half2float(wb->d);
+        }
+        float sumf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int qb = 0; qb < 8; ++qb) {
+            const float dx_col = s_dx[qb][l16];
+#pragma unroll
+            for (int half16 = 0; half16 < 2; ++half16) {
+                frag_t a = {0, 0};
+                int my_sc = 0;
+                if (wb != nullptr) {
+                    int w0 = 0, w1 = 0;
+                    unpack_q6k_8(wb, qb, 2 * half16 + hi, w0, w1);
+                    a = frag_t{w0, w1};
+                    my_sc = static_cast<int>(wb->scales[2 * qb + half16]);
+                }
+                const int2 x = s_x[qb][2 * half16 + hi][l16];
+                const frag_t b = {x.x, x.y};
+                i32x8_t ci = {0, 0, 0, 0, 0, 0, 0, 0};
+                ci = Traits::mma(a, b, ci);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int sc_i = __shfl(my_sc, 8 * hi + i, 32);
+                    sumf[i] = fmaf(dx_col, static_cast<float>(ci[i] * sc_i), sumf[i]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float dw = __shfl(my_d, 8 * hi + i, 32);
+            acc[i] = fmaf(dw, sumf[i], acc[i]);
+        }
     }
 }
 
@@ -284,7 +350,7 @@ __device__ __forceinline__ void dp4a_stage_step(
                                     fmaf(dm.x, static_cast<float>(sumi), dm.y * static_cast<float>(s_sumu[sl][c])),
                                     acc_dp[p][c]);
             }
-        } else {
+        } else if constexpr (TY == 12) {
             const auto* wb = reinterpret_cast<const block_q4_K*>(w_row) + (k_blk0 >> 3);
             const float2 dm = __half22float2(wb->dm);
             const uint32_t sc0 = static_cast<uint32_t>(hip_ld_b2(wb->scales, 0));
@@ -305,6 +371,22 @@ __device__ __forceinline__ void dp4a_stage_step(
                 const int sumi = dot_s_x_8(wq, s_x[sl], c);
                 acc_dp[p][c] = fmaf(s_dx[sl][c],
                                     fmaf(d_sc, static_cast<float>(sumi), -m_sc * static_cast<float>(s_sumu[sl][c])),
+                                    acc_dp[p][c]);
+            }
+        } else if constexpr (TY == 14) {
+            const auto* wb = reinterpret_cast<const block_q6_K*>(w_row) + (k_blk0 >> 3);
+            const float dw = __half2float(wb->d);
+            unpack_q6k_8(wb, sl, 0, wq[0], wq[1]);
+            unpack_q6k_8(wb, sl, 1, wq[2], wq[3]);
+            unpack_q6k_8(wb, sl, 2, wq[4], wq[5]);
+            unpack_q6k_8(wb, sl, 3, wq[6], wq[7]);
+            const int sc0 = static_cast<int>(wb->scales[2 * sl + 0]);
+            const int sc1 = static_cast<int>(wb->scales[2 * sl + 1]);
+            for (int c = 0; c < nt; ++c) {
+                const int sumi0 = dot_s_x_range<0, 2>(wq, s_x[sl], c);
+                const int sumi1 = dot_s_x_range<2, 4>(wq, s_x[sl], c);
+                acc_dp[p][c] = fmaf(dw * s_dx[sl][c],
+                                    static_cast<float>(sumi0 * sc0 + sumi1 * sc1),
                                     acc_dp[p][c]);
             }
         }
@@ -575,9 +657,82 @@ unsigned compute_grid_y(int64_t cap_groups, int64_t grid_groups) {
 }
 
 bool type_shape_ok(int ggml_type, int64_t k_dim) noexcept {
-    if (k_dim <= 0 || (k_dim % 32) != 0) return false;
-    if (ggml_type == 12) return (k_dim % 256) == 0;
-    return ggml_type == 7 || ggml_type == 8;
+    return verify_wmma_moe_type_shape_ok(ggml_type, k_dim);
+}
+
+bool launch_gu_swiglu_i8(int gu_type, int64_t n_embd, int64_t n_ff,
+                         std::size_t gu_row, std::size_t up_off,
+                         const unsigned long long* grp_ptr, const int32_t* grp_start,
+                         const int32_t* n_groups, const int32_t* ent_tok,
+                         int64_t cap_groups, int64_t cap_entries,
+                         const void* x_q8_1, void* h_q8_1, void* stream,
+                         int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries < 8 || n_ff <= 0 || (n_ff % 32) != 0) return false;
+    if (!type_shape_ok(gu_type, n_embd) || gu_row == 0u || up_off == 0u) return false;
+    if (!grp_ptr || !grp_start || !n_groups || !ent_tok || !x_q8_1 || !h_q8_1) return false;
+
+    const unsigned gy = compute_grid_y(cap_groups, grid_groups);
+    const dim3 grid(static_cast<unsigned>(n_ff / 32), gy, 1);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
+    auto* hq = static_cast<block_q8_1*>(h_q8_1);
+
+    switch (gu_type) {
+        case 7:
+            hip_grouped_wmma_i8_gu_swiglu_kernel<7><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
+            break;
+        case 8:
+            hip_grouped_wmma_i8_gu_swiglu_kernel<8><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
+            break;
+        case 12:
+            hip_grouped_wmma_i8_gu_swiglu_kernel<12><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
+            break;
+        case 14:
+            hip_grouped_wmma_i8_gu_swiglu_kernel<14><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
+            break;
+        default:
+            return false;
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_down_i8(int d_type, int64_t n_embd, int64_t n_ff,
+                    std::size_t d_row, std::size_t down_off,
+                    const unsigned long long* grp_ptr, const int32_t* grp_start,
+                    const int32_t* n_groups, const int32_t* ent_dst,
+                    int64_t cap_groups, int64_t cap_entries,
+                    const void* h_q8_1, float* out, void* stream,
+                    int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries < 8 || n_embd <= 0) return false;
+    if (d_type == 14 || !type_shape_ok(d_type, n_ff) || d_row == 0u || down_off == 0u) return false;
+    if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
+
+    const unsigned gy = compute_grid_y(cap_groups, grid_groups);
+    const dim3 grid(static_cast<unsigned>((n_embd + 63) / 64), gy, 1);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const auto* hq = static_cast<const block_q8_1*>(h_q8_1);
+
+    switch (d_type) {
+        case 7:
+            hip_grouped_wmma_i8_down_kernel<7><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, n_embd, n_ff, d_row, down_off, out);
+            break;
+        case 8:
+            hip_grouped_wmma_i8_down_kernel<8><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, n_embd, n_ff, d_row, down_off, out);
+            break;
+        case 12:
+            hip_grouped_wmma_i8_down_kernel<12><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, n_embd, n_ff, d_row, down_off, out);
+            break;
+        default:
+            return false;
+    }
+    return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace
@@ -605,34 +760,10 @@ bool hip_grouped_wmma_i8_gu_swiglu(int gu_type, int64_t n_embd, int64_t n_ff,
                                    int64_t cap_groups, int64_t cap_entries,
                                    const void* x_q8_1, void* h_q8_1, void* stream,
                                    int64_t grid_groups) {
-    if (!hip_grouped_wmma_i8_enabled()) return false;
-    if (cap_groups <= 0 || cap_entries < 8 || n_ff <= 0 || (n_ff % 32) != 0) return false;
-    if (!type_shape_ok(gu_type, n_embd) || gu_row == 0u || up_off == 0u) return false;
-    if (!grp_ptr || !grp_start || !n_groups || !ent_tok || !x_q8_1 || !h_q8_1) return false;
-
-    const unsigned gy = compute_grid_y(cap_groups, grid_groups);
-    const dim3 grid(static_cast<unsigned>(n_ff / 32), gy, 1);
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
-    auto* hq = static_cast<block_q8_1*>(h_q8_1);
-
-    switch (gu_type) {
-        case 7:
-            hip_grouped_wmma_i8_gu_swiglu_kernel<7><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
-            break;
-        case 8:
-            hip_grouped_wmma_i8_gu_swiglu_kernel<8><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
-            break;
-        case 12:
-            hip_grouped_wmma_i8_gu_swiglu_kernel<12><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_tok, xq, n_embd, n_ff, gu_row, up_off, hq);
-            break;
-        default:
-            return false;
-    }
-    return hipGetLastError() == hipSuccess;
+    if (!hip_grouped_wmma_i8_enabled() || gu_type == 14) return false;
+    return launch_gu_swiglu_i8(gu_type, n_embd, n_ff, gu_row, up_off, grp_ptr, grp_start,
+                               n_groups, ent_tok, cap_groups, cap_entries, x_q8_1, h_q8_1,
+                               stream, grid_groups);
 }
 
 bool hip_grouped_wmma_i8_down(int d_type, int64_t n_embd, int64_t n_ff,
@@ -643,32 +774,35 @@ bool hip_grouped_wmma_i8_down(int d_type, int64_t n_embd, int64_t n_ff,
                               const void* h_q8_1, float* out, void* stream,
                               int64_t grid_groups) {
     if (!hip_grouped_wmma_i8_enabled()) return false;
-    if (cap_groups <= 0 || cap_entries < 8 || n_embd <= 0) return false;
-    if (!type_shape_ok(d_type, n_ff) || d_row == 0u || down_off == 0u) return false;
-    if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
+    return launch_down_i8(d_type, n_embd, n_ff, d_row, down_off, grp_ptr, grp_start,
+                          n_groups, ent_dst, cap_groups, cap_entries, h_q8_1, out,
+                          stream, grid_groups);
+}
 
-    const unsigned gy = compute_grid_y(cap_groups, grid_groups);
-    const dim3 grid(static_cast<unsigned>((n_embd + 63) / 64), gy, 1);
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const auto* hq = static_cast<const block_q8_1*>(h_q8_1);
+bool hip_grouped_wmma_i8_verify_moe(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                                   std::size_t gu_row, std::size_t up_off,
+                                   std::size_t d_row, std::size_t down_off,
+                                   const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                                   int64_t cap_groups, int64_t cap_entries,
+                                   const void* x_q8_1, void* h_q8_1, float* out, void* stream,
+                                   int64_t grid_groups) {
+    if (!hip_device_is_gfx12_wmma()) return false;
+    if (gu_type != 8 && gu_type != 14) return false;
+    if (d_type != 7 && d_type != 8 && d_type != 12) return false;
+    if (cap_groups <= 0 || cap_entries < 8 || n_embd <= 0 || n_ff <= 0 || (n_ff % 32) != 0) return false;
+    if (!type_shape_ok(gu_type, n_embd) || !type_shape_ok(d_type, n_ff)) return false;
+    if (gu_row == 0u || up_off == 0u || d_row == 0u || down_off == 0u) return false;
+    if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !ent_tok || !x_q8_1 || !h_q8_1 || !out) return false;
 
-    switch (d_type) {
-        case 7:
-            hip_grouped_wmma_i8_down_kernel<7><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_dst, hq, n_embd, n_ff, d_row, down_off, out);
-            break;
-        case 8:
-            hip_grouped_wmma_i8_down_kernel<8><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_dst, hq, n_embd, n_ff, d_row, down_off, out);
-            break;
-        case 12:
-            hip_grouped_wmma_i8_down_kernel<12><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_dst, hq, n_embd, n_ff, d_row, down_off, out);
-            break;
-        default:
-            return false;
+    if (!launch_gu_swiglu_i8(gu_type, n_embd, n_ff, gu_row, up_off, grp_ptr, grp_start,
+                             n_groups, ent_tok, cap_groups, cap_entries, x_q8_1, h_q8_1,
+                             stream, grid_groups)) {
+        return false;
     }
-    return hipGetLastError() == hipSuccess;
+    return launch_down_i8(d_type, n_embd, n_ff, d_row, down_off, grp_ptr, grp_start,
+                          n_groups, ent_dst, cap_groups, cap_entries, h_q8_1, out,
+                          stream, grid_groups);
 }
 
 }  // namespace strata::kernels::hip_unsloth

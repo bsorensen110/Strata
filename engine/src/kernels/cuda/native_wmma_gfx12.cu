@@ -3,6 +3,9 @@
 
 #include "strata/kernels/native_wmma_gfx12.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_unsloth_wmma.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -340,11 +343,28 @@ bool native_wmma_dense_q6_k(const void* weights, const void* x_q8_1, float* y,
 #endif
 }
 
-bool native_wmma_expert_grouped(const NativeExpertLayout&, const unsigned long long*, const int32_t*,
-                                const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
-                                const void*, void*, float*, void*) {
-    // MoE INT8 WMMA dispatch point for Q8_0/Q6_K grouped experts (opt-in STRATA_VERIFY_WMMA_MOE=1).
+bool native_wmma_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                                int64_t cap_groups, int64_t cap_entries,
+                                const void* x_q8_1, void* scratch, float* out, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_BUILD_GFX12_WMMA
+    if (!native_wmma_gfx12_available()) return false;
+    if (!verify_wmma_moe_layout_eligible(L, cap_groups, cap_entries, grp_ptr, grp_start, n_groups,
+                                         ent_dst, ent_tok, x_q8_1, scratch, out)) {
+        return false;
+    }
+    std::size_t hq_off = 0u;
+    if (!verify_wmma_moe_scratch_hq_offset(cap_entries, L.n_ff, hq_off)) return false;
+    void* hq = static_cast<uint8_t*>(scratch) + hq_off;
+    return hip_unsloth::hip_grouped_wmma_i8_verify_moe(
+        L.gu_type, L.d_type, L.n_embd, L.n_ff, L.gu_row, L.up_off, L.d_row, L.down_off,
+        grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+        x_q8_1, hq, out, stream, 0);
+#else
+    (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok;
+    (void) cap_groups; (void) cap_entries; (void) x_q8_1; (void) scratch; (void) out; (void) stream;
     return false;
+#endif
 }
 
 void native_wmma_gfx12_emulate_16x16x16_i8(const int8_t a_lane[32][8], const int8_t b_lane[32][8],
