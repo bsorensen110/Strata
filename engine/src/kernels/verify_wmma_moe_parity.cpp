@@ -10,9 +10,13 @@
 // empty/unused groups, sentinel preservation, negative precondition fallback, and rel <= 2.4e-5
 // with s2_expert_grouped-style differing float/byte reporting.
 
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_wmma_gfx12.hpp"
+#include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/shared_expert.hpp"
 
 #include <cuda_runtime.h>
 
@@ -618,6 +622,200 @@ int run_child_generic(int fd) {
     return 0;
 }
 
+struct SharedCaseResult {
+    int n_tok = 0;
+    std::vector<float> out_alias;   // shared_expert_multi with x_q8_1_ready=nullptr (uses gate scratch for hq) & gate_deferred=1
+    std::vector<float> out_qdedup;  // shared_expert_multi with x_q8_1_ready!=nw.q8_1 (uses nw.q8_1 for hq) & scalar bf16 gate
+    std::vector<float> cpu_alias;
+    std::vector<float> cpu_qdedup;
+};
+
+SharedCaseResult run_one_shared_q80_case(int n_tok, bool compute_cpu_ref, bool also_test_direct_and_negative) {
+    constexpr int64_t n_embd = 2560;
+    constexpr int64_t n_ff = 640;
+    const std::size_t gu_bytes = static_cast<std::size_t>(n_ff) * static_cast<std::size_t>(n_embd / 32) * 34u;
+    const std::size_t d_bytes = static_cast<std::size_t>(n_embd) * static_cast<std::size_t>(n_ff / 32) * 34u;
+
+    std::mt19937 rng(0x5800u + static_cast<uint32_t>(n_tok));
+    std::vector<uint8_t> h_wg(gu_bytes), h_wu(gu_bytes), h_wd(d_bytes);
+    fill_q8_0_rows(h_wg.data(), n_ff, n_embd, 0.002f, rng);
+    fill_q8_0_rows(h_wu.data(), n_ff, n_embd, 0.002f, rng);
+    fill_q8_0_rows(h_wd.data(), n_embd, n_ff, 0.002f, rng);
+
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+    std::vector<float> h_x(static_cast<std::size_t>(n_tok) * n_embd);
+    std::vector<uint16_t> h_xb(static_cast<std::size_t>(n_tok) * n_embd);
+    std::vector<uint16_t> h_gi(static_cast<std::size_t>(n_embd));
+    for (std::size_t i = 0; i < h_x.size(); ++i) {
+        h_x[i] = xdist(rng);
+        h_xb[i] = bf16_from_f32(h_x[i]);
+    }
+    for (uint16_t& v : h_gi) v = bf16_from_f32(xdist(rng));
+
+    uint8_t *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr;
+    uint8_t *d_q8 = nullptr, *d_pre_q8 = nullptr;
+    float *d_x = nullptr, *d_gate = nullptr, *d_up = nullptr, *d_g = nullptr, *d_oa = nullptr, *d_ob = nullptr;
+    uint16_t *d_xb = nullptr, *d_gi = nullptr;
+
+    const std::size_t q8_bytes = native_q8_1_bytes(static_cast<int>(n_embd), n_tok);
+    const std::size_t hq_bytes = native_q8_1_bytes(static_cast<int>(n_ff), n_tok);
+    const std::size_t out_floats = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(n_embd);
+    const std::size_t gu_floats = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(n_ff);
+
+    ck(cudaMalloc(&d_wg, gu_bytes), "sh malloc wg");
+    ck(cudaMalloc(&d_wu, gu_bytes), "sh malloc wu");
+    ck(cudaMalloc(&d_wd, d_bytes), "sh malloc wd");
+    ck(cudaMalloc(&d_q8, q8_bytes), "sh malloc q8");
+    ck(cudaMalloc(&d_pre_q8, q8_bytes), "sh malloc pre_q8");
+    ck(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "sh malloc x");
+    ck(cudaMalloc(&d_xb, h_xb.size() * sizeof(uint16_t)), "sh malloc xb");
+    ck(cudaMalloc(&d_gi, h_gi.size() * sizeof(uint16_t)), "sh malloc gi");
+    ck(cudaMalloc(&d_gate, std::max(gu_floats * sizeof(float), hq_bytes)), "sh malloc gate");
+    ck(cudaMalloc(&d_up, gu_floats * sizeof(float)), "sh malloc up");
+    ck(cudaMalloc(&d_g, static_cast<std::size_t>(n_tok) * sizeof(float)), "sh malloc g");
+    ck(cudaMalloc(&d_oa, out_floats * sizeof(float)), "sh malloc oa");
+    ck(cudaMalloc(&d_ob, out_floats * sizeof(float)), "sh malloc ob");
+
+    ck(cudaMemcpy(d_wg, h_wg.data(), gu_bytes, cudaMemcpyHostToDevice), "sh h2d wg");
+    ck(cudaMemcpy(d_wu, h_wu.data(), gu_bytes, cudaMemcpyHostToDevice), "sh h2d wu");
+    ck(cudaMemcpy(d_wd, h_wd.data(), d_bytes, cudaMemcpyHostToDevice), "sh h2d wd");
+    ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "sh h2d x");
+    ck(cudaMemcpy(d_xb, h_xb.data(), h_xb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "sh h2d xb");
+    ck(cudaMemcpy(d_gi, h_gi.data(), h_gi.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "sh h2d gi");
+
+    cudaStream_t sh_stream = nullptr;
+    ck(cudaStreamCreateWithFlags(&sh_stream, cudaStreamNonBlocking), "sh stream");
+
+    NativeSharedWeights nw{};
+    nw.gate_type = 8;
+    nw.up_type = 8;
+    nw.down_type = 8;
+    nw.gate_data = d_wg;
+    nw.up_data = d_wu;
+    nw.down_data = d_wd;
+    nw.q8_1 = d_q8;
+
+    ck(cudaMemsetAsync(d_oa, 0xA5, out_floats * sizeof(float), sh_stream), "sh memset oa");
+    shared_expert_multi(n_tok, d_x, d_xb, nw, d_gi, d_gate, d_up, d_g, d_oa, n_embd, n_ff, sh_stream, nullptr, 1);
+
+    ck(cudaMemsetAsync(d_ob, 0xA5, out_floats * sizeof(float), sh_stream), "sh memset ob");
+    native_quantize_q8_1(d_x, d_pre_q8, static_cast<int>(n_embd), n_tok, sh_stream);
+    shared_expert_multi(n_tok, d_x, d_xb, nw, d_gi, d_gate, d_up, d_g, d_ob, n_embd, n_ff, sh_stream, d_pre_q8, 0);
+    ck(cudaStreamSynchronize(sh_stream), "sh sync");
+
+    SharedCaseResult res;
+    res.n_tok = n_tok;
+    res.out_alias.resize(out_floats);
+    res.out_qdedup.resize(out_floats);
+    ck(cudaMemcpy(res.out_alias.data(), d_oa, out_floats * sizeof(float), cudaMemcpyDeviceToHost), "sh d2h oa");
+    ck(cudaMemcpy(res.out_qdedup.data(), d_ob, out_floats * sizeof(float), cudaMemcpyDeviceToHost), "sh d2h ob");
+
+    if (also_test_direct_and_negative && n_tok >= 8) {
+        ck(cudaMemset(d_oa, 0x5A, out_floats * sizeof(float)), "sh direct sentinel");
+        ck(cudaMemset(d_q8, 0xA5, hq_bytes), "sh direct hq");
+        if (!strata::kernels::hip_unsloth::hip_shared_wmma_i8_q80(
+                n_tok, d_wg, d_wu, d_wd, d_pre_q8, d_q8, d_oa, n_embd, n_ff, sh_stream)) {
+            std::fprintf(stderr, "shared Q8_0 T=%d: direct hip_shared_wmma_i8_q80 returned false\n", n_tok);
+            std::exit(1);
+        }
+        ck(cudaStreamSynchronize(sh_stream), "sh direct sync");
+        std::vector<float> direct_out(out_floats);
+        ck(cudaMemcpy(direct_out.data(), d_oa, out_floats * sizeof(float), cudaMemcpyDeviceToHost), "sh d2h direct");
+        if (std::memcmp(direct_out.data(), res.out_alias.data(), out_floats * sizeof(float)) != 0) {
+            std::fprintf(stderr, "shared Q8_0 T=%d: direct hip_shared_wmma_i8_q80 differed from gated call\n", n_tok);
+            std::exit(1);
+        }
+
+        auto check_sh_reject = [&](const char* lbl, int bt, void* hq_ptr, int64_t be, int64_t bf, const float* bo) {
+            ck(cudaMemset(d_oa, 0xA5, out_floats * sizeof(float)), "sh neg out");
+            ck(cudaMemset(d_q8, 0x5A, hq_bytes), "sh neg hq");
+            const bool launched = strata::kernels::hip_unsloth::hip_shared_wmma_i8_q80(
+                bt, d_wg, d_wu, d_wd, d_pre_q8, hq_ptr, const_cast<float*>(bo), be, bf, sh_stream);
+            if (launched) {
+                std::fprintf(stderr, "shared Q8_0 (%s): expected false return, got true\n", lbl);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(sh_stream), lbl);
+            std::vector<uint8_t> chk_o(out_floats * sizeof(float)), chk_h(hq_bytes);
+            ck(cudaMemcpy(chk_o.data(), d_oa, chk_o.size(), cudaMemcpyDeviceToHost), "sh neg d2h o");
+            ck(cudaMemcpy(chk_h.data(), d_q8, chk_h.size(), cudaMemcpyDeviceToHost), "sh neg d2h h");
+            for (uint8_t b : chk_o) {
+                if (b != 0xA5u) { std::fprintf(stderr, "shared Q8_0 (%s): touched out!\n", lbl); std::exit(1); }
+            }
+            for (uint8_t b : chk_h) {
+                if (b != 0x5Au) { std::fprintf(stderr, "shared Q8_0 (%s): touched hq!\n", lbl); std::exit(1); }
+            }
+        };
+        check_sh_reject("T=7", 7, d_q8, n_embd, n_ff, d_oa);
+        check_sh_reject("hq==xq_alias", n_tok, d_pre_q8, n_embd, n_ff, d_oa);
+        check_sh_reject("unaligned_n_embd", n_tok, d_q8, 272, n_ff, d_oa);
+        check_sh_reject("null_out", n_tok, d_q8, n_embd, n_ff, nullptr);
+    }
+
+    if (compute_cpu_ref) {
+        res.cpu_alias.assign(out_floats, 0.0f);
+        res.cpu_qdedup.assign(out_floats, 0.0f);
+        for (int t = 0; t < n_tok; ++t) {
+            const float* xp = h_x.data() + static_cast<std::size_t>(t) * n_embd;
+            std::vector<float> mid(static_cast<std::size_t>(n_ff));
+            for (int64_t r = 0; r < n_ff; ++r) {
+                const double gv = dequant_row_dot(8, h_wg.data() + static_cast<std::size_t>(r) * (n_embd / 32) * 34u, n_embd, xp);
+                const double uv = dequant_row_dot(8, h_wu.data() + static_cast<std::size_t>(r) * (n_embd / 32) * 34u, n_embd, xp);
+                mid[static_cast<std::size_t>(r)] = static_cast<float>((gv / (1.0 + std::exp(-gv))) * uv);
+            }
+            double gd = 0.0;
+            for (int64_t k = 0; k < n_embd; ++k) {
+                gd += static_cast<double>(xp[k]) * static_cast<double>(f32_from_bf16(h_gi[static_cast<std::size_t>(k)]));
+            }
+            const double gate_s = 1.0 / (1.0 + std::exp(-gd));
+            for (int64_t r = 0; r < n_embd; ++r) {
+                const double dv = dequant_row_dot(8, h_wd.data() + static_cast<std::size_t>(r) * (n_ff / 32) * 34u, n_ff, mid.data());
+                const std::size_t idx = static_cast<std::size_t>(t) * n_embd + static_cast<std::size_t>(r);
+                res.cpu_alias[idx] = static_cast<float>(dv);
+                res.cpu_qdedup[idx] = static_cast<float>(dv * gate_s);
+            }
+        }
+    }
+
+    (void) cudaStreamDestroy(sh_stream);
+    ck(cudaFree(d_wg), "sh free wg");
+    ck(cudaFree(d_wu), "sh free wu");
+    ck(cudaFree(d_wd), "sh free wd");
+    ck(cudaFree(d_q8), "sh free q8");
+    ck(cudaFree(d_pre_q8), "sh free pre_q8");
+    ck(cudaFree(d_x), "sh free x");
+    ck(cudaFree(d_xb), "sh free xb");
+    ck(cudaFree(d_gi), "sh free gi");
+    ck(cudaFree(d_gate), "sh free gate");
+    ck(cudaFree(d_up), "sh free up");
+    ck(cudaFree(d_g), "sh free g");
+    ck(cudaFree(d_oa), "sh free oa");
+    ck(cudaFree(d_ob), "sh free ob");
+    return res;
+}
+
+int run_child_shared_off(int fd) {
+    const uint8_t avail = native_wmma_gfx12_available() ? 1u : 0u;
+    if (!write_all(fd, &avail, sizeof(avail))) return 2;
+    if (!avail) {
+        ::close(fd);
+        return 77;
+    }
+    for (int t : {7, 8, 15, 16}) {
+        const SharedCaseResult r = run_one_shared_q80_case(t, false, false);
+        const uint64_t na = r.out_alias.size();
+        const uint64_t nb = r.out_qdedup.size();
+        if (!write_all(fd, &na, sizeof(na)) ||
+            !write_all(fd, r.out_alias.data(), na * sizeof(float)) ||
+            !write_all(fd, &nb, sizeof(nb)) ||
+            !write_all(fd, r.out_qdedup.data(), nb * sizeof(float))) {
+            return 2;
+        }
+    }
+    ::close(fd);
+    return 0;
+}
+
 int run_child_v2k_gate(int fd) {
     const uint8_t avail = native_wmma_gfx12_available() ? 1u : 0u;
     if (!write_all(fd, &avail, sizeof(avail))) return 2;
@@ -651,9 +849,12 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--child-v2k-gate") == 0) {
         return run_child_v2k_gate(std::atoi(argv[2]));
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--child-shared-off") == 0) {
+        return run_child_shared_off(std::atoi(argv[2]));
+    }
 
     auto spawn_child = [&](const char* arg1, const char* env_moe, const char* env_grouped,
-                           int& read_fd, pid_t& out_pid) -> bool {
+                           const char* env_shared, int& read_fd, pid_t& out_pid) -> bool {
         int pipefd[2]{-1, -1};
         if (::pipe(pipefd) != 0) {
             std::perror("pipe");
@@ -670,6 +871,7 @@ int main(int argc, char** argv) {
             ::close(pipefd[0]);
             ::setenv("STRATA_VERIFY_WMMA_MOE", env_moe, 1);
             ::setenv("STRATA_HIP_GROUPED_WMMA_I8", env_grouped, 1);
+            ::setenv("STRATA_VERIFY_WMMA_SHARED", env_shared, 1);
             char fd_buf[32];
             std::snprintf(fd_buf, sizeof(fd_buf), "%d", pipefd[1]);
             char self_arg[] = "/proc/self/exe";
@@ -687,42 +889,49 @@ int main(int argc, char** argv) {
     };
 
     // Spawn reference subprocesses BEFORE any HIP/CUDA initialization in the parent.
-    int pipefd_gen = -1, fd_v2k_off = -1, fd_v2k_on = -1;
-    pid_t pid = -1, pid_v2k_off = -1, pid_v2k_on = -1;
-    if (!spawn_child("--child-generic", "0", "0", pipefd_gen, pid) ||
-        !spawn_child("--child-v2k-gate", "0", "1", fd_v2k_off, pid_v2k_off) ||
-        !spawn_child("--child-v2k-gate", "1", "1", fd_v2k_on, pid_v2k_on)) {
+    int pipefd_gen = -1, fd_v2k_off = -1, fd_v2k_on = -1, fd_sh_off = -1;
+    pid_t pid = -1, pid_v2k_off = -1, pid_v2k_on = -1, pid_sh_off = -1;
+    if (!spawn_child("--child-generic", "0", "0", "0", pipefd_gen, pid) ||
+        !spawn_child("--child-v2k-gate", "0", "1", "0", fd_v2k_off, pid_v2k_off) ||
+        !spawn_child("--child-v2k-gate", "1", "1", "0", fd_v2k_on, pid_v2k_on) ||
+        !spawn_child("--child-shared-off", "0", "0", "0", fd_sh_off, pid_sh_off)) {
         return 2;
     }
 
     // Configure parent env for candidate path BEFORE touching HIP/CUDA.
     ::setenv("STRATA_VERIFY_WMMA_MOE", "1", 1);
     ::setenv("STRATA_HIP_GROUPED_WMMA_I8", "0", 1);
+    ::setenv("STRATA_VERIFY_WMMA_SHARED", "1", 1);
 
-    uint8_t child_avail = 0u, avail_v2k_off = 0u, avail_v2k_on = 0u;
+    uint8_t child_avail = 0u, avail_v2k_off = 0u, avail_v2k_on = 0u, avail_sh_off = 0u;
     if (!read_all(pipefd_gen, &child_avail, sizeof(child_avail)) ||
         !read_all(fd_v2k_off, &avail_v2k_off, sizeof(avail_v2k_off)) ||
-        !read_all(fd_v2k_on, &avail_v2k_on, sizeof(avail_v2k_on))) {
+        !read_all(fd_v2k_on, &avail_v2k_on, sizeof(avail_v2k_on)) ||
+        !read_all(fd_sh_off, &avail_sh_off, sizeof(avail_sh_off))) {
         std::fprintf(stderr, "verify_wmma_moe_parity: failed reading availability from child\n");
         ::close(pipefd_gen);
         ::close(fd_v2k_off);
         ::close(fd_v2k_on);
+        ::close(fd_sh_off);
         int status = 0;
         ::waitpid(pid, &status, 0);
         ::waitpid(pid_v2k_off, &status, 0);
         ::waitpid(pid_v2k_on, &status, 0);
+        ::waitpid(pid_sh_off, &status, 0);
         return 2;
     }
 
-    if (!native_wmma_gfx12_available() || !child_avail || !avail_v2k_off || !avail_v2k_on) {
+    if (!native_wmma_gfx12_available() || !child_avail || !avail_v2k_off || !avail_v2k_on || !avail_sh_off) {
         std::printf("verify_wmma_moe_parity: SKIP (requires gfx12 Wave32 INT8 WMMA hardware)\n");
         ::close(pipefd_gen);
         ::close(fd_v2k_off);
         ::close(fd_v2k_on);
+        ::close(fd_sh_off);
         int status = 0;
         ::waitpid(pid, &status, 0);
         ::waitpid(pid_v2k_off, &status, 0);
         ::waitpid(pid_v2k_on, &status, 0);
+        ::waitpid(pid_sh_off, &status, 0);
         return 77;
     }
 
@@ -876,6 +1085,49 @@ int main(int argc, char** argv) {
                 "q5k_q36geo_down13_fallback", q36_rel, q36_diff, v2k_on_q36_out.size(),
                 q36_hq_diff, v2k_on_q36_hq.size(), ok_q36 ? "PASS" : "FAIL");
     if (!ok_q36) ++failures;
+
+    // 3. Shared-expert Q8_0 wide-window WMMA (STRATA_VERIFY_WMMA_SHARED=1 vs 0 at 2560x640, T in {7, 8, 15, 16}).
+    std::printf("verify_wmma_moe_parity: STRATA_VERIFY_WMMA_SHARED=1 vs 0 on Q8_0 (2560x640 / 640x2560)\n");
+    for (int t : {7, 8, 15, 16}) {
+        std::vector<float> ref_a, ref_b;
+        uint64_t na = 0, nb = 0;
+        if (!read_all(fd_sh_off, &na, sizeof(na))) {
+            std::fprintf(stderr, "verify_wmma_moe_parity: short read shared ref_a T=%d\n", t);
+            return 2;
+        }
+        ref_a.resize(static_cast<std::size_t>(na));
+        if (!read_all(fd_sh_off, ref_a.data(), ref_a.size() * sizeof(float)) || !read_all(fd_sh_off, &nb, sizeof(nb))) {
+            std::fprintf(stderr, "verify_wmma_moe_parity: short read shared ref_b T=%d\n", t);
+            return 2;
+        }
+        ref_b.resize(static_cast<std::size_t>(nb));
+        if (!read_all(fd_sh_off, ref_b.data(), ref_b.size() * sizeof(float))) {
+            std::fprintf(stderr, "verify_wmma_moe_parity: short read shared payload T=%d\n", t);
+            return 2;
+        }
+
+        const SharedCaseResult cand = run_one_shared_q80_case(t, true, t == 8 || t == 16);
+        std::size_t diff_a = 0, diff_b = 0, dummy_d = 0;
+        const double rel_a = rel_vecs(cand.out_alias, ref_a, diff_a);
+        const double rel_b = rel_vecs(cand.out_qdedup, ref_b, diff_b);
+        const double cpu_a = rel_vecs(cand.out_alias, cand.cpu_alias, dummy_d);
+        const double cpu_b = rel_vecs(cand.out_qdedup, cand.cpu_qdedup, dummy_d);
+        const bool expect_wmma = (t >= 8);
+        const bool ok_a = expect_wmma ? (rel_a <= 2.4e-5 && cpu_a <= 5e-2) : (diff_a == 0);
+        const bool ok_b = expect_wmma ? (rel_b <= 2.4e-5 && cpu_b <= 5e-2) : (diff_b == 0);
+        std::printf("  shared_q80_T%-2d_alias_def    rel=%.3e (cpu_ref %.2e) diff=%zu/%zu floats  %s\n",
+                    t, rel_a, cpu_a, diff_a, cand.out_alias.size(), ok_a ? "PASS" : "FAIL");
+        std::printf("  shared_q80_T%-2d_qdedup_gate  rel=%.3e (cpu_ref %.2e) diff=%zu/%zu floats  %s\n",
+                    t, rel_b, cpu_b, diff_b, cand.out_qdedup.size(), ok_b ? "PASS" : "FAIL");
+        if (!ok_a) ++failures;
+        if (!ok_b) ++failures;
+    }
+    ::close(fd_sh_off);
+    int st_sh = 0;
+    if (::waitpid(pid_sh_off, &st_sh, 0) < 0 || !WIFEXITED(st_sh) || WEXITSTATUS(st_sh) != 0) {
+        std::fprintf(stderr, "verify_wmma_moe_parity: shared child exited abnormally\n");
+        return 2;
+    }
 
     std::printf("verify_wmma_moe_parity: %d failures\n%s\n", failures, failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
