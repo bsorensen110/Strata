@@ -133,8 +133,9 @@ if(STRATA_HIP_GFX906)
   set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
-# llama.cpp's MMQ prompt kernels are no longer in the tree (0.2.16): every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
-# and the FP16 path.  MMQ comparison builds come from the v0.2.15 tag.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_mmq.cmake)
+# By default CUDA and HIP build Strata's own prompt kernels and the FP16 path;
+# STRATA_RESTORE_MMQ opts into the experimental historical HIP MMQ path.
 # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
 # switch STRATA_AMD_COMMUNITY_TUNING: OFF compiles the portable signed-byte dot for gfx1010 again (the SDWA sequence of #4855).
 # The rocBLAS tables are switched at run time (STRATA_AMD_COMMUNITY_TUNING=0).
@@ -213,6 +214,10 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 # token gates identical).  arm64 was OFF until the gate/up loop's store-forwarding stall was fixed (OWN-2N2); the Spark pool decode then measured
 # 0.992 of ggml's over 18 interleaved pairs.  -DSTRATA_OWN_CPU_QUANT=OFF builds the ggml-cpu pool.
 option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quant) instead of ggml-cpu's type traits" ON)
+if(STRATA_RESTORE_MMQ AND STRATA_ENABLE_HIP AND
+   (NOT STRATA_NATIVE_EXPERTS OR STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT))
+  message(FATAL_ERROR "STRATA_RESTORE_MMQ on HIP requires STRATA_NATIVE_EXPERTS=ON, STRATA_BUILD_TESTS=OFF and STRATA_OWN_CPU_QUANT=ON; it cannot mix its pinned GGML with another GGML build")
+endif()
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
@@ -850,7 +855,11 @@ if(STRATA_NATIVE_EXPERTS)
     strata_ggml_configure_root()
   else()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # (what strata_ggml_configure_root sets for the whole project)
-    message(STATUS "Strata: no ggml in this build (own CPU pool, no MMQ, tests off)")
+    if(STRATA_RESTORE_MMQ AND STRATA_ENABLE_HIP)
+      message(STATUS "Strata: own CPU pool; restored MMQ uses a separate pinned GGML base")
+    else()
+      message(STATUS "Strata: no ggml in this build (own CPU pool, no MMQ, tests off)")
+    endif()
   endif()
   strata_cpu_native_experts()
   strata_quant_layer()
