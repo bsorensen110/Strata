@@ -1,5 +1,6 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/remote_expert_plan.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -17,16 +19,16 @@ namespace strata::core {
 
 class RemoteExpertsConcurrencyTestAccess {
 public:
-    static bool attach(RemoteExperts& re, const std::string& suffix, std::string& err) {
+    static bool attach(RemoteExperts& re, const std::string& suffix, std::string& err, int experts = 2) {
         auto ch = std::make_unique<seabraid::Channel>();
         const std::string name = "/strata-m4-concurrency-" + std::to_string((long long) getpid()) + suffix;
-        if (!ch->create(name, strata::kernels::cpu::H, 128, 1, 2, strata::kernels::kWindowMaxT, 64, err, 1, 1))
+        if (!ch->create(name, strata::kernels::cpu::H, 128, 1, experts, strata::kernels::kWindowMaxT, 64, err, 1, 1))
             return false;
         re.bl_ = std::move(ch);
-        re.n_expert_ = 2;
+        re.n_expert_ = experts;
         {
             std::unique_lock<std::shared_mutex> lock(re.bl_state_mu_);
-            re.bl_held_.assign(2, 1);
+            re.bl_held_.assign((size_t) experts, 1);
             re.layers_present_.assign(1, 1);
         }
         re.owned_.resize(128);
@@ -59,6 +61,9 @@ public:
 
     static void answer(RemoteExperts& re) { re.bl_->pf_answer(1); }
     static void abandon_layer(RemoteExperts& re) { re.bl_pending_ = false; }
+    static uint64_t request_seq(const RemoteExperts& re) {
+        return re.bl_->header()->req_seq.load(std::memory_order_acquire);
+    }
     static bool prompt_dead(const RemoteExperts& re) { return re.pf_dead_.load(std::memory_order_acquire); }
 };
 
@@ -127,9 +132,67 @@ bool returned_bytes_case(bool per_token) {
     return ok;
 }
 
+bool helper_bypass_case() {
+    using namespace strata::core;
+    if (remote_helper_selection_bypassed(1, 0) || remote_helper_selection_bypassed(1, 1) ||
+        remote_helper_selection_bypassed(2, 1) || remote_helper_selection_bypassed(0, 3)) return false;
+    if (setenv("STRATA_REMOTE_MIN_PICKS", "3", 1) != 0 || remote_min_picks() != 3) return false;
+    RemoteExperts re;
+    std::string err;
+    if (!RemoteExpertsConcurrencyTestAccess::attach(re, "-bypass", err, 4)) {
+        std::fprintf(stderr, "channel setup failed: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> x((size_t) strata::kernels::cpu::H, 0.0f);
+    int32_t ids[10];
+    int32_t kind[10];
+    uint8_t helper_skip[10];
+    std::fill(std::begin(kind), std::end(kind), -1);
+    auto verify_bypass = [&](int distinct) {
+        std::fill(std::begin(ids), std::end(ids), -1);
+        std::fill(std::begin(helper_skip), std::end(helper_skip), 0);
+        if (distinct == 1) {
+            ids[0] = ids[1] = ids[2] = 0;
+        } else {
+            ids[0] = ids[2] = 0;
+            ids[1] = ids[3] = 1;
+        }
+        for (size_t i = 0; i < std::size(ids); ++i)
+            if (ids[i] >= 0) helper_skip[i] = 1;
+        if (!remote_helper_selection_bypassed(distinct, remote_min_picks())) return false;
+        const uint64_t before = RemoteExpertsConcurrencyTestAccess::request_seq(re);
+        if (!re.begin(0, x.data(), ids, 1, 10, kind, nullptr, err, nullptr, helper_skip)) return false;
+        if (RemoteExpertsConcurrencyTestAccess::request_seq(re) != before || re.computed() != 0)
+            return false;
+        for (size_t i = 0; i < std::size(ids); ++i)
+            if (ids[i] >= 0 && re.owns(i)) return false;
+        return true;
+    };
+    if (!verify_bypass(1) || !verify_bypass(2)) {
+        RemoteExpertsConcurrencyTestAccess::abandon_layer(re);
+        re.close();
+        return false;
+    }
+    std::fill(std::begin(ids), std::end(ids), -1);
+    std::fill(std::begin(helper_skip), std::end(helper_skip), 0);
+    ids[0] = 0; ids[1] = 1; ids[2] = 2;
+    const uint64_t before = RemoteExpertsConcurrencyTestAccess::request_seq(re);
+    const bool routed = !remote_helper_selection_bypassed(3, remote_min_picks()) &&
+                        re.begin(0, x.data(), ids, 1, 10, kind, nullptr, err, nullptr, helper_skip) &&
+                        RemoteExpertsConcurrencyTestAccess::request_seq(re) == before + 1 &&
+                        re.computed() == 3 && re.owns(0) && re.owns(1) && re.owns(2);
+    RemoteExpertsConcurrencyTestAccess::abandon_layer(re);
+    re.close();
+    return routed;
+}
+
 }  // namespace
 
 int main() {
+    if (!helper_bypass_case()) {
+        std::fprintf(stderr, "helper min-picks bypass did not preserve request ownership\n");
+        return 1;
+    }
     if (!returned_bytes_case(false) || !returned_bytes_case(true)) {
         std::fprintf(stderr, "remote helper wire-byte accounting did not match the returned rows\n");
         return 1;

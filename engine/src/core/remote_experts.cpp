@@ -45,6 +45,7 @@ namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
 constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
+constexpr size_t kDecodeGraphCacheMax = 256;
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -94,6 +95,10 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
 RemoteExperts::RemoteExperts() {
     const char* profile = std::getenv("STRATA_REMOTE_PROFILE");
     remote_profile_ = profile != nullptr && std::strcmp(profile, "1") == 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    const char* graph = std::getenv("STRATA_REMOTE_CUDA_GRAPH");
+    remote_cuda_graph_ = graph != nullptr && std::strcmp(graph, "1") == 0;
+#endif
     if (remote_profile_) {
         const char* every = std::getenv("STRATA_REMOTE_PROFILE_EVERY");
         if (every != nullptr && every[0] != '\0') {
@@ -105,6 +110,12 @@ RemoteExperts::RemoteExperts() {
     }
 }
 RemoteExperts::~RemoteExperts() { close(); }
+
+void RemoteExperts::clear_decode_graphs() noexcept {
+    for (auto& entry : decode_graphs_)
+        if (entry.exec != nullptr) (void) cudaGraphExecDestroy(entry.exec);
+    decode_graphs_.clear();
+}
 
 void RemoteExperts::profile_record_layer(bool client, int64_t picks, int64_t tokens) {
     if (!remote_profile_) return;
@@ -172,12 +183,15 @@ void RemoteExperts::profile_report(bool client, bool teardown) {
                  "[remote-profile-%s] requests=%llu helper_total_us=%.1f lock_us=%.1f staging_us=%.1f "
                  "submit_us=%.1f wait_us=%.1f accum_us=%.1f client_begin_us=%.1f "
                  "gpu_h2d_us=%.1f gpu_quant_us=%.1f gpu_grouped_us=%.1f gpu_reduce_us=%.1f gpu_d2h_us=%.1f "
+                 "cuda_graph_hits=%llu cuda_graph_misses=%llu cuda_graph_fallbacks=%llu "
                  "picks=0:%llu,1:%llu,2:%llu,3:%llu,4:%llu,5-8:%llu,9+:%llu "
                  "tokens=1:%llu,2-4:%llu,5-8:%llu,9+:%llu prefill_active=%llu%s\n",
                  label, (unsigned long long) profile_requests_, profile_helper_total_us_, profile_lock_us_,
                  profile_staging_us_, profile_submit_us_, profile_wait_us_, profile_accum_us_, profile_client_begin_us_,
                  profile_gpu_us_[profile_h2d], profile_gpu_us_[profile_quant], profile_gpu_us_[profile_grouped],
                  profile_gpu_us_[profile_reduce], profile_gpu_us_[profile_d2h],
+                 (unsigned long long) decode_graph_hits_, (unsigned long long) decode_graph_misses_,
+                 (unsigned long long) decode_graph_fallbacks_,
                  (unsigned long long) profile_pick_hist_[0], (unsigned long long) profile_pick_hist_[1],
                  (unsigned long long) profile_pick_hist_[2], (unsigned long long) profile_pick_hist_[3],
                  (unsigned long long) profile_pick_hist_[4], (unsigned long long) profile_pick_hist_[5],
@@ -311,6 +325,7 @@ void RemoteExperts::close() {
         if (stream_) cudaStreamSynchronize(stream_);
         if (pf_stream_) cudaStreamSynchronize(pf_stream_);
         if (read_stream_) cudaStreamSynchronize(read_stream_);
+        clear_decode_graphs();
         profile_report(false, true);
         pf_gpu_.reset();   // D4 serving buffers (this device's), before the cache they point into
         cache_.close();
@@ -498,7 +513,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
-                          std::string& err, const float* router_weights) {
+                          std::string& err, const float* router_weights, const uint8_t* helper_skip) {
     const bool client = bl_ != nullptr || seabraid_ != nullptr;
     std::chrono::steady_clock::time_point profile_begin;
     if (remote_profile_ && client) profile_begin = std::chrono::steady_clock::now();
@@ -514,13 +529,13 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         if (remote_profile_)
             profile_add_host(&RemoteExperts::profile_lock_us_,
                              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lock_start).count());
-        if (!begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights)) {
+        if (!begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights, helper_skip)) {
             decode_cache_lock_.unlock();
             return false;
         }
         ok = true;
     } else {
-        ok = begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights);
+        ok = begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights, helper_skip);
     }
     if (remote_profile_ && client) {
         profile_add_host(&RemoteExperts::profile_client_begin_us_,
@@ -531,12 +546,12 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 
 bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                                int64_t k, const int32_t* kind, const int32_t* primary_res,
-                               std::string& err, const float* router_weights) {
+                               std::string& err, const float* router_weights, const uint8_t* helper_skip) {
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point& end; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { end = std::chrono::steady_clock::now(); acc += std::chrono::duration<double, std::milli>(end - t0).count(); } } timer{ms_begin_, begin_end_};
-    if (bl_) return seabraid_helper_begin(layer, x, ids, n_tok, k, kind, primary_res, err);
-    if (seabraid_) return seabraid_begin(layer, x, ids, n_tok, k, router_weights, kind, primary_res, err);
+    if (bl_) return seabraid_helper_begin(layer, x, ids, n_tok, k, kind, primary_res, helper_skip, err);
+    if (seabraid_) return seabraid_begin(layer, x, ids, n_tok, k, router_weights, kind, primary_res, helper_skip, err);
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
@@ -563,7 +578,7 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
-        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+        if ((kind && kind[i] != -1) || (helper_skip && helper_skip[i]) || e < 0 || e >= n_expert_ ||
             (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
         const int32_t slot = tier_suspect_locked(layer, e) ? -1 : cache_.slot_of(layer, e);
 #if defined(STRATA_HYBRID)
@@ -633,51 +648,162 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     const cudaStream_t s = stream_;
     std::chrono::steady_clock::time_point submit_start;
     if (remote_profile_) submit_start = std::chrono::steady_clock::now();
-    if (remote_profile_ && !profile_event_record(profile_h2d, false, s, err)) return false;
-    const bool staged =
-        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
-        check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
-                              cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
-    if (!staged) return false;
-    if (remote_profile_ && !profile_event_record(profile_h2d, true, s, err)) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (lay.native) {
-        const auto& fmt = lay.fmt[(size_t) layer];
-        const float* xe = zero_copy_ ? z_x_ : d_x_;
-        if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
-            strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
-            xe = d_xr_;
-        }
-        if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
-        strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
-        if (remote_profile_ &&
-            (!profile_event_record(profile_quant, true, s, err) ||
-             !profile_event_record(profile_grouped, false, s, err))) return false;
-        auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
-        if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
-        strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                               groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
-        if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
-    } else {
-        if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
-        strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
-        if (remote_profile_ &&
-            (!profile_event_record(profile_quant, true, s, err) ||
-             !profile_event_record(profile_grouped, false, s, err))) return false;
-        strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                               groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s,
-                                               (int) n_tok);
-        if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
+    const auto& fmt = lay.fmt[(size_t) layer];
+    strata::kernels::NativeExpertLayout native_layout;
+    if (remote_cuda_graph_ && lay.native) {
+        native_layout = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+        if (fmt.had_d) { native_layout.had_block = fmt.had_block; native_layout.d_signs = d_sh_; }
     }
     const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
-    if (reduce) {
-        if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
-    } else if (!zero_copy_) {
-        if ((remote_profile_ && !profile_event_record(profile_d2h, false, s, err)) ||
-            !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
-                   "copy results", err, device_) ||
-            (remote_profile_ && !profile_event_record(profile_d2h, true, s, err))) return false;
+    auto submit_pipeline = [&]() {
+        if (remote_profile_ && !profile_event_record(profile_h2d, false, s, err)) return false;
+        const bool staged =
+            (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
+            check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
+                                  cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
+        if (!staged) return false;
+        if (remote_profile_ && !profile_event_record(profile_h2d, true, s, err)) return false;
+        if (lay.native) {
+            const float* xe = zero_copy_ ? z_x_ : d_x_;
+            if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
+                strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
+                xe = d_xr_;
+            }
+            if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
+            strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
+            if (remote_profile_ &&
+                (!profile_event_record(profile_quant, true, s, err) ||
+                 !profile_event_record(profile_grouped, false, s, err))) return false;
+            auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+            if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
+            strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                   groups_, (int64_t) dst_.size(), d_q8_, d_scratch_,
+                                                   zero_copy_ && !reduce ? z_out_ : d_out_, s);
+            if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
+        } else {
+            if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
+            strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+            if (remote_profile_ &&
+                (!profile_event_record(profile_quant, true, s, err) ||
+                 !profile_event_record(profile_grouped, false, s, err))) return false;
+            strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                   groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_,
+                                                   zero_copy_ && !reduce ? z_out_ : d_out_, s, (int) n_tok);
+            if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
+        }
+        if (reduce) {
+            if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
+        } else if (!zero_copy_) {
+            if ((remote_profile_ && !profile_event_record(profile_d2h, false, s, err)) ||
+                !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
+                       "copy results", err, device_) ||
+                (remote_profile_ && !profile_event_record(profile_d2h, true, s, err))) return false;
+        }
+        return true;
+    };
+    bool submitted = false;
+    if (remote_cuda_graph_) {
+        if (remote_profile_) {
+            ++decode_graph_fallbacks_;
+        } else {
+            std::vector<uint64_t> key{
+                (uint64_t) layer, (uint64_t) n_tok, (uint64_t) k, (uint64_t) groups_,
+                (uint64_t) dst_.size(), (uint64_t) compact_bytes, (uint64_t) (reduce ? 1 : 0),
+                (uint64_t) (zero_copy_ ? 1 : 0), (uint64_t) (lay.native ? 1 : 0),
+                (uint64_t) (reduce && remote_opt_ ? remote_opt_->tokens_ : 0)};
+            auto append_ptr = [&](const void* ptr) { key.push_back((uint64_t) (uintptr_t) ptr); };
+            append_ptr(reinterpret_cast<const void*>(s));
+            append_ptr(h_x_); append_ptr(h_meta_); append_ptr(h_out_);
+            append_ptr(d_x_); append_ptr(z_x_); append_ptr(z_out_); append_ptr(d_out_);
+            append_ptr(d_meta_); append_ptr(d_ptr_); append_ptr(d_start_); append_ptr(d_count_);
+            append_ptr(d_dst_); append_ptr(d_tok_); append_ptr(d_q8_); append_ptr(d_scales_);
+            append_ptr(d_xr_); append_ptr(d_scratch_); append_ptr(d_sx_); append_ptr(d_sh_);
+            append_ptr(remote_opt_);
+            if (reduce) {
+                const auto peer = std::find_if(remote_opt_->peers_.begin(), remote_opt_->peers_.end(),
+                                               [&](const RemoteExpertOpt::Peer& p) { return p.remote == this; });
+                append_ptr(zero_copy_ ? z_out_ : peer->sum);
+            }
+            if (lay.native) {
+                key.push_back((uint64_t) native_layout.gu_type);
+                key.push_back((uint64_t) native_layout.d_type);
+                key.push_back((uint64_t) native_layout.n_embd);
+                key.push_back((uint64_t) native_layout.n_ff);
+                key.push_back((uint64_t) native_layout.gu_row);
+                key.push_back((uint64_t) native_layout.d_row);
+                key.push_back((uint64_t) native_layout.up_off);
+                key.push_back((uint64_t) native_layout.down_off);
+                key.push_back((uint64_t) native_layout.bytes);
+                key.push_back((uint64_t) native_layout.tail_off);
+                key.push_back((uint64_t) native_layout.had_block);
+                key.push_back((uint64_t) (native_layout.gu_nib ? 1 : 0));
+            }
+            auto found = std::find_if(decode_graphs_.begin(), decode_graphs_.end(),
+                                      [&](const DecodeGraphEntry& entry) { return entry.key == key; });
+            if (found != decode_graphs_.end()) {
+                const cudaError_t launch = cudaGraphLaunch(found->exec, s);
+                if (launch == cudaSuccess) {
+                    ++decode_graph_hits_;
+                    found->age = ++decode_graph_age_;
+                    submitted = true;
+                } else {
+                    (void) cudaGraphExecDestroy(found->exec);
+                    decode_graphs_.erase(found);
+                    ++decode_graph_fallbacks_;
+                    (void) cudaGetLastError();
+                }
+            } else {
+                ++decode_graph_misses_;
+                cudaGraph_t graph = nullptr;
+                const cudaError_t capture_begin = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                if (capture_begin == cudaSuccess) {
+                    const bool captured = submit_pipeline();
+                    const cudaError_t capture_end = cudaStreamEndCapture(s, &graph);
+                    if (captured && capture_end == cudaSuccess && graph != nullptr) {
+                        cudaGraphExec_t exec = nullptr;
+                        const cudaError_t instantiate = cudaGraphInstantiate(&exec, graph, 0);
+                        (void) cudaGraphDestroy(graph);
+                        graph = nullptr;
+                        if (instantiate == cudaSuccess && exec != nullptr) {
+                            const cudaError_t launch = cudaGraphLaunch(exec, s);
+                            if (launch == cudaSuccess) {
+                                if (decode_graphs_.size() == kDecodeGraphCacheMax) {
+                                    const auto victim = std::min_element(
+                                        decode_graphs_.begin(), decode_graphs_.end(),
+                                        [](const DecodeGraphEntry& a, const DecodeGraphEntry& b) { return a.age < b.age; });
+                                    (void) cudaGraphExecDestroy(victim->exec);
+                                    decode_graphs_.erase(victim);
+                                }
+                                decode_graphs_.push_back({std::move(key), exec, ++decode_graph_age_});
+                                submitted = true;
+                            } else {
+                                (void) cudaGraphExecDestroy(exec);
+                                ++decode_graph_fallbacks_;
+                                (void) cudaGetLastError();
+                                err.clear();
+                            }
+                        } else {
+                            if (exec != nullptr) (void) cudaGraphExecDestroy(exec);
+                            ++decode_graph_fallbacks_;
+                            (void) cudaGetLastError();
+                            err.clear();
+                        }
+                    } else {
+                        if (graph != nullptr) (void) cudaGraphDestroy(graph);
+                        ++decode_graph_fallbacks_;
+                        (void) cudaGetLastError();
+                        err.clear();
+                    }
+                } else {
+                    ++decode_graph_fallbacks_;
+                    (void) cudaGetLastError();
+                    err.clear();
+                }
+            }
+        }
     }
+    if (!submitted && !submit_pipeline()) return false;
     if (remote_profile_)
         profile_add_host(&RemoteExperts::profile_submit_us_,
                          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - submit_start).count());
@@ -773,6 +899,7 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
     const auto& lay = strata::kernels::cpu::expert_layout();
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
+    clear_decode_graphs();
 
     int32_t slot = kNotResident;
     if (op.kind == seabraid::kTierLoad) {
@@ -864,6 +991,7 @@ bool RemoteExperts::tier_sync(std::string& err) {
         return false;
     };
     if (!scope.ok) { err = scope.error(device_); return fail(); }
+    clear_decode_graphs();
     // Always drain, even with nothing queued: a LOAD leaves a fill in flight with no deferred replace, and
     // acking before it lands lets the main engine route to an expert whose bytes have not arrived.
     if (!check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize", err, device_)) return fail();
@@ -1019,7 +1147,8 @@ bool RemoteExperts::seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, 
 }
 
 bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                                  const int32_t* kind, const int32_t* primary_res, std::string& err) {
+                                  const int32_t* kind, const int32_t* primary_res, const uint8_t* helper_skip,
+                                  std::string& err) {
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != 10 || layer < 0 ||
         (size_t) layer >= layers_present_.size()) {
@@ -1050,7 +1179,7 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
             sid[i] = -1;
-            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+            if ((kind && kind[i] != -1) || (helper_skip && helper_skip[i]) || e < 0 || e >= n_expert_ ||
                 (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
             if (!holds_locked(layer, e)) continue;
             owned_[(size_t) i] = 1;

@@ -186,10 +186,10 @@ bool RemoteExperts::can_claim_decode(int64_t layer, int32_t expert) const {
 
 bool RemoteExperts::seabraid_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                                    const float* router_weights, const int32_t* kind, const int32_t* primary_res,
-                                   std::string& err) {
+                                   const uint8_t* helper_skip, std::string& err) {
 #if !defined(STRATA_HAVE_SEABRAID)
     (void) layer; (void) x; (void) ids; (void) n_tok; (void) k;
-    (void) router_weights; (void) kind; (void) primary_res;
+    (void) router_weights; (void) kind; (void) primary_res; (void) helper_skip;
     err = "private Qwen adapter was not linked";
     return false;
 #else
@@ -218,8 +218,17 @@ bool RemoteExperts::seabraid_begin(int64_t layer, const float* x, const int32_t*
     }
     const size_t picks = static_cast<size_t>(n_tok * k);
     std::vector<uint8_t> submitted(picks, 0);
+    std::vector<int32_t> filtered_kind;
+    const int32_t* begin_kind = kind;
+    if (helper_skip != nullptr) {
+        filtered_kind.resize(picks);
+        for (size_t i = 0; i < picks; ++i)
+            filtered_kind[i] = helper_skip[i] ? 2 : (kind == nullptr ? -1 : kind[i]);
+        begin_kind = filtered_kind.data();
+    }
     for (size_t i = 0; i < picks; ++i) {
         const int32_t expert = ids[i];
+        if (helper_skip != nullptr && helper_skip[i]) continue;
         if (expert < 0 || expert >= n_expert_) continue;
         const int32_t primary_slot = primary_res == nullptr
             ? -1 : primary_res[static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert)];
@@ -228,7 +237,7 @@ bool RemoteExperts::seabraid_begin(int64_t layer, const float* x, const int32_t*
             submitted[i] = 1;
     }
 
-    if (!seabraid_->begin(layer, x, ids, router_weights, n_tok, k, kind, primary_res, err)) {
+    if (!seabraid_->begin(layer, x, ids, router_weights, n_tok, k, begin_kind, primary_res, err)) {
         private_lost_.capture(submitted);
         private_rows_lost_ = !private_lost_.empty();
         private_pending_ = false;

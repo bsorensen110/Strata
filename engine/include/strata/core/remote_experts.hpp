@@ -64,7 +64,7 @@ public:
     /// or null on the one-token path. Entries already served on CUDA0 are excluded.
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
-               std::string& err, const float* router_weights = nullptr);
+               std::string& err, const float* router_weights = nullptr, const uint8_t* helper_skip = nullptr);
     bool owns(int64_t index) const {
         if (private_rows_lost_) return private_lost_.owns((size_t) index);
         if (seabraid_) return seabraid_owns((size_t) index);
@@ -246,7 +246,8 @@ private:
     const seabraid::strata_adapter::ExecutorView* placement_view_ = nullptr;
     uint8_t placement_rung_ = 0;
     bool seabraid_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                        const float* router_weights, const int32_t* kind, const int32_t* primary_res, std::string& err);
+                        const float* router_weights, const int32_t* kind, const int32_t* primary_res,
+                        const uint8_t* helper_skip, std::string& err);
     bool seabraid_finish(std::string& err);
     bool seabraid_owns(size_t index) const;
     bool private_rows_lost_ = false;
@@ -261,11 +262,12 @@ private:
     /// D7: open() for a channel whose helper is already gone: a closed card (code 6) with the channel mapped, nothing published.
     bool seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, int64_t layers, int64_t experts, const std::string& why);
     bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                       const int32_t* kind, const int32_t* primary_res, std::string& err);
+                       const int32_t* kind, const int32_t* primary_res, const uint8_t* helper_skip, std::string& err);
     bool begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                     int64_t k, const int32_t* kind, const int32_t* primary_res,
-                    std::string& err, const float* router_weights);
+                    std::string& err, const float* router_weights, const uint8_t* helper_skip);
     bool finish_impl(float* out, std::string& err);
+    void clear_decode_graphs() noexcept;
     bool seabraid_helper_finish(float* out, std::string& err);
     void seabraid_copy_reply();
     void seabraid_accept_rows(float* out);
@@ -350,6 +352,15 @@ private:
     double ms_begin_ = 0, ms_wait_ = 0, ms_own_ = 0;
     std::chrono::steady_clock::time_point begin_end_{};   // when the last begin() returned (STRATA_ROUTE_HIST)
     bool remote_profile_ = false;
+    bool remote_cuda_graph_ = false;
+    struct DecodeGraphEntry {
+        std::vector<uint64_t> key;
+        cudaGraphExec_t exec = nullptr;
+        uint64_t age = 0;
+    };
+    std::vector<DecodeGraphEntry> decode_graphs_;
+    uint64_t decode_graph_age_ = 0;
+    uint64_t decode_graph_hits_ = 0, decode_graph_misses_ = 0, decode_graph_fallbacks_ = 0;
     uint64_t remote_profile_every_ = 2000;
     mutable std::mutex remote_profile_mu_;
     uint64_t profile_requests_ = 0;

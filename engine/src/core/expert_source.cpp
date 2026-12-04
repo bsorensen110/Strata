@@ -12,6 +12,7 @@
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/remote_expert_plan.hpp"
 #include "strata/core/route_hist.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -5904,6 +5905,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int64_t i = 0; i < n; ++i) lid[i] = ids[i];
     ids = lid;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    uint8_t helper_skip[kMaxWindowEntries];
+    bool helper_bypass_active = false;
     int16_t next_same[kMaxWindowEntries];
     int16_t cpu_i0[kMaxWindowEntries];
     int n_cpu_exp = 0;
@@ -5915,13 +5918,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int16_t tail_same[kMaxWindowEntries], cnt_same[kMaxWindowEntries];
         int minr_i0[kMaxWindowEntries];
         bool any_anchor_i0[kMaxWindowEntries];
+        int32_t helper_candidates[kMaxWindowEntries];
+        int helper_count = 0;
         int nd = 0, nmiss = 0;
         bool bad_id = false, any_tail_skip = false;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
         // helper experts per layer-window moved to PCIe, 59 ms per window against 34 ms)
+        int32_t helper_bypass_ids[kMaxWindowEntries];
+        int helper_bypass_count = 0;
+        auto is_helper_bypassed = [&](int32_t e) {
+            if (helper_bypass_count == 0) return false;
+            for (int q = 0; q < helper_bypass_count; ++q)
+                if (helper_bypass_ids[q] == e) return true;
+            return false;
+        };
         auto helper_holds = [&](int32_t e) {
+            if (is_helper_bypassed(e)) return false;
             for (int r = 0; r < d.remote_count; ++r)
 #if defined(STRATA_HYBRID)
                 if (d.remote[r]->seabraid_tier() ? d.remote[r]->can_claim_decode(d.layers, e)
@@ -5934,6 +5948,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         };
         int16_t seen_i0[512];
         const bool fast_seen = d.n_expert > 0 && d.n_expert <= 512;
+        const int64_t min_helper_picks = remote_min_picks();
         if (fast_seen) std::memset(seen_i0, 0xff, (size_t) d.n_expert * sizeof(int16_t));
         for (int64_t i = 0; i < n; ++i) {
             first_of[i] = i;
@@ -5961,8 +5976,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 any_anchor_i0[i] = is_anchor;
                 distinct[nd++] = i;
                 const int32_t e = ei;
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+                if (e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e))) {
+                    if (min_helper_picks > 1) {
+                        if (helper_holds(e)) helper_candidates[helper_count++] = e;
+                        else ++nmiss;
+                    } else if (!helper_holds(e)) {
+                        ++nmiss;
+                    }
+                }
             } else {
                 const int64_t i0 = first_of[i];
                 next_same[tail_same[i0]] = (int16_t) i;
@@ -5971,6 +5994,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (rk < minr_i0[i0]) minr_i0[i0] = rk;
                 any_anchor_i0[i0] = any_anchor_i0[i0] || is_anchor;
             }
+        }
+        if (remote_helper_selection_bypassed(helper_count, min_helper_picks)) {
+            helper_bypass_active = true;
+            std::fill(helper_skip, helper_skip + n, 0);
+            for (int q = 0; q < helper_count; ++q)
+                helper_bypass_ids[helper_bypass_count++] = helper_candidates[q];
+            nmiss += helper_count;
         }
         // STRATA_ROUTE_TAIL_SKIP=R (default off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
@@ -6074,6 +6104,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = -2;
                 continue;
             }
+            if (is_helper_bypassed(e))
+                for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) helper_skip[i] = 1;
             if (e >= 0 && e < d.n_expert) {
                 const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
                 if (slot >= 0) {
@@ -6286,7 +6318,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
-            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
+            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error,
+                                    nullptr, helper_bypass_active ? helper_skip : nullptr)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
