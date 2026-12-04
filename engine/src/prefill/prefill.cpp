@@ -4849,6 +4849,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // Fixed for the whole chunk, even after a failure: the streamed plan already left these experts out, so a failed
         // layer's picks are computed by card 1 (Card1Rows), never silently dropped and never looked for in the ring.
         auto d4_layer = [&](int64_t l) { return d4 && m.d4.ok_layer[(size_t) l] != 0; };
+        const auto d4_held = d4 ? d4_snapshot(g.n_layers, (int32_t) m.g->n_expert,
+            [&](int64_t l, int32_t e) { return d4_layer(l) && rc_->holds(l, e); }) : std::vector<uint8_t>{};
+        auto d4_holds = [&](int64_t l, int32_t e) {
+            return d4 && d4_held[(size_t) l * (size_t) m.g->n_expert + (size_t) e] != 0;
+        };
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
@@ -4914,7 +4919,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
-                    if (d4_layer(l) && rc_->holds(l, e)) continue;   // D4: computed by the expert process, never copied
+                    if (d4_holds(l, e)) continue;   // D4: computed by the expert process, never copied
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
@@ -6073,7 +6078,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             const int64_t E = m.g->n_expert;
-                            d4_split(m.d4.ids, T, K, (int32_t) E, [&](int32_t e) { return rc_->holds(l, e); },
+                            d4_split(m.d4.ids, T, K, (int32_t) E, [&](int32_t e) { return d4_holds(l, e); },
                                      [&](int32_t e) { return m.host_res[(size_t) l * E + e] >= 0; }, m.d4.split);
                             if (m.d4.split.rows_rem > 0) {
                                 m.d4.mask = m.d4.split.mask;
@@ -6119,7 +6124,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (k - k0 == per) break;
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
-                                } else if (d4_layer(l) && rc_->holds(l, e) && m.host_res[(size_t) l * m.g->n_expert + e] < 0) {
+                                } else if (d4_holds(l, e) && m.host_res[(size_t) l * m.g->n_expert + e] < 0) {
                                     blob[e - b.e0] = nullptr;
                                 } else {                  // not streamed: resident (the walk streams all others)
                                     blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);

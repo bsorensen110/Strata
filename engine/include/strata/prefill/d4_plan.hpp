@@ -25,6 +25,15 @@ inline ExpertPath expert_path(bool fused_ok, bool d4) {
     return fused_ok ? ExpertPath::kFused : ExpertPath::kMmq;
 }
 
+template <class Holds>
+inline std::vector<uint8_t> d4_snapshot(int64_t layers, int32_t experts, Holds holds) {
+    std::vector<uint8_t> snapshot((size_t) layers * (size_t) experts);
+    for (int64_t l = 0; l < layers; ++l)
+        for (int32_t e = 0; e < experts; ++e)
+            snapshot[(size_t) l * (size_t) experts + (size_t) e] = holds(l, e);
+    return snapshot;
+}
+
 struct D4Split {
     std::vector<uint8_t> mask;          ///< per expert: handed to the expert process this layer (routed, held there, not on card 1)
     int64_t rows_rem = 0;               ///< picks handed over

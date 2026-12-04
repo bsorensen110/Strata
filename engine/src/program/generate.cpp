@@ -16403,9 +16403,7 @@ int main(int argc, char** argv) {
                 ++active_helpers;
                 auto& helper = remote_experts[(size_t) r];
                 if (helper.process_tier()) {
-                    if (placement_requested &&
-                        (helper.seabraid_closed() != 0 ||
-                         (helper.seabraid_ptr() != nullptr && helper.seabraid_ptr()->retired()))) {
+                    if (placement_requested && helper.seabraid_closed() != 0) {
                         std::fprintf(stderr, "strata serve: Seabraid placement requires every configured helper to be live at startup\n");
                         return 2;
                     }

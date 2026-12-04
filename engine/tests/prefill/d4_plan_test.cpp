@@ -19,6 +19,7 @@
 using strata::prefill::D4Split;
 using strata::prefill::ExpertPath;
 using strata::prefill::d4_split;
+using strata::prefill::d4_snapshot;
 using strata::prefill::expert_path;
 
 static int g_fail = 0;
@@ -73,6 +74,16 @@ static void check_split(int64_t T, int64_t K, int32_t E, uint32_t seed, int hold
 
 int main() {
     check_path();
+    {
+        std::vector<uint8_t> live{0, 1, 0, 1};
+        const auto snapshot = d4_snapshot(2, 2, [&](int64_t l, int32_t e) { return live[(size_t) l * 2 + e] != 0; });
+        std::fill(live.begin(), live.end(), 0);   // helper closes after the streamed plan was built
+        const int32_t ids[] = {0, 1};
+        D4Split split;
+        d4_split(ids, 1, 2, 2, [&](int32_t e) { return snapshot[2 + (size_t) e] != 0; },
+                 [](int32_t) { return false; }, split);
+        CHECK(snapshot[3] && split.rows_rem == 1 && split.ids_local[1] == -1 && split.remote_slot[1] >= 0);
+    }
     for (uint32_t seed = 1; seed <= 40; ++seed) check_split(37, 10, 64, seed, (int) (seed % 3));
     check_split(1, 10, 512, 7, 1);
     check_split(4188, 10, 512, 9, 1);
