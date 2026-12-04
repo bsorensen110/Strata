@@ -45,7 +45,7 @@ namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
 constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
-constexpr size_t kDecodeGraphCacheMax = 256;
+constexpr size_t kDecodeGraphCacheMax = 2048;
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -111,10 +111,21 @@ RemoteExperts::RemoteExperts() {
 }
 RemoteExperts::~RemoteExperts() { close(); }
 
+size_t RemoteExperts::DecodeGraphKeyHash::operator()(const std::vector<uint64_t>& key) const noexcept {
+    size_t hash = 0xcbf29ce484222325ULL;
+    for (uint64_t value : key) {
+        hash ^= (size_t) value;
+        hash *= (size_t) 0x100000001b3ULL;
+    }
+    return hash;
+}
+
 void RemoteExperts::clear_decode_graphs() noexcept {
     for (auto& entry : decode_graphs_)
-        if (entry.exec != nullptr) (void) cudaGraphExecDestroy(entry.exec);
+        if (entry.second.exec != nullptr) (void) cudaGraphExecDestroy(entry.second.exec);
     decode_graphs_.clear();
+    decode_graph_lru_.clear();
+    seen_counts_.clear();
 }
 
 void RemoteExperts::profile_record_layer(bool client, int64_t picks, int64_t tokens) {
@@ -708,7 +719,7 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
             ++decode_graph_fallbacks_;
         } else {
             std::vector<uint64_t> key{
-                (uint64_t) layer, (uint64_t) n_tok, (uint64_t) k, (uint64_t) groups_,
+                (uint64_t) n_tok, (uint64_t) k, (uint64_t) groups_,
                 (uint64_t) dst_.size(), (uint64_t) compact_bytes, (uint64_t) (reduce ? 1 : 0),
                 (uint64_t) (zero_copy_ ? 1 : 0), (uint64_t) (lay.native ? 1 : 0),
                 (uint64_t) (reduce && remote_opt_ ? remote_opt_->tokens_ : 0)};
@@ -726,6 +737,8 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                 append_ptr(zero_copy_ ? z_out_ : peer->sum);
             }
             if (lay.native) {
+                // native_expert_grouped receives only this layout; every field is keyed here, with d_signs
+                // represented by d_sh_ above, so the source layer itself is not part of graph identity.
                 key.push_back((uint64_t) native_layout.gu_type);
                 key.push_back((uint64_t) native_layout.d_type);
                 key.push_back((uint64_t) native_layout.n_embd);
@@ -739,66 +752,80 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                 key.push_back((uint64_t) native_layout.had_block);
                 key.push_back((uint64_t) (native_layout.gu_nib ? 1 : 0));
             }
-            auto found = std::find_if(decode_graphs_.begin(), decode_graphs_.end(),
-                                      [&](const DecodeGraphEntry& entry) { return entry.key == key; });
+            auto found = decode_graphs_.find(key);
             if (found != decode_graphs_.end()) {
-                const cudaError_t launch = cudaGraphLaunch(found->exec, s);
+                const cudaError_t launch = cudaGraphLaunch(found->second.exec, s);
                 if (launch == cudaSuccess) {
                     ++decode_graph_hits_;
-                    found->age = ++decode_graph_age_;
+                    decode_graph_lru_.splice(decode_graph_lru_.begin(), decode_graph_lru_, found->second.lru);
                     submitted = true;
                 } else {
-                    (void) cudaGraphExecDestroy(found->exec);
+                    (void) cudaGraphExecDestroy(found->second.exec);
+                    decode_graph_lru_.erase(found->second.lru);
                     decode_graphs_.erase(found);
                     ++decode_graph_fallbacks_;
                     (void) cudaGetLastError();
                 }
             } else {
                 ++decode_graph_misses_;
-                cudaGraph_t graph = nullptr;
-                const cudaError_t capture_begin = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
-                if (capture_begin == cudaSuccess) {
-                    const bool captured = submit_pipeline();
-                    const cudaError_t capture_end = cudaStreamEndCapture(s, &graph);
-                    if (captured && capture_end == cudaSuccess && graph != nullptr) {
-                        cudaGraphExec_t exec = nullptr;
-                        const cudaError_t instantiate = cudaGraphInstantiate(&exec, graph, 0);
-                        (void) cudaGraphDestroy(graph);
-                        graph = nullptr;
-                        if (instantiate == cudaSuccess && exec != nullptr) {
-                            const cudaError_t launch = cudaGraphLaunch(exec, s);
-                            if (launch == cudaSuccess) {
-                                if (decode_graphs_.size() == kDecodeGraphCacheMax) {
-                                    const auto victim = std::min_element(
-                                        decode_graphs_.begin(), decode_graphs_.end(),
-                                        [](const DecodeGraphEntry& a, const DecodeGraphEntry& b) { return a.age < b.age; });
-                                    (void) cudaGraphExecDestroy(victim->exec);
-                                    decode_graphs_.erase(victim);
+                auto seen = seen_counts_.find(key);
+                bool should_capture = false;
+                if (seen == seen_counts_.end()) {
+                    if (seen_counts_.size() == kDecodeGraphCacheMax) seen_counts_.erase(seen_counts_.begin());
+                    seen_counts_.emplace(key, 1);
+                } else {
+                    if (seen->second < 2) ++seen->second;
+                    should_capture = seen->second >= 2;
+                }
+                if (should_capture) {
+                    cudaGraph_t graph = nullptr;
+                    const cudaError_t capture_begin = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                    if (capture_begin == cudaSuccess) {
+                        const bool captured = submit_pipeline();
+                        const cudaError_t capture_end = cudaStreamEndCapture(s, &graph);
+                        if (captured && capture_end == cudaSuccess && graph != nullptr) {
+                            cudaGraphExec_t exec = nullptr;
+                            const cudaError_t instantiate = cudaGraphInstantiate(&exec, graph, 0);
+                            (void) cudaGraphDestroy(graph);
+                            graph = nullptr;
+                            if (instantiate == cudaSuccess && exec != nullptr) {
+                                const cudaError_t launch = cudaGraphLaunch(exec, s);
+                                if (launch == cudaSuccess) {
+                                    if (decode_graphs_.size() == kDecodeGraphCacheMax) {
+                                        auto victim = std::prev(decode_graph_lru_.end());
+                                        auto victim_entry = decode_graphs_.find(*victim);
+                                        if (victim_entry != decode_graphs_.end()) {
+                                            (void) cudaGraphExecDestroy(victim_entry->second.exec);
+                                            decode_graphs_.erase(victim_entry);
+                                        }
+                                        decode_graph_lru_.erase(victim);
+                                    }
+                                    decode_graph_lru_.push_front(key);
+                                    decode_graphs_.emplace(std::move(key), DecodeGraphEntry{exec, decode_graph_lru_.begin()});
+                                    submitted = true;
+                                } else {
+                                    (void) cudaGraphExecDestroy(exec);
+                                    ++decode_graph_fallbacks_;
+                                    (void) cudaGetLastError();
+                                    err.clear();
                                 }
-                                decode_graphs_.push_back({std::move(key), exec, ++decode_graph_age_});
-                                submitted = true;
                             } else {
-                                (void) cudaGraphExecDestroy(exec);
+                                if (exec != nullptr) (void) cudaGraphExecDestroy(exec);
                                 ++decode_graph_fallbacks_;
                                 (void) cudaGetLastError();
                                 err.clear();
                             }
                         } else {
-                            if (exec != nullptr) (void) cudaGraphExecDestroy(exec);
+                            if (graph != nullptr) (void) cudaGraphDestroy(graph);
                             ++decode_graph_fallbacks_;
                             (void) cudaGetLastError();
                             err.clear();
                         }
                     } else {
-                        if (graph != nullptr) (void) cudaGraphDestroy(graph);
                         ++decode_graph_fallbacks_;
                         (void) cudaGetLastError();
                         err.clear();
                     }
-                } else {
-                    ++decode_graph_fallbacks_;
-                    (void) cudaGetLastError();
-                    err.clear();
                 }
             }
         }

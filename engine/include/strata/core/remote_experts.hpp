@@ -14,10 +14,12 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <list>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -353,13 +355,16 @@ private:
     std::chrono::steady_clock::time_point begin_end_{};   // when the last begin() returned (STRATA_ROUTE_HIST)
     bool remote_profile_ = false;
     bool remote_cuda_graph_ = false;
-    struct DecodeGraphEntry {
-        std::vector<uint64_t> key;
-        cudaGraphExec_t exec = nullptr;
-        uint64_t age = 0;
+    struct DecodeGraphKeyHash {
+        size_t operator()(const std::vector<uint64_t>& key) const noexcept;
     };
-    std::vector<DecodeGraphEntry> decode_graphs_;
-    uint64_t decode_graph_age_ = 0;
+    struct DecodeGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        std::list<std::vector<uint64_t>>::iterator lru;
+    };
+    std::unordered_map<std::vector<uint64_t>, DecodeGraphEntry, DecodeGraphKeyHash> decode_graphs_;
+    std::list<std::vector<uint64_t>> decode_graph_lru_;
+    std::unordered_map<std::vector<uint64_t>, uint32_t, DecodeGraphKeyHash> seen_counts_;
     uint64_t decode_graph_hits_ = 0, decode_graph_misses_ = 0, decode_graph_fallbacks_ = 0;
     uint64_t remote_profile_every_ = 2000;
     mutable std::mutex remote_profile_mu_;
