@@ -11,6 +11,7 @@
 #include <memory>
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -108,6 +109,8 @@ public:
     double gib() const { return bl_ ? bl_gib_ : (seabraid_ ? 0.0 : cache_.gib()); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
+    /// Record the xvendor helper's full serve_layer time and report at the configured interval.
+    void remote_profile_helper_request(double helper_total_us, bool prefill_active);
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
     double ms_begin() const { return ms_begin_; }
     double ms_wait() const { return ms_wait_; }
@@ -232,6 +235,12 @@ public:
 private:
     friend class RemoteExpertOpt;
     friend class RemoteExpertsConcurrencyTestAccess;
+    enum ProfileGpuStage : size_t { profile_h2d, profile_quant, profile_grouped, profile_reduce, profile_d2h, profile_gpu_stages };
+    bool profile_event_record(ProfileGpuStage stage, bool end, cudaStream_t stream, std::string& err);
+    bool profile_collect_gpu(std::string& err);
+    void profile_record_layer(bool client, int64_t picks, int64_t tokens);
+    void profile_add_host(double RemoteExperts::*field, double us);
+    void profile_report(bool client, bool teardown);
     struct SeabraidDelete { void operator()(seabraid::strata_adapter::QwenDecodeTier* ptr) const noexcept; };
     std::unique_ptr<seabraid::strata_adapter::QwenDecodeTier, SeabraidDelete> seabraid_;
     const seabraid::strata_adapter::ExecutorView* placement_view_ = nullptr;
@@ -340,6 +349,21 @@ private:
     uint64_t full_row_bytes_ = 0;
     double ms_begin_ = 0, ms_wait_ = 0, ms_own_ = 0;
     std::chrono::steady_clock::time_point begin_end_{};   // when the last begin() returned (STRATA_ROUTE_HIST)
+    bool remote_profile_ = false;
+    uint64_t remote_profile_every_ = 2000;
+    mutable std::mutex remote_profile_mu_;
+    uint64_t profile_requests_ = 0;
+    bool profile_seen_ = false, profile_teardown_reported_ = false;
+    uint64_t profile_pick_hist_[7]{};
+    uint64_t profile_token_hist_[4]{};
+    uint64_t profile_prefill_active_ = 0;
+    double profile_helper_total_us_ = 0;
+    double profile_lock_us_ = 0, profile_staging_us_ = 0, profile_submit_us_ = 0;
+    double profile_wait_us_ = 0, profile_accum_us_ = 0, profile_client_begin_us_ = 0;
+    double profile_gpu_us_[profile_gpu_stages]{};
+    std::array<cudaEvent_t, profile_gpu_stages> profile_gpu_start_{};
+    std::array<cudaEvent_t, profile_gpu_stages> profile_gpu_end_{};
+    std::array<bool, profile_gpu_stages> profile_gpu_recorded_{};
     ExpertCache cache_;
     mutable std::shared_mutex cache_mu_;
     std::shared_lock<std::shared_mutex> decode_cache_lock_;

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace seabraid {
 bool channel_name(int card, std::string& name, std::string& err) {
@@ -90,8 +91,124 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
 }
 } // namespace
 
-RemoteExperts::RemoteExperts() = default;
+RemoteExperts::RemoteExperts() {
+    const char* profile = std::getenv("STRATA_REMOTE_PROFILE");
+    remote_profile_ = profile != nullptr && std::strcmp(profile, "1") == 0;
+    if (remote_profile_) {
+        const char* every = std::getenv("STRATA_REMOTE_PROFILE_EVERY");
+        if (every != nullptr && every[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(every, &end, 10);
+            if (end != every && *end == '\0' && parsed > 0)
+                remote_profile_every_ = (uint64_t) parsed;
+        }
+    }
+}
 RemoteExperts::~RemoteExperts() { close(); }
+
+void RemoteExperts::profile_record_layer(bool client, int64_t picks, int64_t tokens) {
+    if (!remote_profile_) return;
+    const size_t p = picks <= 0 ? 0 : picks == 1 ? 1 : picks == 2 ? 2 : picks == 3 ? 3 :
+                     picks == 4 ? 4 : picks <= 8 ? 5 : 6;
+    const size_t t = tokens <= 1 ? 0 : tokens <= 4 ? 1 : tokens <= 8 ? 2 : 3;
+    std::lock_guard<std::mutex> lock(remote_profile_mu_);
+    profile_seen_ = true;
+    profile_teardown_reported_ = false;
+    if (client) ++profile_requests_;
+    ++profile_pick_hist_[p];
+    ++profile_token_hist_[t];
+}
+
+void RemoteExperts::profile_add_host(double RemoteExperts::*field, double us) {
+    if (!remote_profile_) return;
+    std::lock_guard<std::mutex> lock(remote_profile_mu_);
+    this->*field += us;
+}
+
+bool RemoteExperts::profile_event_record(ProfileGpuStage stage, bool end, cudaStream_t stream, std::string& err) {
+    if (!remote_profile_) return true;
+    const size_t i = (size_t) stage;
+    if (profile_gpu_start_[i] == nullptr || profile_gpu_end_[i] == nullptr) {
+        err = "CUDA" + std::to_string(device_) + " experts: profiling event was not initialized";
+        return false;
+    }
+    if (!end) profile_gpu_recorded_[i] = false;
+    const cudaError_t status = cudaEventRecord(end ? profile_gpu_end_[i] : profile_gpu_start_[i], stream);
+    if (status != cudaSuccess) {
+        err = "CUDA" + std::to_string(device_) + " experts: profiling event record: " + cudaGetErrorString(status);
+        return false;
+    }
+    if (end) profile_gpu_recorded_[i] = true;
+    return true;
+}
+
+bool RemoteExperts::profile_collect_gpu(std::string& err) {
+    if (!remote_profile_) return true;
+    const char* names[profile_gpu_stages] = {"H2D", "quant", "grouped", "reduce", "D2H"};
+    double elapsed[profile_gpu_stages]{};
+    for (size_t i = 0; i < (size_t) profile_gpu_stages; ++i) {
+        if (!profile_gpu_recorded_[i]) continue;
+        float ms = 0;
+        const cudaError_t status = cudaEventElapsedTime(&ms, profile_gpu_start_[i], profile_gpu_end_[i]);
+        if (status != cudaSuccess) {
+            err = "CUDA" + std::to_string(device_) + " experts: profiling " + names[i] + " elapsed time: " + cudaGetErrorString(status);
+            return false;
+        }
+        elapsed[i] = (double) ms * 1000.0;
+        profile_gpu_recorded_[i] = false;
+    }
+    std::lock_guard<std::mutex> lock(remote_profile_mu_);
+    for (size_t i = 0; i < (size_t) profile_gpu_stages; ++i) profile_gpu_us_[i] += elapsed[i];
+    return true;
+}
+
+void RemoteExperts::profile_report(bool client, bool teardown) {
+    if (!remote_profile_) return;
+    std::lock_guard<std::mutex> lock(remote_profile_mu_);
+    if ((!profile_seen_ || profile_teardown_reported_) && teardown) return;
+    if (!teardown && (profile_requests_ == 0 || profile_requests_ < remote_profile_every_)) return;
+    const char* label = client ? "client" : "helper";
+    std::fprintf(stderr,
+                 "[remote-profile-%s] requests=%llu helper_total_us=%.1f lock_us=%.1f staging_us=%.1f "
+                 "submit_us=%.1f wait_us=%.1f accum_us=%.1f client_begin_us=%.1f "
+                 "gpu_h2d_us=%.1f gpu_quant_us=%.1f gpu_grouped_us=%.1f gpu_reduce_us=%.1f gpu_d2h_us=%.1f "
+                 "picks=0:%llu,1:%llu,2:%llu,3:%llu,4:%llu,5-8:%llu,9+:%llu "
+                 "tokens=1:%llu,2-4:%llu,5-8:%llu,9+:%llu prefill_active=%llu%s\n",
+                 label, (unsigned long long) profile_requests_, profile_helper_total_us_, profile_lock_us_,
+                 profile_staging_us_, profile_submit_us_, profile_wait_us_, profile_accum_us_, profile_client_begin_us_,
+                 profile_gpu_us_[profile_h2d], profile_gpu_us_[profile_quant], profile_gpu_us_[profile_grouped],
+                 profile_gpu_us_[profile_reduce], profile_gpu_us_[profile_d2h],
+                 (unsigned long long) profile_pick_hist_[0], (unsigned long long) profile_pick_hist_[1],
+                 (unsigned long long) profile_pick_hist_[2], (unsigned long long) profile_pick_hist_[3],
+                 (unsigned long long) profile_pick_hist_[4], (unsigned long long) profile_pick_hist_[5],
+                 (unsigned long long) profile_pick_hist_[6], (unsigned long long) profile_token_hist_[0],
+                 (unsigned long long) profile_token_hist_[1], (unsigned long long) profile_token_hist_[2],
+                 (unsigned long long) profile_token_hist_[3], (unsigned long long) profile_prefill_active_,
+                 teardown ? " teardown=1" : "");
+    profile_requests_ = 0;
+    std::fill(std::begin(profile_pick_hist_), std::end(profile_pick_hist_), 0);
+    std::fill(std::begin(profile_token_hist_), std::end(profile_token_hist_), 0);
+    profile_prefill_active_ = 0;
+    profile_helper_total_us_ = profile_lock_us_ = profile_staging_us_ = profile_submit_us_ = 0;
+    profile_wait_us_ = profile_accum_us_ = profile_client_begin_us_ = 0;
+    std::fill(std::begin(profile_gpu_us_), std::end(profile_gpu_us_), 0.0);
+    if (teardown) profile_teardown_reported_ = true;
+}
+
+void RemoteExperts::remote_profile_helper_request(double helper_total_us, bool prefill_active) {
+    if (!remote_profile_) return;
+    bool report = false;
+    {
+        std::lock_guard<std::mutex> lock(remote_profile_mu_);
+        profile_seen_ = true;
+        profile_teardown_reported_ = false;
+        ++profile_requests_;
+        profile_helper_total_us_ += helper_total_us;
+        if (prefill_active) ++profile_prefill_active_;
+        report = profile_requests_ >= remote_profile_every_;
+    }
+    if (report) profile_report(false, false);
+}
 
 #if defined(STRATA_HYBRID)
 bool RemoteExperts::claims(int64_t layer, int32_t expert) const {
@@ -151,6 +268,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
 
 void RemoteExperts::close() {
     if (seabraid_) {
+        profile_report(true, true);
         disable_seabraid();
         seabraid_.reset();
         private_rows_lost_ = false;
@@ -167,6 +285,7 @@ void RemoteExperts::close() {
 #endif
     if (bl_) {   // seabraid: tell the helper this engine is done with it
         if (bl_pending_) { std::string ignored; seabraid_helper_finish(nullptr, ignored); }
+        profile_report(true, true);
         bl_->header()->state.store(seabraid::kShutdown, std::memory_order_release);
         bl_.reset();
         watch_.reset();   // joins its thread; a reopened channel gets a fresh watch and a fresh closed state
@@ -183,12 +302,16 @@ void RemoteExperts::close() {
         original_row_.clear();
         return;
     }
-    if (device_ < 0) return;
+    if (device_ < 0) {
+        profile_report(false, true);
+        return;
+    }
     DeviceScope scope(device_);
     if (scope.ok) {
         if (stream_) cudaStreamSynchronize(stream_);
         if (pf_stream_) cudaStreamSynchronize(pf_stream_);
         if (read_stream_) cudaStreamSynchronize(read_stream_);
+        profile_report(false, true);
         pf_gpu_.reset();   // D4 serving buffers (this device's), before the cache they point into
         cache_.close();
         if (d_x_) cudaFree(d_x_);
@@ -201,6 +324,10 @@ void RemoteExperts::close() {
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
+        for (size_t i = 0; i < (size_t) profile_gpu_stages; ++i) {
+            if (profile_gpu_start_[i]) cudaEventDestroy(profile_gpu_start_[i]);
+            if (profile_gpu_end_[i]) cudaEventDestroy(profile_gpu_end_[i]);
+        }
         if (stream_) cudaStreamDestroy(stream_);
         if (pf_stream_) cudaStreamDestroy(pf_stream_);
         if (read_stream_) cudaStreamDestroy(read_stream_);
@@ -218,6 +345,9 @@ void RemoteExperts::close() {
     d_scratch_ = nullptr;
     d_start_ = d_dst_ = d_tok_ = d_count_ = nullptr;
     d_ptr_ = nullptr;
+    profile_gpu_start_.fill(nullptr);
+    profile_gpu_end_.fill(nullptr);
+    profile_gpu_recorded_.fill(false);
     original_row_.clear();
     layers_present_.clear();
 }
@@ -321,6 +451,15 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close();
         return false;
     }
+    if (remote_profile_) {
+        for (size_t i = 0; i < (size_t) profile_gpu_stages; ++i) {
+            if (!check(cudaEventCreate(&profile_gpu_start_[i]), "profiling event", err, device) ||
+                !check(cudaEventCreate(&profile_gpu_end_[i]), "profiling event", err, device)) {
+                close();
+                return false;
+            }
+        }
+    }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
         d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
         d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) FF), (int) FF);
@@ -360,19 +499,34 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
                           std::string& err, const float* router_weights) {
+    const bool client = bl_ != nullptr || seabraid_ != nullptr;
+    std::chrono::steady_clock::time_point profile_begin;
+    if (remote_profile_ && client) profile_begin = std::chrono::steady_clock::now();
+    bool ok = false;
     if (!bl_ && !seabraid_) {
         if (decode_cache_lock_.owns_lock()) {
             err = "expert decode: previous cache read was not finished";
             return false;
         }
+        std::chrono::steady_clock::time_point lock_start;
+        if (remote_profile_) lock_start = std::chrono::steady_clock::now();
         decode_cache_lock_ = std::shared_lock<std::shared_mutex>(cache_mu_);
+        if (remote_profile_)
+            profile_add_host(&RemoteExperts::profile_lock_us_,
+                             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lock_start).count());
         if (!begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights)) {
             decode_cache_lock_.unlock();
             return false;
         }
-        return true;
+        ok = true;
+    } else {
+        ok = begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights);
     }
-    return begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights);
+    if (remote_profile_ && client) {
+        profile_add_host(&RemoteExperts::profile_client_begin_us_,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - profile_begin).count());
+    }
+    return ok;
 }
 
 bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
@@ -389,14 +543,22 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }
+    std::chrono::steady_clock::time_point staging_start;
+    if (remote_profile_) staging_start = std::chrono::steady_clock::now();
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
 #if defined(STRATA_HYBRID)
     // A layer this cache missed can still hold pinned experts. The dispatch marks
     // a claimed row kind 2 so the next helper does not take it.
-    if (!layers_present_[(size_t) layer] && pinned_src_ == nullptr) return true;
+    if (!layers_present_[(size_t) layer] && pinned_src_ == nullptr) {
+        if (remote_profile_) profile_record_layer(false, 0, n_tok);
+        return true;
+    }
 #else
-    if (!layers_present_[(size_t) layer]) return true;
+    if (!layers_present_[(size_t) layer]) {
+        if (remote_profile_) profile_record_layer(false, 0, n_tok);
+        return true;
+    }
 #endif
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     for (int64_t i = 0; i < n; ++i) {
@@ -435,7 +597,10 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
 #endif
         ++computed_;
     }
-    if (group_id_.empty()) return true;
+    if (group_id_.empty()) {
+        if (remote_profile_) profile_record_layer(false, 0, n_tok);
+        return true;
+    }
     for (size_t g = 0; g < group_id_.size(); ++g) {
         start_.push_back((int32_t) dst_.size());
         for (int64_t i = 0; i < n; ++i) if (group_of_[(size_t) i] == (int32_t) g) {
@@ -458,15 +623,23 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     meta->count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
     if (reduce) remote_opt_->prepare(*this, meta + 1);
+    if (remote_profile_) profile_record_layer(false, (int64_t) original_row_.size(), n_tok);
+    if (remote_profile_)
+        profile_add_host(&RemoteExperts::profile_staging_us_,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - staging_start).count());
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     groups_ = (int32_t) group_id_.size();
     const cudaStream_t s = stream_;
+    std::chrono::steady_clock::time_point submit_start;
+    if (remote_profile_) submit_start = std::chrono::steady_clock::now();
+    if (remote_profile_ && !profile_event_record(profile_h2d, false, s, err)) return false;
     const bool staged =
         (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
         check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
                               cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
     if (!staged) return false;
+    if (remote_profile_ && !profile_event_record(profile_h2d, true, s, err)) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
         const auto& fmt = lay.fmt[(size_t) layer];
@@ -475,22 +648,39 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
             strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
             xe = d_xr_;
         }
+        if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
         strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
+        if (remote_profile_ &&
+            (!profile_event_record(profile_quant, true, s, err) ||
+             !profile_event_record(profile_grouped, false, s, err))) return false;
         auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
         if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
+        if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
     } else {
+        if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
         strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+        if (remote_profile_ &&
+            (!profile_event_record(profile_quant, true, s, err) ||
+             !profile_event_record(profile_grouped, false, s, err))) return false;
         strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s,
                                                (int) n_tok);
+        if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
     }
     const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
     if (reduce) {
         if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
-    } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
-               "copy results", err, device_)) return false;
+    } else if (!zero_copy_) {
+        if ((remote_profile_ && !profile_event_record(profile_d2h, false, s, err)) ||
+            !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
+                   "copy results", err, device_) ||
+            (remote_profile_ && !profile_event_record(profile_d2h, true, s, err))) return false;
+    }
+    if (remote_profile_)
+        profile_add_host(&RemoteExperts::profile_submit_us_,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - submit_start).count());
     ++launched_layers_;
     returned_bytes_ += compact_bytes;
     full_row_bytes_ += (uint64_t) n * H * sizeof(float);
@@ -502,7 +692,10 @@ bool RemoteExperts::finish(float* out, std::string& err) {
         std::shared_lock<std::shared_mutex>& lock;
         ~ReleaseReadLock() { if (lock.owns_lock()) lock.unlock(); }
     } release{decode_cache_lock_};
-    return finish_impl(out, err);
+    const bool client = bl_ != nullptr || seabraid_ != nullptr;
+    const bool ok = finish_impl(out, err);
+    if (client && remote_profile_) profile_report(true, false);
+    return ok;
 }
 
 bool RemoteExperts::finish_impl(float* out, std::string& err) {
@@ -534,10 +727,24 @@ bool RemoteExperts::finish_impl(float* out, std::string& err) {
 #else
     if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) return false;
 #endif
-    ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
-    if (remote_opt_ && remote_opt_->active()) { remote_opt_->accumulate(*this); return true; }
+    const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+    ms_wait_ += wait_ms;
+    if (remote_profile_) profile_add_host(&RemoteExperts::profile_wait_us_, wait_ms * 1000.0);
+    if (remote_profile_ && !profile_collect_gpu(err)) return false;
+    std::chrono::steady_clock::time_point accum_start;
+    if (remote_profile_) accum_start = std::chrono::steady_clock::now();
+    if (remote_opt_ && remote_opt_->active()) {
+        remote_opt_->accumulate(*this);
+        if (remote_profile_)
+            profile_add_host(&RemoteExperts::profile_accum_us_,
+                             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - accum_start).count());
+        return true;
+    }
     for (size_t i = 0; i < original_row_.size(); ++i)
         std::memcpy(out + (size_t) original_row_[i] * H, h_out_ + i * H, (size_t) H * sizeof(float));
+    if (remote_profile_)
+        profile_add_host(&RemoteExperts::profile_accum_us_,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - accum_start).count());
     return true;
 }
 
@@ -851,7 +1058,10 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
             original_row_.push_back((int32_t) i);
         }
     }
-    if (original_row_.empty()) return true;
+    if (original_row_.empty()) {
+        if (remote_profile_) profile_record_layer(true, 0, n_tok);
+        return true;
+    }
     std::memcpy(bl_->x(), x, (size_t) n_tok * H * sizeof(float));
     seabraid::Header* hd = bl_->header();
     // --remote-expert-opt: ask the helper for ONE weighted row per token instead of one row per pick.  WHY here: the
@@ -879,7 +1089,8 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
     bl_pending_ = true;
     computed_ += (int64_t) original_row_.size();
     ++launched_layers_;
-    returned_bytes_ += (uint64_t) original_row_.size() * H * sizeof(float);
+    if (remote_profile_) profile_record_layer(true, (int64_t) original_row_.size(), n_tok);
+    returned_bytes_ += (uint64_t) (bl_per_token_ ? bl_ntok_ : (int64_t) original_row_.size()) * H * sizeof(float);
     full_row_bytes_ += (uint64_t) n * H * sizeof(float);
     return true;
 }
@@ -893,7 +1104,9 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
     // reported an error or echoed the wrong shape - closes the card and returns true with rows_lost() set, so the caller
     // computes the rows itself.  Before, each of these returned false, and the serve loop ended the engine (exit code 1).
     if (!bl_wait([&] { return hd->resp_seq.load(std::memory_order_acquire) == bl_seq_; }, bl_deadline_s_)) {
-        ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        ms_wait_ += wait_ms;
+        if (remote_profile_) profile_add_host(&RemoteExperts::profile_wait_us_, wait_ms * 1000.0);
         if (const int lost = bl_loss_code(); lost != 0)
             seabraid_lose(lost, "the helper on " + bl_name_ + " exited with layer " + std::to_string(hd->layer) + " in flight");
         else
@@ -902,7 +1115,9 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
         return true;
     }
     bl_pending_ = false;
-    ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+    const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+    ms_wait_ += wait_ms;
+    if (remote_profile_) profile_add_host(&RemoteExperts::profile_wait_us_, wait_ms * 1000.0);
     if (!hd->ok) { seabraid_lose(5, "seabraid helper: " + seabraid::bounded_text(hd->err, sizeof hd->err)); return true; }
     if (out != nullptr) seabraid_accept_rows(out);
     return true;
@@ -935,12 +1150,17 @@ void RemoteExperts::seabraid_accept_rows(float* out) {
         seabraid_lose(5, "seabraid helper: non-finite decode result");
         return;
     }
+    std::chrono::steady_clock::time_point accum_start;
+    if (remote_profile_) accum_start = std::chrono::steady_clock::now();
     if (bl_per_token_) {
         remote_opt_->accumulate(bl_reply_.data(), *this);
     } else {
         for (size_t i = 0; i < original_row_.size(); ++i)
             std::memcpy(out + (size_t) original_row_[i] * H, bl_reply_.data() + i * H, H * sizeof(float));
     }
+    if (remote_profile_)
+        profile_add_host(&RemoteExperts::profile_accum_us_,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - accum_start).count());
 }
 
 

@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/remote_expert_opt.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -10,6 +11,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace strata::core {
 
@@ -27,6 +29,8 @@ public:
             re.bl_held_.assign(2, 1);
             re.layers_present_.assign(1, 1);
         }
+        re.owned_.resize(128);
+        re.original_row_.reserve(128);
         re.pf_open_ = true;
         re.pf_k_ = 1;
         re.pf_mode_ = 2;
@@ -54,6 +58,7 @@ public:
     }
 
     static void answer(RemoteExperts& re) { re.bl_->pf_answer(1); }
+    static void abandon_layer(RemoteExperts& re) { re.bl_pending_ = false; }
     static bool prompt_dead(const RemoteExperts& re) { return re.pf_dead_.load(std::memory_order_acquire); }
 };
 
@@ -86,9 +91,49 @@ bool failure_case(bool timeout, bool good_echo) {
     return !ok && !err.empty() && closed && dead;
 }
 
+bool returned_bytes_case(bool per_token) {
+    using namespace strata::core;
+    constexpr int64_t k = 10;
+    RemoteExperts re;
+    std::string err;
+    if (!RemoteExpertsConcurrencyTestAccess::attach(re, per_token ? "-bytes-token" : "-bytes-pick", err)) {
+        std::fprintf(stderr, "channel setup failed: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> x((size_t) strata::kernels::cpu::H, 0.0f);
+    int32_t ids[k];
+    for (int32_t& id : ids) id = -1;
+    ids[0] = 0;
+    ids[1] = 1;
+    bool ok = false;
+    {
+        RemoteExpertOpt opt;
+        std::vector<float> opt_memory((size_t) strata::kernels::kWindowMaxT *
+                                      (size_t) (strata::kernels::cpu::H + k), 0.0f);
+        float weights[k]{};
+        if (per_token) {
+            opt.init_host_only(opt_memory.data());
+            opt.attach(re);
+            opt.begin(weights, 0, 1);
+        }
+        ok = re.begin(0, x.data(), ids, 1, k, nullptr, nullptr, err);
+        const uint64_t expected = (uint64_t) (per_token ? 1 : 2) *
+                                  (uint64_t) strata::kernels::cpu::H * sizeof(float);
+        ok = ok && re.returned_bytes() == expected &&
+             re.full_row_bytes() == (uint64_t) k * (uint64_t) strata::kernels::cpu::H * sizeof(float);
+        RemoteExpertsConcurrencyTestAccess::abandon_layer(re);
+    }
+    re.close();
+    return ok;
+}
+
 }  // namespace
 
 int main() {
+    if (!returned_bytes_case(false) || !returned_bytes_case(true)) {
+        std::fprintf(stderr, "remote helper wire-byte accounting did not match the returned rows\n");
+        return 1;
+    }
     strata::core::RemoteExperts re;
     std::string err;
     if (!strata::core::RemoteExpertsConcurrencyTestAccess::attach(re, "-state", err)) {

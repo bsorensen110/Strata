@@ -11,10 +11,21 @@
 #include "strata/seabraid/pf_service.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <thread>
 
 namespace seabraid::helper {
 namespace {
+
+bool remote_profile_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_REMOTE_PROFILE");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
 
 struct DeviceScope {
     int previous = -1;
@@ -30,7 +41,8 @@ struct DeviceScope {
     }
 };
 
-void serve_prefill_worker(Session& s, std::atomic<bool>& stop) {
+void serve_prefill_worker(Session& s, std::atomic<bool>& stop, std::atomic<bool>& active,
+                          std::atomic<uint64_t>& starts) {
     uint64_t served = 0;
     while (!stop.load(std::memory_order_acquire) || s.ch.pf_pending() != 0) {
         const uint64_t seq = s.ch.pf_pending();
@@ -43,6 +55,8 @@ void serve_prefill_worker(Session& s, std::atomic<bool>& stop) {
         }
         served = seq;
         DeviceScope device(s.args.device);
+        active.store(true, std::memory_order_release);
+        starts.fetch_add(1, std::memory_order_relaxed);
         seabraid::service_prefill(s.ch, seq, [&](std::string& err) {
             if (!device.ok()) {
                 err = device.error(s.args.device);
@@ -50,14 +64,17 @@ void serve_prefill_worker(Session& s, std::atomic<bool>& stop) {
             }
             return s.re.prefill_serve(s.ch, err);
         });
+        active.store(false, std::memory_order_release);
     }
 }
 
 void serve_requests_concurrent(Session& s) {
     std::atomic<bool> stop_prefill{false};
+    std::atomic<bool> prefill_active{false};
+    std::atomic<uint64_t> prefill_starts{0};
     std::thread prefill_worker;
     if (s.ch.limits().pf_tokens > 0) {
-        prefill_worker = std::thread([&] { serve_prefill_worker(s, stop_prefill); });
+        prefill_worker = std::thread([&] { serve_prefill_worker(s, stop_prefill, prefill_active, prefill_starts); });
     }
     while (!g_stop) {
         Pending p;
@@ -77,7 +94,17 @@ void serve_requests_concurrent(Session& s) {
         if (plan_over(s, p.st)) break;
         if (p.seq == s.seen) continue;
         s.seen = p.seq;
+        const bool profile = remote_profile_enabled();
+        const uint64_t prefill_starts_before = profile ? prefill_starts.load(std::memory_order_acquire) : 0;
+        const bool prefill_active_before = profile && prefill_active.load(std::memory_order_acquire);
+        const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         serve_layer(s, p.seq);
+        if (profile) {
+            const double total_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            const bool prefill_active_during = prefill_active_before || prefill_active.load(std::memory_order_acquire) ||
+                                               prefill_starts.load(std::memory_order_acquire) != prefill_starts_before;
+            s.re.remote_profile_helper_request(total_us, prefill_active_during);
+        }
     }
     stop_prefill.store(true, std::memory_order_release);
     if (prefill_worker.joinable()) prefill_worker.join();

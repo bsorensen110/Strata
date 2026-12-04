@@ -150,11 +150,19 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
     // finish() synchronizes this stream before the host reads h_out_. When mapped output is available,
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
+    if (remote.remote_profile_ &&
+        !remote.profile_event_record(RemoteExperts::profile_reduce, false, remote.stream_, err)) return false;
     reduce_experts<<<dim3((H + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
         remote.d_out_, (const ReduceMeta*) metadata, sum);
+    if (remote.remote_profile_ &&
+        !remote.profile_event_record(RemoteExperts::profile_reduce, true, remote.stream_, err)) return false;
     if (remote.zero_copy_) return check(cudaGetLastError(), err);
-    return check(cudaMemcpyAsync(remote.h_out_, p.sum, tokens_ * H * sizeof(float),
-                                  cudaMemcpyDeviceToHost, remote.stream_), err);
+    if (remote.remote_profile_ &&
+        !remote.profile_event_record(RemoteExperts::profile_d2h, false, remote.stream_, err)) return false;
+    if (!check(cudaMemcpyAsync(remote.h_out_, p.sum, tokens_ * H * sizeof(float),
+                               cudaMemcpyDeviceToHost, remote.stream_), err)) return false;
+    return !remote.remote_profile_ ||
+           remote.profile_event_record(RemoteExperts::profile_d2h, true, remote.stream_, err);
 }
 
 void RemoteExpertOpt::accumulate(const RemoteExperts& remote) { accumulate(remote.h_out_, remote); }
