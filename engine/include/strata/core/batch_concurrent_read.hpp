@@ -15,21 +15,26 @@ struct Startup {
     bool concurrent_read_enabled = false;
     bool no_prefill_borrow = false;
     bool elastic_kv_off = false;
-    bool plain_batch = false;
+    bool batch_df2 = false;
+    bool batch_mtp = false;
+    bool mtp_selected = false;
+    bool prompt_df2_ready = false;
 };
 
 inline bool startup_allowed(const Startup& s, std::string& err) {
     err.clear();
     if (!s.batch || !s.remote_compute) return true;
-    if (!s.single_stage_lead) err = "requires a single-stage lead (no multi-GPU or peer)";
+    if (s.mtp_selected) err = "does not support a selected MTP drafter";
+    else if (s.batch_mtp) err = "does not support batch MTP proposals";
+    else if (!s.elastic_kv_off) err = "disable elastic KV (--vram-elastic)";
+    else if (!s.single_stage_lead) err = "requires a single-stage lead (no multi-GPU or peer)";
     else if (!s.no_peer) err = "requires no peer expert tier";
     else if (!s.exactly_one_named_helper) err = "requires exactly one named Seabraid helper";
     else if (!s.no_private_helper) err = "does not support a private helper";
     else if (!s.expert_source) err = "requires an expert source";
     else if (!s.concurrent_read_enabled) err = "set STRATA_BATCH_CONCURRENT_READ=1";
     else if (!s.no_prefill_borrow) err = "pass --no-prefill-borrow";
-    else if (!s.elastic_kv_off) err = "disable elastic KV";
-    else if (!s.plain_batch) err = "supports plain batch only (no DF2 or MTP)";
+    else if (s.batch_df2 && !s.prompt_df2_ready) err = "requires a prepared prompt DFlash2 clone";
     else return true;
     err = "batch with STRATA_PREFILL_REMOTE_COMPUTE requires Path 2: " + err;
     return false;

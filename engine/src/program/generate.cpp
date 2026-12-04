@@ -8345,7 +8345,13 @@ int main(int argc, char** argv) {
         return stages.empty() || batch_groups_for(false).groups <= 1;
     }();
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
+    const bool batch_mtp_requested = o.batch_mtp ||
+        (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
+    static const bool concurrent_read_enabled = [] {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    bool batch_mtp = batch_mtp_requested || batch_df2_wanted;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() && !batch_df2_wanted ? "it needs --mtp"
@@ -8435,6 +8441,7 @@ int main(int argc, char** argv) {
     strata::core::Dflash2Drafter df2;   // --draft dflash2
     bool use_df2 = false;
     std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> slot_df2;   // STRATA_BATCH_DF2: one drafter per batch slot (shared pack, own ring)
+    std::unique_ptr<strata::core::Dflash2Drafter> prompt_df2;
     bool batch_df2 = false;             // the slots draft with DFlash2 (set once the slot drafters are allocated)
 #else
     constexpr bool use_df2 = false;
@@ -8855,6 +8862,14 @@ int main(int argc, char** argv) {
                     }
                     slot_df2.push_back(std::move(d));
                 }
+                if (concurrent_read_enabled) {
+                    prompt_df2 = std::make_unique<strata::core::Dflash2Drafter>();
+                    if (!prompt_df2->clone_alloc(df2, e2)) {
+                        std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: prompt drafter: %s%s\n",
+                                     e2.c_str(), vram_free_note().c_str());
+                        return 1;
+                    }
+                }
                 batch_df2 = true;
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
@@ -8949,6 +8964,10 @@ int main(int argc, char** argv) {
         const bool same_dev = !multi_gpu || !df2_first;
         b.bind = (int64_t) df2.bind_bytes(head_ref.row_bytes(), n_vocab, df2_vocab_path(), df2_expect_share, same_dev);
         for (const auto& d : slot_df2) b.clones += (int64_t) d->clone_bind_bytes(n_vocab, df2_vocab_path(), same_dev);
+        if (prompt_df2) {
+            b.clones += (int64_t) prompt_df2->clone_bind_bytes(n_vocab, df2_vocab_path(), same_dev);
+            b.clones += 3ll << 20;
+        }
         if (o.serve) {
             b.prompt_taps = o.batch > 1 ? (112ll << 20)
                 : (int64_t) strata::prefill::Prefill::tap_bytes(df2.tap_layers(), 2048, g.n_embd);
@@ -12812,7 +12831,6 @@ int main(int argc, char** argv) {
     }();
     const bool share_batch_enabled = strata::prefill::share_rules::batch_cpu_share_enabled_from(
         std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"), single_card_gfx12, o.batch > 0);
-    static const bool concurrent_read_enabled = [] { const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ"); return v != nullptr && std::atoi(v) != 0; }();
     const bool serve_share_pool = (o.batch <= 0 || (share_batch_enabled && !concurrent_read_enabled)) && !o.no_pool;
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
         (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
@@ -13316,7 +13334,14 @@ int main(int argc, char** argv) {
                 admission.concurrent_read_enabled = concurrent_read_enabled;
                 admission.no_prefill_borrow = o.no_prefill_borrow;
                 admission.elastic_kv_off = !kvg.on;
-                admission.plain_batch = !batch_df2 && !batch_mtp && o.mtp.empty();
+                admission.batch_df2 = batch_df2;
+                admission.batch_mtp = batch_mtp && !batch_df2;
+                admission.mtp_selected = !o.mtp.empty();
+#if defined(STRATA_HAVE_DFLASH2)
+                admission.prompt_df2_ready = prompt_df2 != nullptr;
+#else
+                admission.prompt_df2_ready = false;
+#endif
                 (void) strata::core::batch_concurrent_read::startup_allowed(admission, d4err);
             } else if (d4_remote == nullptr || srcp == nullptr || multi_gpu || !stages.empty() || drive.d.peer != nullptr)
                 d4err = "needs a Seabraid expert process, an expert source and a single-stage, single-GPU prompt path without a peer";
@@ -14671,6 +14696,7 @@ int main(int argc, char** argv) {
             for (auto& r : dland.reached) r = -1;
             for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
         };
+        strata::core::Dflash2Drafter* reader_df2 = &df2;
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
@@ -14696,7 +14722,10 @@ int main(int argc, char** argv) {
                 if (o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // the MTP drafts with its own window, not DFlash2's
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
-                else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
+                else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                    df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd);
+                    return reader_df2->context(taps, rows, pos0, e);
+                };
                 std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
@@ -14737,6 +14766,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
             batch_df2 = false;
             batch_mtp = false;
+        }
+        if (batch_df2 && use_df2 && prompt_df2) {
+            std::string e2;
+            if (!prompt_df2->clone_bind(df2, e2)) {
+                std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: prompt drafter: %s\n", e2.c_str());
+                return 1;
+            }
+            prompt_df2->set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+            if (!prompt_df2->prepare_context(e2) ||
+                !sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, e2)) {
+                std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: prompt preparation: %s\n", e2.c_str());
+                return 1;
+            }
         }
         if (use_df2 && stages.empty() && ver.tap_dev() != nullptr) {
             static const bool df2_tap_overlap_cfg = [] {
@@ -16172,7 +16214,7 @@ int main(int argc, char** argv) {
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
                 for (int64_t t = 0; t < T; ++t) tk[(size_t) t] = (int32_t) cur[(size_t) (p0 + t)];
-                df2.note_rows(tk.data(), T, p0);
+                reader_df2->note_rows(tk.data(), T, p0);
             }
 #endif
             if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr)
@@ -23619,12 +23661,8 @@ int main(int argc, char** argv) {
                 // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
                 // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
                 // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
-                static const bool conc1 = [] {
-                    const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
-                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                    if (!concurrent_read_enabled || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || !co_set.empty() || kvg.on)
                         return run(q, r, e);
                     if (!sp.reserve_uploads(r - q)) {
@@ -23635,6 +23673,62 @@ int main(int argc, char** argv) {
                         if (e.empty()) e = "the concurrent prompt reader could not warm Seabraid prefill buffers";
                         return false;
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (batch_df2 && !prompt_df2) {
+                        e = "Path 2 + batch_df2 requires a prepared prompt DFlash2 clone";
+                        return false;
+                    }
+                    if (batch_df2) {
+                        std::string handoff_err;
+                        const bool parent_drained = df2.drain_all(handoff_err);
+                        std::string prompt_drain_err;
+                        const bool prompt_drained = prompt_df2->drain_all(prompt_drain_err);
+                        std::string slot_drain_err;
+                        bool slots_drained = true;
+                        for (const auto& slot : slot_df2) {
+                            std::string slot_err;
+                            if (!slot->drain_all(slot_err)) {
+                                slots_drained = false;
+                                if (slot_drain_err.empty()) slot_drain_err = std::move(slot_err);
+                            }
+                        }
+                        if (!parent_drained || !prompt_drained || !slots_drained) {
+                            if (handoff_err.empty()) handoff_err = std::move(prompt_drain_err);
+                            if (handoff_err.empty()) handoff_err = std::move(slot_drain_err);
+                            e = handoff_err.empty() ? "could not drain the DFlash2 drafters" : std::move(handoff_err);
+                            return false;
+                        }
+                        if (!prompt_df2->copy_state_from(df2, handoff_err)) {
+                            e = handoff_err.empty() ? "could not seed the prompt DFlash2 clone" : std::move(handoff_err);
+                            return false;
+                        }
+                    }
+                    struct Df2CaptureBlockGuard {
+                        strata::core::Dflash2Drafter& parent;
+                        std::vector<std::unique_ptr<strata::core::Dflash2Drafter>>& slots;
+                        strata::core::Dflash2Drafter*& reader;
+                        strata::core::Dflash2Drafter* prompt;
+                        bool active;
+                        Df2CaptureBlockGuard(strata::core::Dflash2Drafter& p,
+                                             std::vector<std::unique_ptr<strata::core::Dflash2Drafter>>& s,
+                                             strata::core::Dflash2Drafter*& r,
+                                             strata::core::Dflash2Drafter* d, bool on)
+                            : parent(p), slots(s), reader(r), prompt(d), active(on) {
+                            if (!active) return;
+                            parent.set_capture_blocked(true);
+                            for (const auto& slot : slots) slot->set_capture_blocked(true);
+                            reader = prompt;
+                        }
+                        void restore() {
+                            if (!active) return;
+                            reader = &parent;
+                            parent.set_capture_blocked(false);
+                            for (const auto& slot : slots) slot->set_capture_blocked(false);
+                            active = false;
+                        }
+                        ~Df2CaptureBlockGuard() { restore(); }
+                    } df2_capture_guard(df2, slot_df2, reader_df2, prompt_df2.get(), batch_df2);
+#endif
                     std::atomic<bool> done{false};
                     bool read_ok = false;
                     std::string reader_err;
@@ -23692,6 +23786,33 @@ int main(int argc, char** argv) {
                         }
                     }
                     reader.join();
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (batch_df2) {
+                        std::string drain_err;
+                        const bool parent_drained = df2.drain_all(drain_err);
+                        std::string prompt_drain_err;
+                        const bool prompt_drained = prompt_df2->drain_all(prompt_drain_err);
+                        std::string slot_drain_err;
+                        bool slots_drained = true;
+                        for (const auto& slot : slot_df2) {
+                            std::string slot_err;
+                            if (!slot->drain_all(slot_err)) {
+                                slots_drained = false;
+                                if (slot_drain_err.empty()) slot_drain_err = std::move(slot_err);
+                            }
+                        }
+                        if (!parent_drained || !prompt_drained || !slots_drained) {
+                            read_ok = false;
+                            reader_err = !drain_err.empty() ? std::move(drain_err) : std::move(prompt_drain_err);
+                            if (reader_err.empty()) reader_err = std::move(slot_drain_err);
+                        } else if (read_ok && !df2.copy_state_from(*prompt_df2, drain_err)) {
+                            read_ok = false;
+                            reader_err = drain_err.empty() ? "could not publish the prompt DFlash2 state" : std::move(drain_err);
+                        }
+                        if (!read_ok) prompt_df2->reset();
+                        df2_capture_guard.restore();
+                    }
+#endif
                     if (!read_ok && reader_err.empty()) reader_err = "the prompt read failed";
                     if (!reader_err.empty()) e = std::move(reader_err);
                     std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
