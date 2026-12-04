@@ -355,6 +355,13 @@ private:
     std::chrono::steady_clock::time_point begin_end_{};   // when the last begin() returned (STRATA_ROUTE_HIST)
     bool remote_profile_ = false;
     bool remote_cuda_graph_ = false;
+    bool remote_fused_ = false;
+    bool remote_l2_persist_ = false;
+    bool l2_limit_changed_ = false;
+    bool l2_window_set_ = false;
+    size_t l2_previous_limit_ = 0;
+    void enable_l2_persistence() noexcept;
+    void restore_l2_persistence() noexcept;
     struct DecodeGraphKeyHash {
         size_t operator()(const std::vector<uint64_t>& key) const noexcept;
     };
@@ -390,6 +397,8 @@ private:
     std::mutex read_mu_;                   ///< one cache reader at a time (the stager is threaded)
     float* h_x_ = nullptr;
     float* h_out_ = nullptr;
+    uint8_t* h_q8_ = nullptr;
+    float* h_scales_ = nullptr;
     void* h_meta_ = nullptr;
     float* d_x_ = nullptr;
     float* z_x_ = nullptr;     ///< h_x_ as the helper GPU sees it (zero-copy: no input copy per layer)

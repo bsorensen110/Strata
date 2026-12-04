@@ -11,11 +11,13 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -90,6 +92,27 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
     err = "CUDA" + std::to_string(device) + " experts: " + what + ": " + cudaGetErrorString(result);
     return false;
 }
+
+void quantize_q8_0_scaled_host(const float* x, int64_t n, uint8_t* blocks, float* scales) {
+    for (int64_t b = 0; b < n / 32; ++b) {
+        const float* xb = x + b * 32;
+        uint8_t* out = blocks + b * 34;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(xb[i]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        const uint16_t half = strata::kernels::f16_from_f32(scale);
+        scales[b] = scale;
+        out[0] = (uint8_t) (half & 0xFF);
+        out[1] = (uint8_t) (half >> 8);
+        for (int i = 0; i < 32; ++i) {
+            const float t = xb[i] * inv;
+            const int rounded = (int) (t + (t >= 0.0f ? 0.5f : -0.5f));
+            const int q = std::max(-127, std::min(127, rounded));
+            out[2 + i] = (uint8_t) (int8_t) q;
+        }
+    }
+}
 } // namespace
 
 RemoteExperts::RemoteExperts() {
@@ -98,6 +121,10 @@ RemoteExperts::RemoteExperts() {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     const char* graph = std::getenv("STRATA_REMOTE_CUDA_GRAPH");
     remote_cuda_graph_ = graph != nullptr && std::strcmp(graph, "1") == 0;
+    const char* fused = std::getenv("STRATA_REMOTE_FUSED");
+    remote_fused_ = fused != nullptr && std::strcmp(fused, "1") == 0;
+    const char* persist = std::getenv("STRATA_REMOTE_L2_PERSIST");
+    remote_l2_persist_ = persist != nullptr && std::strcmp(persist, "1") == 0;
 #endif
     if (remote_profile_) {
         const char* every = std::getenv("STRATA_REMOTE_PROFILE_EVERY");
@@ -110,6 +137,61 @@ RemoteExperts::RemoteExperts() {
     }
 }
 RemoteExperts::~RemoteExperts() { close(); }
+
+void RemoteExperts::enable_l2_persistence() noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (!remote_l2_persist_ || stream_ == nullptr || d_q8_ == nullptr) return;
+    int max_l2 = 0, max_window = 0;
+    if (cudaDeviceGetAttribute(&max_l2, cudaDevAttrMaxPersistingL2CacheSize, device_) != cudaSuccess ||
+        max_l2 <= 0 ||
+        cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, device_) != cudaSuccess ||
+        max_window <= 0) return;
+
+    size_t previous = 0;
+    if (cudaDeviceGetLimit(&previous, cudaLimitPersistingL2CacheSize) != cudaSuccess) return;
+    const size_t reserve = std::min<size_t>((size_t) max_l2, 32u << 20);
+    if (previous < reserve) {
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, reserve) != cudaSuccess) return;
+        l2_previous_limit_ = previous;
+        l2_limit_changed_ = true;
+    }
+
+    const size_t q8_bytes = (size_t) CAP * (size_t) (H / 32) * 36;
+    const size_t window_bytes = std::min({q8_bytes, (size_t) max_window, (size_t) (32u << 20)});
+    cudaStreamAttrValue value{};
+    value.accessPolicyWindow.base_ptr = d_q8_;
+    value.accessPolicyWindow.num_bytes = window_bytes;
+    value.accessPolicyWindow.hitRatio = 1.0f;
+    value.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    if (cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &value) == cudaSuccess) {
+        l2_window_set_ = true;
+    } else if (l2_limit_changed_) {
+        (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_previous_limit_);
+        l2_limit_changed_ = false;
+    }
+#endif
+}
+
+void RemoteExperts::restore_l2_persistence() noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (l2_window_set_ && stream_ != nullptr) {
+        cudaStreamAttrValue value{};
+        value.accessPolicyWindow.base_ptr = nullptr;
+        value.accessPolicyWindow.num_bytes = 0;
+        value.accessPolicyWindow.hitRatio = 0.0f;
+        value.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+        value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+        (void) cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &value);
+        l2_window_set_ = false;
+    }
+    if (l2_limit_changed_) {
+        (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_previous_limit_);
+        l2_limit_changed_ = false;
+        l2_previous_limit_ = 0;
+    }
+#endif
+}
 
 size_t RemoteExperts::DecodeGraphKeyHash::operator()(const std::vector<uint64_t>& key) const noexcept {
     size_t hash = 0xcbf29ce484222325ULL;
@@ -336,6 +418,7 @@ void RemoteExperts::close() {
         if (stream_) cudaStreamSynchronize(stream_);
         if (pf_stream_) cudaStreamSynchronize(pf_stream_);
         if (read_stream_) cudaStreamSynchronize(read_stream_);
+        restore_l2_persistence();
         clear_decode_graphs();
         profile_report(false, true);
         pf_gpu_.reset();   // D4 serving buffers (this device's), before the cache they point into
@@ -349,6 +432,8 @@ void RemoteExperts::close() {
         if (d_meta_) cudaFree(d_meta_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
+        if (h_q8_) cudaFreeHost(h_q8_);
+        if (h_scales_) cudaFreeHost(h_scales_);
         if (h_meta_) cudaFreeHost(h_meta_);
         for (size_t i = 0; i < (size_t) profile_gpu_stages; ++i) {
             if (profile_gpu_start_[i]) cudaEventDestroy(profile_gpu_start_[i]);
@@ -363,6 +448,8 @@ void RemoteExperts::close() {
     pf_stream_ = nullptr;
     read_stream_ = nullptr;
     h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
+    h_q8_ = nullptr;
+    h_scales_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
     d_q8_ = nullptr;
     d_scales_ = nullptr;
@@ -458,11 +545,16 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
         strata::kernels::native_expert_scratch_bytes(CAP, FF));
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
+    const size_t q8_bytes = (size_t) CAP * (size_t) (H / 32) * 34;
+    const size_t scales_bytes = (size_t) CAP * (size_t) (H / 32) * sizeof(float);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
         check(cudaStreamCreateWithFlags(&pf_stream_, cudaStreamNonBlocking), "prefill stream", err, device) &&
         check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
         check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
+        (!remote_fused_ ||
+         (check(cudaHostAlloc((void**) &h_q8_, q8_bytes, cudaHostAllocPortable), "quantized input staging", err, device) &&
+          check(cudaHostAlloc((void**) &h_scales_, scales_bytes, cudaHostAllocPortable), "quantized scale staging", err, device))) &&
         check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
         check(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err, device) &&
         check(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err, device) &&
@@ -477,6 +569,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close();
         return false;
     }
+    enable_l2_persistence();
     if (remote_profile_) {
         for (size_t i = 0; i < (size_t) profile_gpu_stages; ++i) {
             if (!check(cudaEventCreate(&profile_gpu_start_[i]), "profiling event", err, device) ||
@@ -569,6 +662,7 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }
+    const auto& lay = strata::kernels::cpu::expert_layout();
     std::chrono::steady_clock::time_point staging_start;
     if (remote_profile_) staging_start = std::chrono::steady_clock::now();
     std::fill(owned_.begin(), owned_.begin() + n, 0);
@@ -648,6 +742,11 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
     meta->count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
+    const bool fused_quant = remote_fused_ && reduce && !lay.native && n_tok <= 12 && group_id_.size() <= 16;
+    if (fused_quant) {
+        quantize_q8_0_scaled_host(h_x_, n_tok * H, h_q8_, h_scales_);
+        profile_gpu_recorded_[profile_quant] = false;
+    }
     if (reduce) remote_opt_->prepare(*this, meta + 1);
     if (remote_profile_) profile_record_layer(false, (int64_t) original_row_.size(), n_tok);
     if (remote_profile_)
@@ -659,7 +758,6 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     const cudaStream_t s = stream_;
     std::chrono::steady_clock::time_point submit_start;
     if (remote_profile_) submit_start = std::chrono::steady_clock::now();
-    const auto& lay = strata::kernels::cpu::expert_layout();
     const auto& fmt = lay.fmt[(size_t) layer];
     strata::kernels::NativeExpertLayout native_layout;
     if (remote_cuda_graph_ && lay.native) {
@@ -670,7 +768,13 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     auto submit_pipeline = [&]() {
         if (remote_profile_ && !profile_event_record(profile_h2d, false, s, err)) return false;
         const bool staged =
-            (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
+            (fused_quant
+                 ? check(cudaMemcpyAsync(d_q8_, h_q8_, (size_t) n_tok * (H / 32) * 34,
+                                         cudaMemcpyHostToDevice, s), "copy quantized input", err, device_) &&
+                   check(cudaMemcpyAsync(d_scales_, h_scales_, (size_t) n_tok * (H / 32) * sizeof(float),
+                                         cudaMemcpyHostToDevice, s), "copy quantized scales", err, device_)
+                 : (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float),
+                                                       cudaMemcpyHostToDevice, s), "copy input", err, device_))) &&
             check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
                                   cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
         if (!staged) return false;
@@ -693,10 +797,11 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                                                    zero_copy_ && !reduce ? z_out_ : d_out_, s);
             if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
         } else {
-            if (remote_profile_ && !profile_event_record(profile_quant, false, s, err)) return false;
-            strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+            if (remote_profile_ && !fused_quant && !profile_event_record(profile_quant, false, s, err)) return false;
+            if (!fused_quant)
+                strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
             if (remote_profile_ &&
-                (!profile_event_record(profile_quant, true, s, err) ||
+                ((!fused_quant && !profile_event_record(profile_quant, true, s, err)) ||
                  !profile_event_record(profile_grouped, false, s, err))) return false;
             strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                    groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_,
@@ -723,9 +828,12 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                 (uint64_t) dst_.size(), (uint64_t) compact_bytes, (uint64_t) (reduce ? 1 : 0),
                 (uint64_t) (zero_copy_ ? 1 : 0), (uint64_t) (lay.native ? 1 : 0),
                 (uint64_t) (reduce && remote_opt_ ? remote_opt_->tokens_ : 0)};
+            if (remote_fused_) key.push_back((uint64_t) (fused_quant ? 1 : 0));
             auto append_ptr = [&](const void* ptr) { key.push_back((uint64_t) (uintptr_t) ptr); };
             append_ptr(reinterpret_cast<const void*>(s));
-            append_ptr(h_x_); append_ptr(h_meta_); append_ptr(h_out_);
+            append_ptr(h_x_);
+            if (remote_fused_) { append_ptr(h_q8_); append_ptr(h_scales_); }
+            append_ptr(h_meta_); append_ptr(h_out_);
             append_ptr(d_x_); append_ptr(z_x_); append_ptr(z_out_); append_ptr(d_out_);
             append_ptr(d_meta_); append_ptr(d_ptr_); append_ptr(d_start_); append_ptr(d_count_);
             append_ptr(d_dst_); append_ptr(d_tok_); append_ptr(d_q8_); append_ptr(d_scales_);
