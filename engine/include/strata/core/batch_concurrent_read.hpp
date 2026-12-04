@@ -39,4 +39,10 @@ inline bool quiet_boundary(bool batch, bool in_prompt_read, bool reader_active, 
     return otherwise_quiet && (!batch || (!in_prompt_read && !reader_active));
 }
 
+template <typename Wait, typename Tick>
+bool tick_at_batch_boundary(bool in_prompt_read, bool reader_active, bool otherwise_quiet, Wait wait, Tick tick) {
+    if (!quiet_boundary(true, in_prompt_read, reader_active, otherwise_quiet)) return true;
+    return wait() && tick();
+}
+
 }  // namespace strata::core::batch_concurrent_read

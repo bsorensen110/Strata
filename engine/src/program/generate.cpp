@@ -16777,9 +16777,9 @@ int main(int argc, char** argv) {
         if (placement_requested) {
             const size_t cells = (size_t) (g.n_layers * g.n_expert);
             if (retier_count < 1 || retier_count > 3 || host_res.size() != cells || drive.d.usage.size() != cells ||
-                xcache.slots() <= 0 || o.batch > 0 || o.pipeline_windows > 0 || o.adapt_async ||
+                xcache.slots() <= 0 || o.pipeline_windows > 0 || o.adapt_async ||
                 !stages.empty() || peer.valid() || multi_gpu) {
-                std::fprintf(stderr, "strata serve: Seabraid placement requires a primary cache, heat, serial windows, and no split or peer tier\n");
+                std::fprintf(stderr, "strata serve: Seabraid placement requires a primary cache, heat, non-pipelined windows, and no split or peer tier\n");
                 return 2;
             }
             std::vector<size_t> slot_bytes;
@@ -18906,6 +18906,92 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        auto tick_retier = [&]() -> bool {
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+            // seabraid D7: the one window-boundary hook.  Engine thread; this window's adapt thread was joined at the end of the
+            // last one and the next is not started yet, so nothing else touches usage or the helper's residency here.  tick()
+            // applies a finished plan through seabraid_retier (which drains and fences) and snapshots heat for the next round.
+#if defined(STRATA_HAVE_SEABRAID)
+            if (placement) {
+                const bool quiet = strata::core::batch_concurrent_read::quiet_boundary(
+                    o.batch > 0, in_prompt_read, conc_read,
+                    !ajob && pending.empty() && !aflipped && !agate.active.load(std::memory_order_acquire));
+                const bool tick_ok = placement->tick(drive.d.usage.data(), drive.d.usage.size(), quiet, placement_host);
+                if (strata::core::placement_driver_should_stop(tick_ok, placement->state())) {
+                    std::printf("ERR Seabraid placement lost the primary rung or driver; stopping before another window\n");
+                    return false;
+                }
+            }
+#endif
+            if (retier_loop && o.retier.promote == seabraid::RetierPromote::kOff)
+                retier_loop->tick(drive.d.usage.data(), drive.d.usage.size(), retier_re->seabraid_held(), retier_re->seabraid_free_slots(),
+                                  strata::core::batch_concurrent_read::quiet_boundary(o.batch > 0, in_prompt_read, conc_read, !ajob),
+                                  [&](const seabraid::TierWireOp* ops, int32_t n, uint8_t* res, std::string& e) { return retier_re->seabraid_retier(ops, n, res, nullptr, e); });
+            // N-card ladder, the first live move (--retier-promote): card 2's hot experts up to card 1, card 1's coldest of
+            // the same layer down to card 2, each pair through the ownership map's prepare/commit.  Quiet = no adapt job AND
+            // no adapt copy in flight: a promotion writes card 1's own slots, which those copies also write.
+            if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() != 0 && !ladder_closed_said) {
+                ladder_closed_said = true;   // fail closed: no further rounds; the card's experts come from RAM / the drive
+                std::fprintf(stderr, "strata serve: retier promote: card 2 is CLOSED; no further rounds this session\n");
+            }
+            if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() == 0) {
+                const bool quiet = strata::core::batch_concurrent_read::quiet_boundary(
+                    o.batch > 0, in_prompt_read, conc_read, !ajob && pending.empty());
+                if (!ladder_map) {
+                    ladder_card1 = std::make_unique<strata::core::PrimaryRung>(xcache, host_res, g.n_expert, [&](std::string& e) {
+                        const cudaError_t r = res_upload();
+                        if (r != cudaSuccess) e = cudaGetErrorString(r);
+                        return r == cudaSuccess;
+                    });
+                    ladder_card2 = std::make_unique<strata::core::RemoteRung>(*retier_re, src, false);
+                    ladder_map = std::make_unique<strata::core::OwnershipMap>();
+                    std::string e;
+                    if (!ladder_map->init(g.n_layers, g.n_expert, 3, strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e)) {
+                        std::printf("ERR retier promote: %s\n", e.c_str());
+                        return false;
+                    }
+                    ladder_rungs = ladder_map->snapshot().rung_of;
+                }
+                // Adopt what moved by routes the map does not own (card 1 <-> RAM: Strata's own adapt) before planning and
+                // before applying.  Card 2's residency changes ONLY through these transitions here, so any change on rung 1
+                // is STALE: counted, printed, and the A/B's finish line is that it stays zero.
+                auto adopt = [&]() {
+                    std::string e;
+                    std::vector<int64_t> by;
+                    if (ladder_map->adopt(strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e, &by) > 0)
+                        ladder_stale += by[1];
+                    ladder_rungs = ladder_map->snapshot().rung_of;
+                };
+                if (quiet && retier_loop->snapshot_due()) adopt();
+                const std::vector<int64_t> rung_free{0, retier_re->seabraid_free_slots(), 0};   // card 1 never grows: pairs only
+                retier_loop->tick_ladder(drive.d.usage.data(), drive.d.usage.size(), ladder_rungs, rung_free, quiet,
+                    [&](const std::vector<seabraid::LadderPair>& pairs, std::vector<uint8_t>& ok, std::string& note) -> bool {
+                        adopt();
+                        strata::core::RungIO* io[3] = {ladder_card1.get(), ladder_card2.get(), nullptr};
+                        int committed = 0;
+                        for (size_t k = 0; k < pairs.size(); ++k) {
+                            const strata::core::Promotion m{pairs[k].layer, pairs[k].up, pairs[k].down, pairs[k].hi};
+                            strata::core::Prepared p = ladder_map->prepare(m, ladder_map->epoch(), io);
+                            if (p.state == strata::core::MoveState::kPrepared) ladder_map->commit(p, io);
+                            ok[k] = p.state == strata::core::MoveState::kCommitted;
+                            committed += ok[k];
+                            if (!ok[k] && note.size() < 600)
+                                note += "L" + std::to_string(m.layer) + "/E" + std::to_string(m.up) + " " + strata::core::move_state_name(p.state) + " (" + p.why + "); ";
+                            if (ladder_map->closed(0)) { ladder_fatal = true; break; }   // card 1 could not be restored: stop the engine
+                            if (ladder_map->closed(1)) break;                            // card 2 closed: the rest is moot
+                        }
+                        note += "ownership epoch " + std::to_string(ladder_map->epoch()) + ", STALE " + std::to_string(ladder_stale) +
+                                ", held by both cards " + std::to_string(ladder_both) + ", card 2 " + (ladder_map->closed(1) ? "CLOSED" : "open");
+                        return committed == (int) pairs.size();
+                    });
+                if (ladder_fatal) {
+                    std::printf("ERR retier promote: a card-1 slot could not be restored after a failed promotion\n");
+                    return false;
+                }
+            }
+#endif
+            return true;
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -19680,6 +19766,22 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             bt_emit += std::max(0.0, msd(w2, Clock::now()) - win_adapt_ms);
             if (!batch_on() && aflipped) apply_pending(true);
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+            if (retier_loop
+#if defined(STRATA_HAVE_SEABRAID)
+                 || placement
+#endif
+                ) {
+                if (!strata::core::batch_concurrent_read::tick_at_batch_boundary(
+                        in_prompt_read, conc_read,
+                        !ajob && pending.empty() && !aflipped && !agate.active.load(std::memory_order_acquire),
+                        [&] {
+                            if (ver.wait_commit(err)) return true;
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }, tick_retier)) return false;
+            }
+#endif
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
@@ -25801,89 +25903,7 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
-#if defined(STRATA_HAVE_SEABRAID_RETIER)
-                // seabraid D7: the one window-boundary hook.  Engine thread; this window's adapt thread was joined at the end of the
-                // last one and the next is not started yet, so nothing else touches usage or the helper's residency here.  tick()
-                // applies a finished plan through seabraid_retier (which drains and fences) and snapshots heat for the next round.
-#if defined(STRATA_HAVE_SEABRAID)
-                if (placement) {
-                    const bool quiet = strata::core::batch_concurrent_read::quiet_boundary(
-                        o.batch > 0, in_prompt_read, conc_read,
-                        !ajob && pending.empty() && !aflipped && !agate.active.load(std::memory_order_acquire));
-                    const bool tick_ok = placement->tick(drive.d.usage.data(), drive.d.usage.size(), quiet, placement_host);
-                    if (strata::core::placement_driver_should_stop(tick_ok, placement->state())) {
-                        std::printf("ERR Seabraid placement lost the primary rung or driver; stopping before another window\n");
-                        return 1;
-                    }
-                }
-#endif
-                if (retier_loop && o.retier.promote == seabraid::RetierPromote::kOff)
-                    retier_loop->tick(drive.d.usage.data(), drive.d.usage.size(), retier_re->seabraid_held(), retier_re->seabraid_free_slots(),
-                                      strata::core::batch_concurrent_read::quiet_boundary(o.batch > 0, in_prompt_read, conc_read, !ajob),
-                                      [&](const seabraid::TierWireOp* ops, int32_t n, uint8_t* res, std::string& e) { return retier_re->seabraid_retier(ops, n, res, nullptr, e); });
-                // N-card ladder, the first live move (--retier-promote): card 2's hot experts up to card 1, card 1's coldest of
-                // the same layer down to card 2, each pair through the ownership map's prepare/commit.  Quiet = no adapt job AND
-                // no adapt copy in flight: a promotion writes card 1's own slots, which those copies also write.
-                if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() != 0 && !ladder_closed_said) {
-                    ladder_closed_said = true;   // fail closed: no further rounds; the card's experts come from RAM / the drive
-                    std::fprintf(stderr, "strata serve: retier promote: card 2 is CLOSED; no further rounds this session\n");
-                }
-                if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() == 0) {
-                    const bool quiet = strata::core::batch_concurrent_read::quiet_boundary(
-                        o.batch > 0, in_prompt_read, conc_read, !ajob && pending.empty());
-                    if (!ladder_map) {
-                        ladder_card1 = std::make_unique<strata::core::PrimaryRung>(xcache, host_res, g.n_expert, [&](std::string& e) {
-                            const cudaError_t r = res_upload();
-                            if (r != cudaSuccess) e = cudaGetErrorString(r);
-                            return r == cudaSuccess;
-                        });
-                        ladder_card2 = std::make_unique<strata::core::RemoteRung>(*retier_re, src, false);
-                        ladder_map = std::make_unique<strata::core::OwnershipMap>();
-                        std::string e;
-                        if (!ladder_map->init(g.n_layers, g.n_expert, 3, strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e)) {
-                            std::printf("ERR retier promote: %s\n", e.c_str());
-                            return 1;
-                        }
-                        ladder_rungs = ladder_map->snapshot().rung_of;
-                    }
-                    // Adopt what moved by routes the map does not own (card 1 <-> RAM: Strata's own adapt) before planning and
-                    // before applying.  Card 2's residency changes ONLY through these transitions here, so any change on rung 1
-                    // is STALE: counted, printed, and the A/B's finish line is that it stays zero.
-                    auto adopt = [&]() {
-                        std::string e;
-                        std::vector<int64_t> by;
-                        if (ladder_map->adopt(strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e, &by) > 0)
-                            ladder_stale += by[1];
-                        ladder_rungs = ladder_map->snapshot().rung_of;
-                    };
-                    if (quiet && retier_loop->snapshot_due()) adopt();
-                    const std::vector<int64_t> rung_free{0, retier_re->seabraid_free_slots(), 0};   // card 1 never grows: pairs only
-                    retier_loop->tick_ladder(drive.d.usage.data(), drive.d.usage.size(), ladder_rungs, rung_free, quiet,
-                        [&](const std::vector<seabraid::LadderPair>& pairs, std::vector<uint8_t>& ok, std::string& note) -> bool {
-                            adopt();
-                            strata::core::RungIO* io[3] = {ladder_card1.get(), ladder_card2.get(), nullptr};
-                            int committed = 0;
-                            for (size_t k = 0; k < pairs.size(); ++k) {
-                                const strata::core::Promotion m{pairs[k].layer, pairs[k].up, pairs[k].down, pairs[k].hi};
-                                strata::core::Prepared p = ladder_map->prepare(m, ladder_map->epoch(), io);
-                                if (p.state == strata::core::MoveState::kPrepared) ladder_map->commit(p, io);
-                                ok[k] = p.state == strata::core::MoveState::kCommitted;
-                                committed += ok[k];
-                                if (!ok[k] && note.size() < 600)
-                                    note += "L" + std::to_string(m.layer) + "/E" + std::to_string(m.up) + " " + strata::core::move_state_name(p.state) + " (" + p.why + "); ";
-                                if (ladder_map->closed(0)) { ladder_fatal = true; break; }   // card 1 could not be restored: stop the engine
-                                if (ladder_map->closed(1)) break;                            // card 2 closed: the rest is moot
-                            }
-                            note += "ownership epoch " + std::to_string(ladder_map->epoch()) + ", STALE " + std::to_string(ladder_stale) +
-                                    ", held by both cards " + std::to_string(ladder_both) + ", card 2 " + (ladder_map->closed(1) ? "CLOSED" : "open");
-                            return committed == (int) pairs.size();
-                        });
-                    if (ladder_fatal) {
-                        std::printf("ERR retier promote: a card-1 slot could not be restored after a failed promotion\n");
-                        return 1;
-                    }
-                }
-#endif
+                if (!tick_retier()) return 1;
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;

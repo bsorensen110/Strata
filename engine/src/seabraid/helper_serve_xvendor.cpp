@@ -11,7 +11,6 @@
 #include "strata/seabraid/pf_service.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <thread>
 
 namespace seabraid::helper {
@@ -36,7 +35,10 @@ void serve_prefill_worker(Session& s, std::atomic<bool>& stop) {
     while (!stop.load(std::memory_order_acquire) || s.ch.pf_pending() != 0) {
         const uint64_t seq = s.ch.pf_pending();
         if (seq == 0 || seq == served) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Channel::wait([&] {
+                return stop.load(std::memory_order_acquire) ||
+                       (s.ch.pf_pending() != 0 && s.ch.pf_pending() != served);
+            }, 0);
             continue;
         }
         served = seq;
