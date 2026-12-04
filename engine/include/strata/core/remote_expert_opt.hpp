@@ -53,7 +53,8 @@ private:
     static size_t metadata_bytes();
     bool active() const { return weights_ != nullptr; }
     void prepare(const RemoteExperts& remote, void* metadata) const;
-    bool reduce(RemoteExperts& remote, const void* metadata, std::string& err);
+    const float* entry_weights(const void* metadata) const;
+    bool reduce(RemoteExperts& remote, const void* metadata, bool already_reduced, std::string& err);
     void accumulate(const RemoteExperts& remote);
     /// `rows` = this window's tokens x H reduced rows: the in-process remote's h_out_, or a seabraid helper's channel `out`.
     void accumulate(const float* rows, const RemoteExperts& remote);

@@ -759,13 +759,33 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     std::chrono::steady_clock::time_point submit_start;
     if (remote_profile_) submit_start = std::chrono::steady_clock::now();
     const auto& fmt = lay.fmt[(size_t) layer];
+    float* fused_sum = nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    const bool fused_native_candidate =
+        remote_fused_ && reduce && lay.native && !zero_copy_ && n_tok <= 12 && group_id_.size() <= 16 &&
+        fmt.d_type == 7;
+#else
+    const bool fused_native_candidate = false;
+#endif
+    if (fused_native_candidate) {
+        const auto peer = std::find_if(remote_opt_->peers_.begin(), remote_opt_->peers_.end(),
+                                       [&](const RemoteExpertOpt::Peer& p) { return p.remote == this; });
+        if (peer != remote_opt_->peers_.end()) fused_sum = peer->sum;
+    }
+    const bool fused_native_reduce = fused_native_candidate && fused_sum != nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    const float* fused_entry_weights =
+        fused_native_reduce ? remote_opt_->entry_weights((RemoteMeta*) d_meta_ + 1) : nullptr;
+#endif
     strata::kernels::NativeExpertLayout native_layout;
     if (remote_cuda_graph_ && lay.native) {
         native_layout = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
         if (fmt.had_d) { native_layout.had_block = fmt.had_block; native_layout.d_signs = d_sh_; }
     }
     const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
+    bool fused_reduce_used = false;
     auto submit_pipeline = [&]() {
+        fused_reduce_used = false;
         if (remote_profile_ && !profile_event_record(profile_h2d, false, s, err)) return false;
         const bool staged =
             (fused_quant
@@ -790,11 +810,26 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
             if (remote_profile_ &&
                 (!profile_event_record(profile_quant, true, s, err) ||
                  !profile_event_record(profile_grouped, false, s, err))) return false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            if (fused_native_reduce &&
+                !check(cudaMemsetAsync(fused_sum, 0, (size_t) n_tok * H * sizeof(float), s),
+                       "zero fused expert sum", err, device_)) return false;
+#endif
             auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
             if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
-            strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                                   groups_, (int64_t) dst_.size(), d_q8_, d_scratch_,
-                                                   zero_copy_ && !reduce ? z_out_ : d_out_, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            if (fused_native_reduce) {
+                strata::kernels::native_expert_grouped_fused_reduce(
+                    L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_, groups_, (int64_t) dst_.size(), d_q8_,
+                    d_scratch_, d_out_, s, 0, fused_entry_weights, fused_sum, &fused_reduce_used);
+            } else {
+#endif
+                strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                       groups_, (int64_t) dst_.size(), d_q8_, d_scratch_,
+                                                       zero_copy_ && !reduce ? z_out_ : d_out_, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            }
+#endif
             if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
         } else {
             if (remote_profile_ && !fused_quant && !profile_event_record(profile_quant, false, s, err)) return false;
@@ -809,7 +844,7 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
             if (remote_profile_ && !profile_event_record(profile_grouped, true, s, err)) return false;
         }
         if (reduce) {
-            if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
+            if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, fused_reduce_used, err)) return false;
         } else if (!zero_copy_) {
             if ((remote_profile_ && !profile_event_record(profile_d2h, false, s, err)) ||
                 !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
@@ -828,7 +863,10 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                 (uint64_t) dst_.size(), (uint64_t) compact_bytes, (uint64_t) (reduce ? 1 : 0),
                 (uint64_t) (zero_copy_ ? 1 : 0), (uint64_t) (lay.native ? 1 : 0),
                 (uint64_t) (reduce && remote_opt_ ? remote_opt_->tokens_ : 0)};
-            if (remote_fused_) key.push_back((uint64_t) (fused_quant ? 1 : 0));
+            if (remote_fused_) {
+                key.push_back((uint64_t) (fused_quant ? 1 : 0));
+                key.push_back((uint64_t) (fused_native_reduce ? 1 : 0));
+            }
             auto append_ptr = [&](const void* ptr) { key.push_back((uint64_t) (uintptr_t) ptr); };
             append_ptr(reinterpret_cast<const void*>(s));
             append_ptr(h_x_);

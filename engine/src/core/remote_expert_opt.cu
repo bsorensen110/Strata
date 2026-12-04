@@ -14,7 +14,7 @@ namespace strata::core {
 namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int K = 10, MAXT = strata::kernels::kWindowMaxT, CAP = MAXT * K;   // (a window's rows)
-struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; };
+struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; float entry_weight[CAP]; };
 
 bool check(cudaError_t status, std::string& err) {
     if (status == cudaSuccess) return true;
@@ -140,22 +140,33 @@ void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens) {
 void RemoteExpertOpt::prepare(const RemoteExperts& remote, void* metadata) const {
     auto* m = (ReduceMeta*) metadata;
     std::fill(m->row, m->row + tokens_ * K, -1);
-    for (size_t i = 0; i < remote.original_row_.size(); ++i)
+    std::fill(m->entry_weight, m->entry_weight + CAP, 0.0f);
+    for (size_t i = 0; i < remote.original_row_.size(); ++i) {
         m->row[remote.original_row_[i]] = (int32_t) i;
+        m->entry_weight[remote.dst_[i]] = weights_[remote.original_row_[i]];
+    }
     std::memcpy(m->weight, weights_, tokens_ * K * sizeof(float));
 }
 
-bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::string& err) {
+const float* RemoteExpertOpt::entry_weights(const void* metadata) const {
+    return ((const ReduceMeta*) metadata)->entry_weight;
+}
+
+bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, bool already_reduced, std::string& err) {
     const auto& p = *std::find_if(peers_.begin(), peers_.end(), [&](const Peer& p) { return p.remote == &remote; });
     // finish() synchronizes this stream before the host reads h_out_. When mapped output is available,
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
-    if (remote.remote_profile_ &&
-        !remote.profile_event_record(RemoteExperts::profile_reduce, false, remote.stream_, err)) return false;
-    reduce_experts<<<dim3((H + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
-        remote.d_out_, (const ReduceMeta*) metadata, sum);
-    if (remote.remote_profile_ &&
-        !remote.profile_event_record(RemoteExperts::profile_reduce, true, remote.stream_, err)) return false;
+    if (already_reduced) {
+        remote.profile_gpu_recorded_[RemoteExperts::profile_reduce] = false;
+    } else {
+        if (remote.remote_profile_ &&
+            !remote.profile_event_record(RemoteExperts::profile_reduce, false, remote.stream_, err)) return false;
+        reduce_experts<<<dim3((H + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
+            remote.d_out_, (const ReduceMeta*) metadata, sum);
+        if (remote.remote_profile_ &&
+            !remote.profile_event_record(RemoteExperts::profile_reduce, true, remote.stream_, err)) return false;
+    }
     if (remote.zero_copy_) return check(cudaGetLastError(), err);
     if (remote.remote_profile_ &&
         !remote.profile_event_record(RemoteExperts::profile_d2h, false, remote.stream_, err)) return false;

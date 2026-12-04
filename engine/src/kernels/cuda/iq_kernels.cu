@@ -2390,13 +2390,16 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
     h[i] = (g / (1.0f + __expf(-g))) * up[i];
 }
 
-template<int TD>
+template<int TD, bool FUSED_REDUCE = false>
 __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                           const int32_t* __restrict__ grp_start,
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
                                                           const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                          float* __restrict__ out) {
+                                                          float* __restrict__ out,
+                                                          const int32_t* __restrict__ ent_tok,
+                                                          const float* __restrict__ entry_weights,
+                                                          float* __restrict__ token_sum) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= L.n_embd) return;
@@ -2411,7 +2414,13 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
         const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;   // NVFP4: s_down
         for (int e = e0; e < e1; ++e) {
             const float s = row_dot<TD>(wr, hq + (size_t) e * hb, nb, lane);
-            if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s * sd;
+            if (lane == 0) {
+                const float value = s * sd;
+                if constexpr (FUSED_REDUCE)
+                    atomicAdd(token_sum + (size_t) ent_tok[e] * L.n_embd + r, value * entry_weights[ent_dst[e]]);
+                else
+                    out[(size_t) ent_dst[e] * L.n_embd + r] = value;
+            }
         }
     }
 }
@@ -4797,11 +4806,21 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
 }
 
 template<int TD>
-void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+bool launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out) {
-    if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                 float* out, const int32_t* ent_tok = nullptr, const float* entry_weights = nullptr,
+                 float* token_sum = nullptr) {
+    if constexpr (TD == 7 && !kSplit<TD>) {
+        if (token_sum != nullptr) {
+            native_down_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
+                                                               ent_tok, entry_weights, token_sum);
+            return true;
+        }
+    }
+    if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr, nullptr, nullptr);
+    else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr, nullptr, nullptr);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
         if (tq_stage_on() || tq_sub8_on()) {
             if (g_no_sub16_gu) native_down_multi_kernel<TD, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -4811,6 +4830,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     }
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    return false;
 }
 // ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
 // (opt-in, default off; cc 6.0 only).  native_down_multi_kernel's IQ4_NL (K 40, n_ff 640) and Q2_0 (K 20) rows read each
@@ -7345,10 +7365,13 @@ bool verify_wmma_moe_on() {
     return on;
 }
 
-void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
-                           int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                       const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                       const void* x_q8_1, void* scratch, float* out, void* stream,
+                                       int64_t grid_groups, const float* entry_weights, float* token_sum,
+                                       bool* did_reduce) {
+    if (did_reduce != nullptr) *did_reduce = false;
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -7715,14 +7738,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
+    bool fused_down = false;
 #if STRATA_DOWN_WS_BUILT
-    if (down_ws_on(L)) {   // STRATA_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
+    if (token_sum == nullptr && down_ws_on(L)) {   // STRATA_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
         launch_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down ws");
         return;
     }
 #endif
-    if (sm86_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out)) {
+    if (token_sum == nullptr && sm86_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out)) {
         check("native_expert_grouped/down sm86_ws");
         return;
     }
@@ -7739,7 +7763,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                    L.d_type == 18 || L.d_type == 21 || L.d_type == 23);
     const bool lds_down_fork = L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d));
     const bool lds_down_ok = lds_down_upstream || lds_down_fork;
-    if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+    if (token_sum == nullptr && (em0d == 7 || em0d == 8) && lds_down_ok) {
         const size_t sh4 = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (moe_lds_nt8_on() && (L.d_type == 20 || L.d_type == 42) && L.n_ff > 0 && L.n_ff % 32 == 0 && sh8 <= 44032) {
@@ -7784,12 +7808,31 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
     switch (L.d_type) {
-#define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#define STRATA_DOWN(T) case T: fused_down = launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, ent_tok, entry_weights, token_sum); break;
         STRATA_D_FMTS(STRATA_DOWN)
 #undef STRATA_DOWN
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
+    if (fused_down && did_reduce != nullptr) *did_reduce = true;
     check("native_expert_grouped/down");
+}
+
+void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                           int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                           int64_t grid_groups) {
+    native_expert_grouped_impl(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                               x_q8_1, scratch, out, stream, grid_groups, nullptr, nullptr, nullptr);
+}
+
+void native_expert_grouped_fused_reduce(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                        const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                        const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                        const void* x_q8_1, void* scratch, float* out, void* stream,
+                                        int64_t grid_groups, const float* entry_weights, float* token_sum,
+                                        bool* fused) {
+    native_expert_grouped_impl(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                               x_q8_1, scratch, out, stream, grid_groups, entry_weights, token_sum, fused);
 }
 
 }  // namespace strata::kernels
