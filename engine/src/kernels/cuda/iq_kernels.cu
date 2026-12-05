@@ -4810,8 +4810,8 @@ bool launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, const int32_t* ent_tok = nullptr, const float* entry_weights = nullptr,
                  float* token_sum = nullptr) {
-    if constexpr (TD == 7 && !kSplit<TD>) {
-        if (token_sum != nullptr) {
+    if constexpr (TD == 7 || TD == 8) {
+        if (token_sum != nullptr && ent_tok != nullptr && entry_weights != nullptr) {
             native_down_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
                                                                ent_tok, entry_weights, token_sum);
             return true;

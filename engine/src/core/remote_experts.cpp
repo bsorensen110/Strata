@@ -240,6 +240,50 @@ RemoteExperts::DecodeGraphSnapshot RemoteExperts::current_decode_graph_snapshot(
     return snap;
 }
 
+std::vector<uint64_t> RemoteExperts::build_decode_graph_key(
+    int64_t n_tok, int64_t k, int32_t groups, size_t dst_count, uint64_t compact_bytes,
+    bool reduce, bool native, int opt_tokens, bool fused_quant, bool fused_native_candidate,
+    bool fused_native_reduce, const DecodeGraphSnapshot& snap,
+    const strata::kernels::NativeExpertLayout* native_layout) const {
+    std::vector<uint64_t> key{
+        (uint64_t) n_tok, (uint64_t) k, (uint64_t) groups,
+        (uint64_t) dst_count, (uint64_t) compact_bytes, (uint64_t) (reduce ? 1 : 0),
+        (uint64_t) (snap.zero_copy ? 1 : 0), (uint64_t) (native ? 1 : 0),
+        (uint64_t) (reduce ? opt_tokens : 0),
+        (uint64_t) (snap.remote_fused ? 1 : 0),
+        (uint64_t) (fused_quant ? 1 : 0),
+        (uint64_t) (fused_native_candidate ? 1 : 0),
+        (uint64_t) (fused_native_reduce ? 1 : 0)};
+    auto append_ptr = [&](const void* ptr) { key.push_back((uint64_t) (uintptr_t) ptr); };
+    append_ptr(snap.stream);
+    append_ptr(snap.h_x);
+    if (snap.remote_fused) { append_ptr(snap.h_q8); append_ptr(snap.h_scales); }
+    append_ptr(snap.h_meta); append_ptr(snap.h_out);
+    append_ptr(snap.d_x); append_ptr(snap.z_x); append_ptr(snap.z_out); append_ptr(snap.d_out);
+    append_ptr(snap.d_meta); append_ptr(snap.d_ptr); append_ptr(snap.d_start); append_ptr(snap.d_count);
+    append_ptr(snap.d_dst); append_ptr(snap.d_tok); append_ptr(snap.d_q8); append_ptr(snap.d_scales);
+    append_ptr(snap.d_xr); append_ptr(snap.d_scratch); append_ptr(snap.d_sx); append_ptr(snap.d_sh);
+    append_ptr(snap.remote_opt);
+    if (reduce) append_ptr(snap.zero_copy ? snap.z_out : snap.opt_peer_sum);
+    if (native && native_layout != nullptr) {
+        // native_expert_grouped receives only this layout; every field is keyed here, with d_signs
+        // represented by d_sh_ above, so the source layer itself is not part of graph identity.
+        key.push_back((uint64_t) native_layout->gu_type);
+        key.push_back((uint64_t) native_layout->d_type);
+        key.push_back((uint64_t) native_layout->n_embd);
+        key.push_back((uint64_t) native_layout->n_ff);
+        key.push_back((uint64_t) native_layout->gu_row);
+        key.push_back((uint64_t) native_layout->d_row);
+        key.push_back((uint64_t) native_layout->up_off);
+        key.push_back((uint64_t) native_layout->down_off);
+        key.push_back((uint64_t) native_layout->bytes);
+        key.push_back((uint64_t) native_layout->tail_off);
+        key.push_back((uint64_t) native_layout->had_block);
+        key.push_back((uint64_t) (native_layout->gu_nib ? 1 : 0));
+    }
+    return key;
+}
+
 size_t RemoteExperts::invalidate_stale_decode_graphs(const DecodeGraphSnapshot& current) noexcept {
     size_t invalidated = 0;
     for (auto it = decode_graphs_.begin(); it != decode_graphs_.end(); ) {
@@ -817,13 +861,26 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
     if (remote_profile_) submit_start = std::chrono::steady_clock::now();
     const auto& fmt = lay.fmt[(size_t) layer];
     float* fused_sum = nullptr;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    const bool fused_native_candidate =
-        remote_fused_ && reduce && lay.native && !zero_copy_ && n_tok <= 12 && group_id_.size() <= 16 &&
-        fmt.d_type == 7;
+    const FusedNativeReduceSpec fused_spec{
+        remote_fused_,
+        reduce,
+        lay.native,
+        zero_copy_,
+        n_tok,
+        group_id_.size(),
+        fmt.d_type,
+#if defined(STRATA_USE_HIP)
+        true,
 #else
-    const bool fused_native_candidate = false;
+        false,
 #endif
+#if defined(STRATA_GPU_METAL)
+        true,
+#else
+        false,
+#endif
+    };
+    const bool fused_native_candidate = fused_native_reduce_eligible(fused_spec);
     if (fused_native_candidate) {
         const auto peer = std::find_if(remote_opt_->peers_.begin(), remote_opt_->peers_.end(),
                                        [&](const RemoteExpertOpt::Peer& p) { return p.remote == this; });
@@ -915,47 +972,12 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
         if (remote_profile_) {
             ++decode_graph_fallbacks_;
         } else {
-            std::vector<uint64_t> key{
-                (uint64_t) n_tok, (uint64_t) k, (uint64_t) groups_,
-                (uint64_t) dst_.size(), (uint64_t) compact_bytes, (uint64_t) (reduce ? 1 : 0),
-                (uint64_t) (zero_copy_ ? 1 : 0), (uint64_t) (lay.native ? 1 : 0),
-                (uint64_t) (reduce && remote_opt_ ? remote_opt_->tokens_ : 0)};
-            if (remote_fused_) {
-                key.push_back((uint64_t) (fused_quant ? 1 : 0));
-                key.push_back((uint64_t) (fused_native_reduce ? 1 : 0));
-            }
-            auto append_ptr = [&](const void* ptr) { key.push_back((uint64_t) (uintptr_t) ptr); };
-            append_ptr(reinterpret_cast<const void*>(s));
-            append_ptr(h_x_);
-            if (remote_fused_) { append_ptr(h_q8_); append_ptr(h_scales_); }
-            append_ptr(h_meta_); append_ptr(h_out_);
-            append_ptr(d_x_); append_ptr(z_x_); append_ptr(z_out_); append_ptr(d_out_);
-            append_ptr(d_meta_); append_ptr(d_ptr_); append_ptr(d_start_); append_ptr(d_count_);
-            append_ptr(d_dst_); append_ptr(d_tok_); append_ptr(d_q8_); append_ptr(d_scales_);
-            append_ptr(d_xr_); append_ptr(d_scratch_); append_ptr(d_sx_); append_ptr(d_sh_);
-            append_ptr(remote_opt_);
-            if (reduce) {
-                const auto peer = std::find_if(remote_opt_->peers_.begin(), remote_opt_->peers_.end(),
-                                               [&](const RemoteExpertOpt::Peer& p) { return p.remote == this; });
-                append_ptr(zero_copy_ ? z_out_ : peer->sum);
-            }
-            if (lay.native) {
-                // native_expert_grouped receives only this layout; every field is keyed here, with d_signs
-                // represented by d_sh_ above, so the source layer itself is not part of graph identity.
-                key.push_back((uint64_t) native_layout.gu_type);
-                key.push_back((uint64_t) native_layout.d_type);
-                key.push_back((uint64_t) native_layout.n_embd);
-                key.push_back((uint64_t) native_layout.n_ff);
-                key.push_back((uint64_t) native_layout.gu_row);
-                key.push_back((uint64_t) native_layout.d_row);
-                key.push_back((uint64_t) native_layout.up_off);
-                key.push_back((uint64_t) native_layout.down_off);
-                key.push_back((uint64_t) native_layout.bytes);
-                key.push_back((uint64_t) native_layout.tail_off);
-                key.push_back((uint64_t) native_layout.had_block);
-                key.push_back((uint64_t) (native_layout.gu_nib ? 1 : 0));
-            }
             const DecodeGraphSnapshot current_snap = current_decode_graph_snapshot();
+            std::vector<uint64_t> key = build_decode_graph_key(
+                n_tok, k, groups_, dst_.size(), compact_bytes, reduce, lay.native,
+                reduce && remote_opt_ ? remote_opt_->tokens_ : 0,
+                fused_quant, fused_native_candidate, fused_native_reduce, current_snap,
+                lay.native ? &native_layout : nullptr);
             auto found = decode_graphs_.find(key);
             if (found != decode_graphs_.end() && found->second.snapshot != current_snap) {
                 if (found->second.exec != nullptr) (void) cudaGraphExecDestroy(found->second.exec);

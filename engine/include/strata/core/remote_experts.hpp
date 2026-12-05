@@ -5,6 +5,8 @@
 #include "strata/core/private_decode_policy.hpp"
 #include "strata/seabraid/channel.hpp"
 #include "strata/core/remote_prefill.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,6 +40,30 @@ struct SeabraidFileFacts {
     int32_t io = 0, count = 0;
     uint64_t table_id = 0, direct_bytes = 0, buffered_bytes = 0, reads = 0;
 };
+
+struct FusedNativeReduceSpec {
+    bool remote_fused = false;
+    bool reduce = false;
+    bool native = false;
+    bool zero_copy = false;
+    int64_t n_tok = 0;
+    size_t groups = 0;
+    int d_type = -1;
+    bool is_hip = false;
+    bool is_metal = false;
+};
+
+inline constexpr bool fused_native_reduce_type_ok(int d_type) noexcept {
+    return d_type == 7 || d_type == 8;
+}
+
+inline constexpr bool fused_native_reduce_eligible(const FusedNativeReduceSpec& s) noexcept {
+    return !s.is_hip && !s.is_metal &&
+           s.remote_fused && s.reduce && s.native && !s.zero_copy &&
+           s.n_tok > 0 && s.n_tok <= strata::kernels::kWindowMaxT &&
+           s.groups > 0 && s.groups <= 16 &&
+           fused_native_reduce_type_ok(s.d_type);
+}
 
 /// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all
 /// dense weights and state; results return through the existing pinned CPU rows.
@@ -313,6 +339,11 @@ private:
         bool operator!=(const DecodeGraphSnapshot& o) const noexcept { return !(*this == o); }
     };
     DecodeGraphSnapshot current_decode_graph_snapshot() const noexcept;
+    std::vector<uint64_t> build_decode_graph_key(
+        int64_t n_tok, int64_t k, int32_t groups, size_t dst_count, uint64_t compact_bytes,
+        bool reduce, bool native, int opt_tokens, bool fused_quant, bool fused_native_candidate,
+        bool fused_native_reduce, const DecodeGraphSnapshot& snap,
+        const strata::kernels::NativeExpertLayout* native_layout) const;
     size_t invalidate_stale_decode_graphs(const DecodeGraphSnapshot& current) noexcept;
     void clear_decode_graphs() noexcept;
     bool seabraid_helper_finish(float* out, std::string& err);
