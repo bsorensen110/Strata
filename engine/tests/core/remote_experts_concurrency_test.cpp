@@ -65,6 +65,26 @@ public:
         return re.bl_->header()->req_seq.load(std::memory_order_acquire);
     }
     static bool prompt_dead(const RemoteExperts& re) { return re.pf_dead_.load(std::memory_order_acquire); }
+    static bool graph_retier_survival() {
+        RemoteExperts re;
+        const auto snap0 = re.current_decode_graph_snapshot();
+        const std::vector<uint64_t> k_keep{1u, 16u, 10u};
+        const std::vector<uint64_t> k_stale{2u, 16u, 10u};
+        auto stale_snap = snap0;
+        stale_snap.cache_bytes += 4096;
+        re.decode_graph_lru_.push_front(k_keep);
+        re.decode_graphs_.emplace(k_keep, RemoteExperts::DecodeGraphEntry{nullptr, re.decode_graph_lru_.begin(), snap0});
+        re.seen_counts_.emplace(k_keep, RemoteExperts::SeenGraphEntry{2, snap0});
+        re.decode_graph_lru_.push_front(k_stale);
+        re.decode_graphs_.emplace(k_stale, RemoteExperts::DecodeGraphEntry{nullptr, re.decode_graph_lru_.begin(), stale_snap});
+        re.seen_counts_.emplace(k_stale, RemoteExperts::SeenGraphEntry{2, stale_snap});
+        if (re.invalidate_stale_decode_graphs(re.current_decode_graph_snapshot()) != 1) return false;
+        if (re.decode_graphs_.count(k_keep) != 1 || re.decode_graphs_.count(k_stale) != 0) return false;
+        if (re.invalidate_stale_decode_graphs(re.current_decode_graph_snapshot()) != 0) return false;
+        if (re.decode_graphs_.count(k_keep) != 1 || re.seen_counts_.count(k_keep) != 1) return false;
+        re.clear_decode_graphs();
+        return re.decode_graphs_.empty() && re.decode_graph_lru_.empty() && re.seen_counts_.empty();
+    }
 };
 
 }  // namespace strata::core
@@ -232,6 +252,10 @@ int main() {
 
     if (!failure_case(false, false) || !failure_case(false, true) || !failure_case(true, false)) {
         std::fprintf(stderr, "D4 failures did not propagate to decode state\n");
+        return 1;
+    }
+    if (!strata::core::RemoteExpertsConcurrencyTestAccess::graph_retier_survival()) {
+        std::fprintf(stderr, "decode CUDA graph survive/wipe predicate failed\n");
         return 1;
     }
     return 0;

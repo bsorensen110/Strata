@@ -269,6 +269,51 @@ private:
                     int64_t k, const int32_t* kind, const int32_t* primary_res,
                     std::string& err, const float* router_weights, const uint8_t* helper_skip);
     bool finish_impl(float* out, std::string& err);
+    struct DecodeGraphSnapshot {
+        const void* stream = nullptr;
+        const void* cache_base = nullptr;
+        int64_t cache_bytes = 0;
+        const void* h_x = nullptr;
+        const void* h_q8 = nullptr;
+        const void* h_scales = nullptr;
+        const void* h_meta = nullptr;
+        const void* h_out = nullptr;
+        const void* d_x = nullptr;
+        const void* z_x = nullptr;
+        const void* z_out = nullptr;
+        const void* d_out = nullptr;
+        const void* d_meta = nullptr;
+        const void* d_ptr = nullptr;
+        const void* d_start = nullptr;
+        const void* d_count = nullptr;
+        const void* d_dst = nullptr;
+        const void* d_tok = nullptr;
+        const void* d_q8 = nullptr;
+        const void* d_scales = nullptr;
+        const void* d_xr = nullptr;
+        const void* d_scratch = nullptr;
+        const void* d_sx = nullptr;
+        const void* d_sh = nullptr;
+        const void* remote_opt = nullptr;
+        const void* opt_peer_sum = nullptr;
+        size_t meta_bytes = 0;
+        bool zero_copy = false;
+        bool remote_fused = false;
+
+        bool operator==(const DecodeGraphSnapshot& o) const noexcept {
+            return stream == o.stream && cache_base == o.cache_base && cache_bytes == o.cache_bytes &&
+                   h_x == o.h_x && h_q8 == o.h_q8 && h_scales == o.h_scales && h_meta == o.h_meta &&
+                   h_out == o.h_out && d_x == o.d_x && z_x == o.z_x && z_out == o.z_out && d_out == o.d_out &&
+                   d_meta == o.d_meta && d_ptr == o.d_ptr && d_start == o.d_start && d_count == o.d_count &&
+                   d_dst == o.d_dst && d_tok == o.d_tok && d_q8 == o.d_q8 && d_scales == o.d_scales &&
+                   d_xr == o.d_xr && d_scratch == o.d_scratch && d_sx == o.d_sx && d_sh == o.d_sh &&
+                   remote_opt == o.remote_opt && opt_peer_sum == o.opt_peer_sum &&
+                   meta_bytes == o.meta_bytes && zero_copy == o.zero_copy && remote_fused == o.remote_fused;
+        }
+        bool operator!=(const DecodeGraphSnapshot& o) const noexcept { return !(*this == o); }
+    };
+    DecodeGraphSnapshot current_decode_graph_snapshot() const noexcept;
+    size_t invalidate_stale_decode_graphs(const DecodeGraphSnapshot& current) noexcept;
     void clear_decode_graphs() noexcept;
     bool seabraid_helper_finish(float* out, std::string& err);
     void seabraid_copy_reply();
@@ -368,10 +413,15 @@ private:
     struct DecodeGraphEntry {
         cudaGraphExec_t exec = nullptr;
         std::list<std::vector<uint64_t>>::iterator lru;
+        DecodeGraphSnapshot snapshot;
+    };
+    struct SeenGraphEntry {
+        uint32_t count = 0;
+        DecodeGraphSnapshot snapshot;
     };
     std::unordered_map<std::vector<uint64_t>, DecodeGraphEntry, DecodeGraphKeyHash> decode_graphs_;
     std::list<std::vector<uint64_t>> decode_graph_lru_;
-    std::unordered_map<std::vector<uint64_t>, uint32_t, DecodeGraphKeyHash> seen_counts_;
+    std::unordered_map<std::vector<uint64_t>, SeenGraphEntry, DecodeGraphKeyHash> seen_counts_;
     uint64_t decode_graph_hits_ = 0, decode_graph_misses_ = 0, decode_graph_fallbacks_ = 0;
     uint64_t remote_profile_every_ = 2000;
     mutable std::mutex remote_profile_mu_;

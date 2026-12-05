@@ -202,6 +202,63 @@ size_t RemoteExperts::DecodeGraphKeyHash::operator()(const std::vector<uint64_t>
     return hash;
 }
 
+RemoteExperts::DecodeGraphSnapshot RemoteExperts::current_decode_graph_snapshot() const noexcept {
+    DecodeGraphSnapshot snap;
+    snap.stream = reinterpret_cast<const void*>(stream_);
+    snap.cache_base = (cache_.valid() && cache_.slots() > 0) ? cache_.device_slot(0) : nullptr;
+    snap.cache_bytes = cache_.valid() ? cache_.bytes() : 0;
+    snap.h_x = h_x_;
+    snap.h_q8 = h_q8_;
+    snap.h_scales = h_scales_;
+    snap.h_meta = h_meta_;
+    snap.h_out = h_out_;
+    snap.d_x = d_x_;
+    snap.z_x = z_x_;
+    snap.z_out = z_out_;
+    snap.d_out = d_out_;
+    snap.d_meta = d_meta_;
+    snap.d_ptr = d_ptr_;
+    snap.d_start = d_start_;
+    snap.d_count = d_count_;
+    snap.d_dst = d_dst_;
+    snap.d_tok = d_tok_;
+    snap.d_q8 = d_q8_;
+    snap.d_scales = d_scales_;
+    snap.d_xr = d_xr_;
+    snap.d_scratch = d_scratch_;
+    snap.d_sx = d_sx_;
+    snap.d_sh = d_sh_;
+    snap.remote_opt = remote_opt_;
+    if (remote_opt_ != nullptr) {
+        const auto peer = std::find_if(remote_opt_->peers_.begin(), remote_opt_->peers_.end(),
+                                       [&](const RemoteExpertOpt::Peer& p) { return p.remote == this; });
+        if (peer != remote_opt_->peers_.end()) snap.opt_peer_sum = peer->sum;
+    }
+    snap.meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
+    snap.zero_copy = zero_copy_;
+    snap.remote_fused = remote_fused_;
+    return snap;
+}
+
+size_t RemoteExperts::invalidate_stale_decode_graphs(const DecodeGraphSnapshot& current) noexcept {
+    size_t invalidated = 0;
+    for (auto it = decode_graphs_.begin(); it != decode_graphs_.end(); ) {
+        if (it->second.snapshot != current) {
+            if (it->second.exec != nullptr) (void) cudaGraphExecDestroy(it->second.exec);
+            decode_graph_lru_.erase(it->second.lru);
+            it = decode_graphs_.erase(it);
+            ++invalidated;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = seen_counts_.begin(); it != seen_counts_.end(); ) {
+        if (it->second.snapshot != current) it = seen_counts_.erase(it);
+        else ++it;
+    }
+    return invalidated;
+}
+
 void RemoteExperts::clear_decode_graphs() noexcept {
     for (auto& entry : decode_graphs_)
         if (entry.second.exec != nullptr) (void) cudaGraphExecDestroy(entry.second.exec);
@@ -898,7 +955,14 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                 key.push_back((uint64_t) native_layout.had_block);
                 key.push_back((uint64_t) (native_layout.gu_nib ? 1 : 0));
             }
+            const DecodeGraphSnapshot current_snap = current_decode_graph_snapshot();
             auto found = decode_graphs_.find(key);
+            if (found != decode_graphs_.end() && found->second.snapshot != current_snap) {
+                if (found->second.exec != nullptr) (void) cudaGraphExecDestroy(found->second.exec);
+                decode_graph_lru_.erase(found->second.lru);
+                decode_graphs_.erase(found);
+                found = decode_graphs_.end();
+            }
             if (found != decode_graphs_.end()) {
                 const cudaError_t launch = cudaGraphLaunch(found->second.exec, s);
                 if (launch == cudaSuccess) {
@@ -918,10 +982,12 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                 bool should_capture = false;
                 if (seen == seen_counts_.end()) {
                     if (seen_counts_.size() == kDecodeGraphCacheMax) seen_counts_.erase(seen_counts_.begin());
-                    seen_counts_.emplace(key, 1);
+                    seen_counts_.emplace(key, SeenGraphEntry{1, current_snap});
+                } else if (seen->second.snapshot != current_snap) {
+                    seen->second = SeenGraphEntry{1, current_snap};
                 } else {
-                    if (seen->second < 2) ++seen->second;
-                    should_capture = seen->second >= 2;
+                    if (seen->second.count < 2) ++seen->second.count;
+                    should_capture = seen->second.count >= 2;
                 }
                 if (should_capture) {
                     cudaGraph_t graph = nullptr;
@@ -947,7 +1013,8 @@ bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids
                                         decode_graph_lru_.erase(victim);
                                     }
                                     decode_graph_lru_.push_front(key);
-                                    decode_graphs_.emplace(std::move(key), DecodeGraphEntry{exec, decode_graph_lru_.begin()});
+                                    decode_graphs_.emplace(std::move(key),
+                                                           DecodeGraphEntry{exec, decode_graph_lru_.begin(), current_snap});
                                     submitted = true;
                                 } else {
                                     (void) cudaGraphExecDestroy(exec);
@@ -1072,7 +1139,8 @@ bool RemoteExperts::tier_apply(const seabraid::TierWireOp& op, ExpertSource& sou
     const auto& lay = strata::kernels::cpu::expert_layout();
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
-    clear_decode_graphs();
+    // Tier ops only change slot contents and host residency; preserve graphs whose baked buffers/sizes match.
+    (void) invalidate_stale_decode_graphs(current_decode_graph_snapshot());
 
     int32_t slot = kNotResident;
     if (op.kind == seabraid::kTierLoad) {
@@ -1164,7 +1232,8 @@ bool RemoteExperts::tier_sync(std::string& err) {
         return false;
     };
     if (!scope.ok) { err = scope.error(device_); return fail(); }
-    clear_decode_graphs();
+    // Preserve decode graphs across content-only tier rounds; wipe only entries whose baked buffers changed.
+    (void) invalidate_stale_decode_graphs(current_decode_graph_snapshot());
     // Always drain, even with nothing queued: a LOAD leaves a fill in flight with no deferred replace, and
     // acking before it lands lets the main engine route to an expert whose bytes have not arrived.
     if (!check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize", err, device_)) return fail();
