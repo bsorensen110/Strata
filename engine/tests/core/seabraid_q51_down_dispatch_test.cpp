@@ -4,11 +4,13 @@
 #include "strata/quant/strata-quant-common.h"
 #include "strata/kernels/iq_kernels.hpp"
 
-#include <cassert>
 #include <cstdio>
 
 namespace {
 namespace k = strata::kernels;
+
+int g_fail = 0;
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); ++g_fail; } } while (0)
 
 void check_q51_constants() {
     static_assert(QK5_1 == 32, "Q5_1 block must be 32 elements");
@@ -38,41 +40,41 @@ void check_q51_constants() {
 void check_dispatch_predicates() {
     // 1. CUDA Ada default (STRATA_EXP_MODE=8 -> em0d=8), Q5_1 (d_type=7), n_ff=640, non-fused -> Lds.
     k::NativeDownDispatchSpec cuda_q51{7, 640, 8, false, false, false, true};
-    assert(k::lds_down_type_ok(cuda_q51));
-    assert(k::native_down_lds_route(cuda_q51) == k::NativeDownLdsRoute::Lds);
+    CHECK(k::lds_down_type_ok(cuda_q51));
+    CHECK(k::native_down_lds_route(cuda_q51) == k::NativeDownLdsRoute::Lds);
 
     // 2. CUDA Ada default, Q5_1 at n_ff=512 (Qwen3.6-35B-A3B geometry) -> Lds (R2 hoisted S27<7>).
     k::NativeDownDispatchSpec cuda_q51_512{7, 512, 8, false, false, false, true};
-    assert(k::native_down_lds_route(cuda_q51_512) == k::NativeDownLdsRoute::Lds);
+    CHECK(k::native_down_lds_route(cuda_q51_512) == k::NativeDownLdsRoute::Lds);
 
     // 3. CUDA Q8_0 (d_type=8), n_ff=640, em0d=8 -> Lds.
     k::NativeDownDispatchSpec cuda_q80{8, 640, 8, false, false, false, true};
-    assert(k::native_down_lds_route(cuda_q80) == k::NativeDownLdsRoute::Lds);
+    CHECK(k::native_down_lds_route(cuda_q80) == k::NativeDownLdsRoute::Lds);
 
     // 4. Fused reduce (token_sum != nullptr) bypasses LDS down and routes to launch_down.
     k::NativeDownDispatchSpec cuda_q51_fused{7, 640, 8, true, false, false, true};
-    assert(k::native_down_lds_route(cuda_q51_fused) == k::NativeDownLdsRoute::Fallback);
+    CHECK(k::native_down_lds_route(cuda_q51_fused) == k::NativeDownLdsRoute::Fallback);
 
     // 5. em0d == 0 (no Ada default / verify partial grid) falls back to launch_down.
     k::NativeDownDispatchSpec cuda_q51_em0{7, 640, 0, false, false, false, true};
-    assert(k::native_down_lds_route(cuda_q51_em0) == k::NativeDownLdsRoute::Fallback);
+    CHECK(k::native_down_lds_route(cuda_q51_em0) == k::NativeDownLdsRoute::Fallback);
 
     // 6. Bounds guard: n_ff <= 0 or n_ff > 4096 falls back cleanly.
-    assert(!k::lds_down_type_ok({7, 0, 8, false, false, false, true}));
-    assert(!k::lds_down_type_ok({7, 4128, 8, false, false, false, true}));
+    CHECK(!k::lds_down_type_ok({7, 0, 8, false, false, false, true}));
+    CHECK(!k::lds_down_type_ok({7, 4128, 8, false, false, false, true}));
 
     // 7. HIP / gfx1151 guard: Q5_1 must stay on Fallback so HIP behavior is bit-identical.
     k::NativeDownDispatchSpec hip_q51{7, 640, 8, false, true, false, true};
     k::NativeDownDispatchSpec gfx1151_q51{7, 640, 8, false, true, true, true};
-    assert(!k::lds_down_type_ok(hip_q51));
-    assert(k::native_down_lds_route(hip_q51) == k::NativeDownLdsRoute::Fallback);
-    assert(!k::lds_down_type_ok(gfx1151_q51));
-    assert(k::native_down_lds_route(gfx1151_q51) == k::NativeDownLdsRoute::Fallback);
+    CHECK(!k::lds_down_type_ok(hip_q51));
+    CHECK(k::native_down_lds_route(hip_q51) == k::NativeDownLdsRoute::Fallback);
+    CHECK(!k::lds_down_type_ok(gfx1151_q51));
+    CHECK(k::native_down_lds_route(gfx1151_q51) == k::NativeDownLdsRoute::Fallback);
 
     // 8. Existing IQ4_NL (d_type=20) gfx1151 exclusion remains intact.
-    assert(!k::lds_down_type_ok({20, 640, 8, false, true, true, true}));
-    assert(k::lds_down_type_ok({20, 640, 8, false, true, false, true}));
-    assert(k::lds_down_type_ok({20, 640, 8, false, false, false, true}));
+    CHECK(!k::lds_down_type_ok({20, 640, 8, false, true, true, true}));
+    CHECK(k::lds_down_type_ok({20, 640, 8, false, true, false, true}));
+    CHECK(k::lds_down_type_ok({20, 640, 8, false, false, false, true}));
 }
 
 }  // namespace
@@ -80,6 +82,7 @@ void check_dispatch_predicates() {
 int main() {
     check_q51_constants();
     check_dispatch_predicates();
+    if (g_fail != 0) return 1;
     std::puts("seabraid_q51_down_dispatch_test OK");
     return 0;
 }

@@ -8,6 +8,7 @@
 #undef kLoaded
 #undef serve_plans
 
+#include "strata/core/nv_defaults.hpp"
 #include "strata/seabraid/pf_service.hpp"
 
 #include <atomic>
@@ -110,9 +111,32 @@ void serve_requests_concurrent(Session& s) {
     if (prefill_worker.joinable()) prefill_worker.join();
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+void apply_ada_defaults(int device) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (major == 8 && minor == 9) {
+        uint64_t vram_bytes = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
+            vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+        else
+            (void) cudaGetLastError();
+        (void) strata::core::apply_nv_defaults(major, minor, vram_bytes);
+    }
+}
+#endif
+
 }  // namespace
 
 void serve_plans(Session& s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    apply_ada_defaults(s.args.device);
+#endif
     while (!g_stop) {
         if (!Channel::wait([&] { return g_stop || s.h->state.load(std::memory_order_acquire) == kPlanReady; }, 0) || g_stop)
             break;
