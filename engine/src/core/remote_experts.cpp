@@ -6,6 +6,7 @@
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/route_hist.hpp"
+#include "strata/program/seabraid_hot_seed.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -569,12 +570,13 @@ void RemoteExperts::close() {
 bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                          const std::vector<std::pair<int32_t, int32_t>>& ranked,
                          const ExpertCache& primary, ExpertSource& source,
-                         std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+                         std::vector<uint8_t>& claimed, std::string& err, bool auto_size,
+                         int hot_seed_k, size_t profiled) {
     close();
     if (device >= seabraid::kDeviceBase) {
         device_ = device;
         n_expert_ = experts;
-        return seabraid_open(slots, layers, experts, ranked, primary, claimed, err, auto_size);
+        return seabraid_open(slots, layers, experts, ranked, primary, claimed, err, auto_size, hot_seed_k, profiled);
     }
     int count = 0;
     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
@@ -1281,7 +1283,8 @@ bool RemoteExperts::tier_verify(int layer, int expert, const uint8_t* blob, std:
 // ---- seabraid: the tier lives in a helper process (another GPU vendor), reached over shared memory -------------
 bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
                                  const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-                                 std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+                                 std::vector<uint8_t>& claimed, std::string& err, bool auto_size,
+                                 int hot_seed_k, size_t profiled) {
     if (slots <= 0 || ranked.empty() || layers <= 0 || experts <= 0 ||
         claimed.size() != (size_t) layers * (size_t) experts) {
         err = "seabraid: need ranked experts and a positive slot count"; device_ = -1; return false;
@@ -1324,33 +1327,28 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
     if (st != seabraid::kHelperUp && st != seabraid::kLoaded && st != seabraid::kFailed)
         return fail("seabraid: the helper is not ready for a plan (state " + std::to_string(st) + "); restart seabraid-helper");
     if (st != seabraid::kHelperUp) std::fprintf(stderr, "seabraid: the helper still held an earlier engine's plan; replacing it\n");
-    // The same selection as the in-process tier: ranked order, nothing the primary or another tier holds.
+    // Nothing the primary or another tier holds. Hot-seed adds a prefix pass before the usual ranked walk.
     const auto& lay = strata::kernels::cpu::expert_layout();
     const uint64_t free_bytes = (uint64_t) (hd->free_gib * 1073741824.0);
-    uint64_t needed = 0;
-    std::vector<uint8_t> picked(claimed.size(), 0);
     int32_t* plan = ch->plan();
-    int64_t count = 0;
-    for (const auto& pair : ranked) {
-        if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
-        const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
-        if (primary.slot_of(pair.first, pair.second) >= 0 || claimed[index] || picked[index]) continue;
-        const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
-        if (auto_size && needed + bytes + (512ull << 20) > free_bytes) break;
-        plan[2 * count] = pair.first;
-        plan[2 * count + 1] = pair.second;
-        ++count;
-        needed += bytes;
-        picked[index] = 1;
-        if (count >= slots) break;
-    }
+    const auto fill = strata::program::hot_seed_helper_plan(
+        ranked, layers, experts, claimed, slots, auto_size, free_bytes, hot_seed_k, profiled,
+        [&](const auto& pair) { return primary.slot_of(pair.first, pair.second) >= 0; },
+        [&](int32_t layer) { return lay.native ? (lay.blob_bytes(layer) + 255) / 256 * 256 : lay.max_blob; },
+        [&](int64_t at, const auto& pair) {
+            plan[2 * at] = pair.first;
+            plan[2 * at + 1] = pair.second;
+        });
+    const int64_t count = fill.count;
     if (count == 0) return fail("seabraid: no unclaimed expert fits the helper");
     hd->plan_count = count;
     hd->plan_slots = count;
     hd->plan_auto = auto_size ? 1 : 0;
     hd->state.store(seabraid::kPlanReady, std::memory_order_release);
     std::fprintf(stderr, "seabraid: sent a plan of %lld experts (%.2f GiB) to %s; waiting for it to load\n",
-                 (long long) count, (double) needed / 1073741824.0, seabraid::bounded_text(hd->helper_name, sizeof hd->helper_name).c_str());
+                 (long long) count, (double) fill.bytes / 1073741824.0, seabraid::bounded_text(hd->helper_name, sizeof hd->helper_name).c_str());
+    if (hot_seed_k > 0)
+        std::fprintf(stderr, "seabraid: hot-seed: helper plan leads with %lld seeded experts\n", (long long) fill.seeded);
     if (!bl_wait([&] { const uint32_t s2 = hd->state.load(std::memory_order_acquire);
                        return s2 == seabraid::kLoaded || s2 == seabraid::kFailed; }, 1800)) {
         // The helper died while it loaded (the watch fired) or never finished: a dead helper is a closed card (D7); only

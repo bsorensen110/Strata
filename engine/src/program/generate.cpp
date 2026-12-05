@@ -152,6 +152,7 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/program/seabraid_hot_seed.hpp"
 #include "strata/program/seabraid_hot_share.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -4674,6 +4675,30 @@ int main(int argc, char** argv) {
         }
         }
     }
+    int hot_seed_k = 0;
+    {
+        std::string why;
+        if (!strata::program::hot_seed_parse(std::getenv("SEABRAID_STRATA_HOT_SEED"), hot_seed_k, why)) {
+            std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+            return 2;
+        }
+    }
+    if (hot_seed_k > 0) {
+        const char* shm = std::getenv("SEABRAID_STRATA_SHM");
+        const char* why = std::getenv("SEABRAID_STRATA_HOT_SHARE") != nullptr
+                              ? "cannot be combined with SEABRAID_STRATA_HOT_SHARE"
+                          : o.expert_profile.empty() ? "requires a nonempty --expert-profile ranking"
+                          : private_qwen || shm == nullptr || *shm == '\0' || o.expert_cache_remote[0] <= 0
+                              ? "requires a named seabraid helper (SEABRAID_STRATA_SHM and --expert-cache-device1)"
+                          : o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0 ||
+                                !o.layer_split.empty() || !o.split_device.empty()
+                              ? "requires one primary stage and one helper tier"
+                          : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SEED %s\n", why);
+            return 2;
+        }
+    }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     {
         namespace i8 = strata::prefill::iu8;
@@ -7242,6 +7267,10 @@ int main(int argc, char** argv) {
         if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (hot_seed_k > 0 && profile.empty()) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SEED requires a nonempty --expert-profile ranking\n");
+            return 2;
         }
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
@@ -10014,6 +10043,10 @@ int main(int argc, char** argv) {
     }();
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    // Shared native slots must still be sized in the same order in which they are filled.
+    std::vector<strata::program::HotSeedPair> seed_remaining;
+    const auto& primary_profile = strata::program::hot_seed_primary_order(profile, (size_t) g.n_layers,
+                                                                         hot_seed_k, seed_remaining);
     // SEABRAID_STRATA_HOT_SHARE interleaves the hottest ranks between the primary and helper.
     std::vector<std::pair<int32_t, int32_t>> hot_order;
     int64_t hot_primary = -1, hot_helper = -1;
@@ -10220,7 +10253,7 @@ int main(int argc, char** argv) {
             hot_share_plan([&](int32_t l) -> uint64_t {
                 return (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
             }, cap, INT64_MAX);
-        for (const auto& pr : hot_asked ? hot_order : profile) {
+        for (const auto& pr : hot_asked ? hot_order : primary_profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
             if (hot_asked && (int64_t) sized_slots.size() >= hot_primary) break;
@@ -10569,7 +10602,10 @@ int main(int argc, char** argv) {
     nib_st.reserve(stages.size());
     // SEABRAID_STRATA_HOT_SHARE: the primary's share of the interleave (its picks first, then the helper's, which it never
     // reaches: its slots were sized to its picks).  Unset: the profile, as before.
-    const std::vector<std::pair<int32_t, int32_t>>& fill_order = hot_order.empty() ? profile : hot_order;
+    const std::vector<std::pair<int32_t, int32_t>>& fill_order = hot_order.empty() ? primary_profile : hot_order;
+    if (hot_seed_k > 0)
+        std::fprintf(stderr, "seabraid: hot-seed k=%d (skipping %zu primary ranks for the helper tier)\n",
+                     hot_seed_k, profile.size() - primary_profile.size());
     if (!fill_order.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
@@ -10591,6 +10627,7 @@ int main(int argc, char** argv) {
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
+        size_t verify_i = 0;
         if (nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the converted layers' pairs go through the 4-bit fill instead
             int64_t conv = 0;
             for (int64_t i = 0; i < want; ++i) conv += nib::layer(fill_order[(size_t) i].first).on ? 1 : 0;
@@ -10621,6 +10658,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(fill_order[(size_t) i].first);
+            if (hot_seed_k > 0 && prefilled == 0) verify_i = (size_t) i;
             ++prefilled;
         }
         if (nib_x.active() && !nib_x.finish(err)) {
@@ -10632,10 +10670,11 @@ int main(int argc, char** argv) {
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
         // (STRATA_EXPERT_NIBBLE: a converted slot holds 4-bit codes, not the blob's bytes - the 4-bit check below is its check)
-        if (prefilled > 0 && !nib::layer(fill_order[0].first).on &&
-            !xcache.verify_slot(xcache.slot_of(fill_order[0].first, fill_order[0].second),
-                                srcp->blob_stable(fill_order[0].first, fill_order[0].second), err,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fill_order[0].first))) {
+        const auto& verify_pair = fill_order[verify_i];
+        if (prefilled > 0 && !nib::layer(verify_pair.first).on &&
+            !xcache.verify_slot(xcache.slot_of(verify_pair.first, verify_pair.second),
+                                srcp->blob_stable(verify_pair.first, verify_pair.second), err,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(verify_pair.first))) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -10657,10 +10696,11 @@ int main(int argc, char** argv) {
                          nib_x.seconds, (int) fill_order[c].first, (int) fill_order[c].second);
         }
         mem_mark("the profile fill");
-        std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
-                             "slot 0 verified\n",
+        std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); %s\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
-                     fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+                     fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0,
+                     hot_seed_k == 0 ? "slot 0 verified" :
+                     prefilled > 0 ? "first admitted pair verified" : "no pair admitted to verify");
         if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) {
             // tests: the filled slots' checksum (each slot's blob read back and hashed, then the hashes in slot order)
             std::vector<std::pair<int32_t, int64_t>> sl;   // (slot, blob bytes)
@@ -11018,7 +11058,7 @@ int main(int argc, char** argv) {
                       by_device[(size_t) r], xcache, claimed, err)
                 : remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                       g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
-                      o.expert_cache_remote_auto[(size_t) r]);
+                      o.expert_cache_remote_auto[(size_t) r], r == 0 ? hot_seed_k : 0, profile.size());
             if (!opened) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;

@@ -80,7 +80,8 @@ public:
     bool open(int device, int slots, int64_t layers, int64_t experts,
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,
-              std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
+              std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false,
+              int hot_seed_k = 0, size_t profiled = 0);
     bool open_seabraid(const char* helper, const std::string& pack, const std::string& native,
                        int slots, int64_t layers, int64_t experts,
                        const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
@@ -286,7 +287,7 @@ private:
     // seabraid (device >= seabraid::kDeviceBase): the helper process's channel, what it holds, and a pending request
     bool seabraid_open(int slots, int64_t layers, int64_t experts,
                       const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-                      std::vector<uint8_t>& claimed, std::string& err, bool auto_size);
+                      std::vector<uint8_t>& claimed, std::string& err, bool auto_size, int hot_seed_k, size_t profiled);
     /// D7: open() for a channel whose helper is already gone: a closed card (code 6) with the channel mapped, nothing published.
     bool seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, int64_t layers, int64_t experts, const std::string& why);
     bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
