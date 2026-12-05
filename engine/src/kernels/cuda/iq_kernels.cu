@@ -6770,6 +6770,15 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                             s0[j] += Split<TD>::apply(rw0, xk, iqs);
                             s1[j] += Split<TD>::apply(rw1, xk, iqs);
                         }
+                    } else if constexpr (TD == 7) {
+                        const auto rw0 = S27<7>::load(w0, kbx, iqs);
+                        const auto rw1 = S27<7>::load(w1, kbx, iqs);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                            s0[j] += S27<7>::apply(rw0, xk, iqs);
+                            s1[j] += S27<7>::apply(rw1, xk, iqs);
+                        }
                     } else {
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
@@ -7755,15 +7764,25 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
     int dev_d = 0;
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
-    const bool lds_down_upstream = L.n_ff <= 4096 &&
-                                  (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 ||
-#ifdef STRATA_Q6K_EXPERTS
-                                   L.d_type == 14 ||
+    const NativeDownDispatchSpec down_spec{
+        L.d_type,
+        L.n_ff,
+        em0d,
+        token_sum != nullptr,
+#if defined(__HIPCC__)
+        true,
+#else
+        false,
 #endif
-                                   L.d_type == 18 || L.d_type == 21 || L.d_type == 23);
-    const bool lds_down_fork = L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d));
-    const bool lds_down_ok = lds_down_upstream || lds_down_fork;
-    if (token_sum == nullptr && (em0d == 7 || em0d == 8) && lds_down_ok) {
+        gfx1151_exp8(dev_d),
+#ifdef STRATA_Q6K_EXPERTS
+        true,
+#else
+        false,
+#endif
+    };
+    const bool lds_down_ok = lds_down_type_ok(down_spec);
+    if (native_down_lds_route(down_spec) == NativeDownLdsRoute::Lds && lds_down_ok) {
         const size_t sh4 = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (moe_lds_nt8_on() && (L.d_type == 20 || L.d_type == 42) && L.n_ff > 0 && L.n_ff % 32 == 0 && sh8 <= 44032) {
@@ -7774,6 +7793,9 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
         } else {
             const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
             switch (L.d_type) {
+#if !defined(__HIPCC__)
+            case 7:  native_down_lds_kernel<7><<<gl, 256, sh4, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#endif
             case 8:  native_down_lds_kernel<8><<<gl, 256, sh4, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 12: native_down_lds_kernel<12><<<gl, 256, sh4, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 13: native_down_lds_kernel<13><<<gl, 256, sh4, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
