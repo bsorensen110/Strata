@@ -152,6 +152,7 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/core/seabraid_hot_mirror.hpp"
 #include "strata/program/seabraid_hot_share.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -259,6 +260,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <optional>
 #include <new>
 #include <charconv>
+#include <string_view>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -1839,6 +1841,8 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
+    if (t->d.failed && t->d.plan && t->d.plan->mirror_dispatch)
+        t->d.plan->mirror_pool_error = t->d.fail ? t->d.fail : "hot mirror: batch expert dispatch failed";
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
@@ -3944,6 +3948,79 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+    namespace hot_mirror = strata::core::seabraid_hot_mirror;
+    const char* mirror_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR");
+    const std::string_view mirror_mode = mirror_env ? mirror_env : "off";
+    const bool mirror_dispatch = mirror_mode == "dispatch";
+    const bool mirror_static = mirror_mode == "static" || mirror_dispatch;
+    hot_mirror::PlacementCaps mirror_caps;
+    hot_mirror::Dispatch mirror_config;
+    auto mirror_read = [](std::string_view text, auto& value) {
+        if (text.empty()) return false;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value);
+        return result.ec == std::errc() && result.ptr == end;
+    };
+    if (mirror_static) {
+        const char* cap_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR_CAP");
+        const std::string_view cap = cap_env ? cap_env : "";
+        const size_t sep = cap.find(':');
+        uint64_t mib = 0;
+        if (sep != std::string_view::npos && mirror_read(cap.substr(0, sep), mirror_caps.slots) &&
+            mirror_read(cap.substr(sep + 1), mib) && mib <= hot_mirror::kMaxMiB)
+            mirror_caps.bytes = mib * hot_mirror::kMiB;
+        if (!mirror_caps.valid()) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR_CAP needs slots:MiB (1..%zu:1..%llu)\n",
+                         hot_mirror::kMaxSlots, (unsigned long long) hot_mirror::kMaxMiB);
+            return 2;
+        }
+    } else if (!mirror_mode.empty() && mirror_mode != "off") {
+        std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR needs off, static or dispatch\n");
+        return 2;
+    }
+    const char* mirror_diag = std::getenv("SEABRAID_STRATA_HOT_MIRROR_DIAGNOSTIC");
+    const char* mirror_fault_layer = std::getenv("SEABRAID_STRATA_HOT_MIRROR_FAULT_LAYER");
+    const char* mirror_fault_ordinal = std::getenv("SEABRAID_STRATA_HOT_MIRROR_FAULT_ORDINAL");
+    const char* mirror_output = std::getenv("SEABRAID_STRATA_HOT_MIRROR_OUTPUT");
+    if (mirror_diag) {
+        if (mirror_dispatch && std::strcmp(mirror_diag, "dry") == 0) mirror_config.mode = hot_mirror::Mode::Dry;
+        else if (mirror_dispatch && std::strcmp(mirror_diag, "reject") == 0) mirror_config.mode = hot_mirror::Mode::Reject;
+        else if (mirror_dispatch && std::strcmp(mirror_diag, "reference") == 0) mirror_config.mode = hot_mirror::Mode::Reference;
+        else {
+            std::fprintf(stderr, "strata generate: hot mirror diagnostic needs dispatch and dry, reject or reference\n");
+            return 2;
+        }
+    }
+    if ((mirror_config.fault_mode() && (!mirror_output || !*mirror_output)) ||
+        (!mirror_config.fault_mode() && (mirror_output || mirror_fault_layer || mirror_fault_ordinal)) ||
+        (mirror_fault_layer && (!mirror_read(mirror_fault_layer, mirror_config.fault_layer) || mirror_config.fault_layer < 0)) ||
+        (mirror_fault_ordinal && (!mirror_read(mirror_fault_ordinal, mirror_config.fault_ordinal) || mirror_config.fault_ordinal == 0))) {
+        std::fprintf(stderr, "strata generate: hot mirror reject/reference need OUTPUT and allow FAULT_LAYER >= 0, FAULT_ORDINAL >= 1\n");
+        return 2;
+    }
+    if (mirror_output) mirror_config.output = mirror_output;
+    if (mirror_dispatch) {
+        const char* cost_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR_COST_US");
+        std::string_view costs = cost_env ? cost_env : "";
+        auto& b = mirror_config.budget;
+        bool valid = true;
+        for (double* v : {&b.primary_pick_us, &b.primary_group_us, &b.helper_pick_us, &b.helper_group_us,
+                          &b.handoff_us, &b.local_us, &b.margin_us}) {
+            const size_t sep = costs.find(':');
+            if (sep == std::string_view::npos || !mirror_read(costs.substr(0, sep), *v) ||
+                !std::isfinite(*v) || *v > 1e6 || (*v <= 0 && !(v == &b.local_us && *v == 0))) {
+                valid = false;
+                break;
+            }
+            costs.remove_prefix(sep + 1);
+        }
+        if (!valid || !mirror_read(costs, b.max_groups) || b.max_groups != 1) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR_COST_US needs measured "
+                         "primary_pick:primary_chunk:helper_pick:helper_group:handoff:local:margin:1 "
+                         "(positive finite us up to 1e6; local may be zero)\n");
+            return 2;
+        }
+    }
     const char* const private_qwen_helper = std::getenv("SEABRAID_QWEN_HELPER");
     const bool private_qwen = private_qwen_helper != nullptr && private_qwen_helper[0] != '\0';
     bool private_file_moves_flag = false;
@@ -5720,6 +5797,54 @@ int main(int argc, char** argv) {
     if (o.remote_expert_opt && !o.serve) {
         std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
         return 2;
+    }
+    if (mirror_static) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        const char* channel = std::getenv("SEABRAID_STRATA_SHM");
+        const char* hot_share = std::getenv("SEABRAID_STRATA_HOT_SHARE");
+        const char* kv_grow = std::getenv("STRATA_KV_GROW");
+        auto env_on = [](const char* name) { const char* v = std::getenv(name); return v && std::atoi(v) != 0; };
+        const char* why =
+            !o.serve || !o.remote_expert_opt ? "requires --serve --remote-expert-opt"
+            : private_qwen || !channel || !*channel || std::strchr(channel, ',') ||
+              remote_dev[0] != seabraid::kDeviceBase || o.expert_cache_remote[0] <= 0 ||
+              o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0
+                ? "requires exactly one named helper on SEABRAID_STRATA_SHM with --expert-cache-device1"
+            : multi_gpu || !o.layer_split.empty() || !o.split_device.empty() || o.peer_device >= 0
+                ? "not with a layer split or peer GPU"
+            : !o.adapt_every_given || o.adapt_every != 0 || !o.adapt_swaps_given || o.adapt_swaps != 0 || adapt_fetch() != 0
+                ? "requires --adapt-every 0 --adapt-swaps 0 and STRATA_ADAPT_FETCH=0"
+            : !o.no_prefill_borrow ? "requires --no-prefill-borrow"
+            : o.vram_elastic || o.kv_grow || (kv_grow && *kv_grow && *kv_grow != '0') || env_on("STRATA_FS_SLOTS")
+                ? "not with --vram-elastic, elastic KV or STRATA_FS_SLOTS"
+            : (hot_share && *hot_share) || !o.expert_profile_save.empty() ? "requires an unmodified, frozen expert profile"
+            : env_on("STRATA_PREFILL_REMOTE_COMPUTE") ? "requires D4 off (STRATA_PREFILL_REMOTE_COMPUTE=0 in every comparison arm)"
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+            : o.retier.mode != seabraid::RetierMode::kOff || o.retier.promote != seabraid::RetierPromote::kOff
+                ? "not with --retier or --retier-promote"
+#endif
+            : nullptr;
+#else
+        const char* why = "requires a Linux HIP lead";
+#endif
+        if (why) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR=%s: %s\n", mirror_env, why);
+            return 2;
+        }
+    }
+    if (mirror_dispatch) {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_HYBRID)
+        if (g_deterministic || o.batch != 2 || o.batch_groups > 1 || o.pipeline_windows > 0 ||
+            o.draft != "dflash2" || o.draft_auto || o.draft_fallback == "mtp" || o.spec < 2 || o.mtp_max_t == 1 ||
+            o.pcie_mode == "direct") {
+            std::fprintf(stderr, "strata generate: hot mirror dispatch needs --batch 2 --batch-groups 1, "
+                         "--draft dflash2 --draft-fallback none --spec >=2, and no deterministic, pipelined or direct PCIe path\n");
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "strata generate: hot mirror dispatch needs a native Linux HIP build with DFlash2\n");
+        return 2;
+#endif
     }
     if (private_qwen) {
         strata::core::private_decode::Startup gate;
@@ -10941,6 +11066,39 @@ int main(int argc, char** argv) {
     if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
     if (o.expert_cache_remote[0] > 0) {
+        if (mirror_static && (!native_pack || K != 10 || nib::any_on() || xcache.segmented() || !stages.empty() ||
+                              pf_borrow || srcp == nullptr)) {
+            std::fprintf(stderr, "strata generate: hot mirror needs a raw native top-10 cache with no borrowed or elastic slots\n");
+            return 2;
+        }
+        if (mirror_dispatch) {
+            const char* dec = std::getenv("STRATA_DEC_BATCH");
+            const char* wmma = std::getenv("STRATA_VERIFY_WMMA_MOE");
+            const char* expdec = std::getenv("STRATA_EXPDEC");
+            const char* draft_max = std::getenv("STRATA_BATCH_DF2_MAXX");
+            const char* extra_max = std::getenv("STRATA_BATCH_DF2_BUDGET_MAX_EXTRA");
+            const char* dprob_budget = std::getenv("STRATA_BATCH_DF2_DPROB_BUDGET");
+            auto enabled = [](const char* name) { const char* v = std::getenv(name); return v && std::atoi(v) != 0; };
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const char* why = !batch_df2 || !use_df2 || o.batch != 2 || o.batch_groups != 1 || batch_max_t() <= 2
+                ? "the two-slot DFlash2 path did not start"
+                : (draft_max && *draft_max && std::atoi(draft_max) <= 0) ||
+                  ((!dprob_budget || dprob_budget[0] != '0') && extra_max && *extra_max && std::atoi(extra_max) <= 0)
+                    ? "DFlash2 slot settings leave no draft rows"
+                : dec && std::atoi(dec) == 0 ? "needs STRATA_DEC_BATCH=1"
+                : enabled("STRATA_VERIFY_DEVICE_PLAN") || enabled("STRATA_VERIFY_DEVICE_HITS") || enabled("STRATA_CPU_REDUCE_MISS")
+                    ? "needs host planning and per-pick local rows (disable device plan/hits and CPU miss reduction)"
+                : !expdec || std::strcmp(expdec, "0") != 0
+                    ? "requires STRATA_EXPDEC=0 (also pin in comparison arms; its kernel tiling depends on group capacity)"
+                : enabled("STRATA_HIP_MOE_IU8") || enabled("STRATA_HIP_GROUPED_WMMA_I8") ||
+                  (wmma && (!*wmma || std::atoi(wmma) != 0))
+                    ? "not with IU8, grouped WMMA or verify WMMA"
+                : std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) { return f.had_gu || f.had_d || f.tail_off; })
+                    ? "not with folded or scaled routed experts"
+                : mirror_config.fault_layer >= g.n_layers ? "fault layer is outside the model"
+                : nullptr;
+            if (why) { std::fprintf(stderr, "strata generate: hot mirror dispatch: %s\n", why); return 2; }
+        }
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
             std::fprintf(stderr, "strata generate: remote experts need --expert-profile, "
                                  "a CUDA0 expert cache and the expert pool\n");
@@ -11012,7 +11170,10 @@ int main(int argc, char** argv) {
                     claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
-            const bool opened = private_qwen && r == 0
+            const bool opened = mirror_static
+                ? remote_experts[(size_t) r].open_seabraid_mirrors(o.expert_cache_remote[(size_t) r], g.n_layers, g.n_expert,
+                      by_device[(size_t) r], profile.size(), xcache, *srcp, claimed, err, o.expert_cache_remote_auto[(size_t) r], mirror_caps)
+                : private_qwen && r == 0
                 ? remote_experts[(size_t) r].open_seabraid(private_qwen_helper, o.pack, o.native_preset,
                       o.expert_cache_remote[(size_t) r], g.n_layers, g.n_expert,
                       by_device[(size_t) r], xcache, claimed, err)
@@ -11026,7 +11187,7 @@ int main(int argc, char** argv) {
             if (private_qwen)
                 std::fprintf(stderr, "strata generate: private Qwen helper: %lld verified expert claims; no local helper GPU allocation\n",
                              (long long) remote_experts[(size_t) r].resident());
-            else
+            else if (!mirror_static)
                 std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
                                      "results return through pinned host rows\n", remote_dev[r],
                              (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
@@ -14594,6 +14755,9 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_experts(drive.d.remote_count > 0);
         ver.set_remote_expert_opt(remote_opt.get());
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (mirror_dispatch) ver.set_hot_mirror_dispatch(&mirror_config);
+#endif
         ver.set_pcie_mode(eff_pcie_mode);
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(batch_df2 ? 128 : 64);   // --batch-mtp / batch_df2: keep all 1- and 2-slot window shapes in LRU cache
@@ -14849,6 +15013,15 @@ int main(int argc, char** argv) {
             }
         }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
+        if (mirror_dispatch) {
+            if (!batch_df2 || !use_df2 || !remote_opt || ver.n_slots() != 2 || ver.max_t() <= 2 || ver.plan_sink() == nullptr) {
+                std::fprintf(stderr, "strata serve: hot mirror dispatch: the two-slot host-planned DFlash2 verifier did not start\n");
+                return 2;
+            }
+            mirror_config.ready = true;
+            std::fprintf(stderr, "seabraid hot mirror: armed mode=%s%s; engagement requires mixed_accepted > 0\n",
+                         mirror_config.mode_name(), mirror_config.mode == hot_mirror::Mode::Dispatch ? "" : " (diagnostic; not for scoring)");
+        }
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         const strata::core::PoolMultiFn invariant_win_pool_fn = n_stages > 1 ? &drive_pool_split_invariant : &drive_pool_multi_invariant;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
@@ -17969,8 +18142,8 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&free_b, &total_b);
             // "Experts in VRAM" is every tier, not one card's.  This used to report `xcache` alone, so a layer split
             // showed CUDA0's cache as if it were the whole GPU's: a 4-GPU 256K run read 3327 experts when the four
-            // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  The tiers are
-            // disjoint by construction (remote_experts.cpp skips any pair a stage already claimed), so they add.
+            // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  Count unique
+            // experts (mirrors already count on the primary), but include both copies in allocated MiB.
             const int64_t slots_primary = (int64_t) xcache.slots();
             const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
             int64_t slots_all = slots_primary, mib_all = mib_primary;
@@ -17980,8 +18153,9 @@ int main(int argc, char** argv) {
             }
             for (int r = 0; r < 3; ++r)
                 if (o.expert_cache_remote[(size_t) r] > 0) {
-                    slots_all += remote_experts[(size_t) r].resident();
-                    mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
+                    const auto& remote = remote_experts[(size_t) r];
+                    slots_all += mirror_static ? remote.resident_without_mirrors() : remote.resident();
+                    mib_all += (int64_t) (remote.gib() * 1024.0);
                 }
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
@@ -19306,7 +19480,12 @@ int main(int argc, char** argv) {
             drive.d.row_is_draft = row_is_draft;
             drive.d.row_rank_in_slot = row_rank_in_slot;
             drive.d.row_route_sig = route_affinity_on ? row_route_sig : nullptr;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            const bool ver_ok = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err,
+                                                  mirror_dispatch && batch_df2 && use_df2 && A == 2 && S > A && !in_prompt_read);
+#else
             const bool ver_ok = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
+#endif
             drive.d.row_is_draft = nullptr;
             drive.d.row_rank_in_slot = nullptr;
             drive.d.row_route_sig = nullptr;
@@ -27309,6 +27488,10 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
         std::_Exit(0);
 #endif
+        if (mirror_config.fault_mode() && !mirror_config.fault_output_written) {
+            std::fprintf(stderr, "strata serve: hot mirror diagnostic ended without capturing the requested fault output\n");
+            return 2;
+        }
         return 0;
     }
 
