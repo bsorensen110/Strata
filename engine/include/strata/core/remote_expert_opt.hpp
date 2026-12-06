@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/kernels/window_limits.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -9,6 +11,21 @@
 namespace strata::core {
 class RemoteExperts;
 class ExpertSource;
+
+namespace seabraid_hot_mirror {
+// One moved expert, at most one pick per token, with a minimum chunk size of four.
+inline constexpr int kReplayRows = strata::kernels::kWindowMaxT;
+inline constexpr int kReplayChunks = (kReplayRows + 3) / 4;
+struct Replay {
+    int32_t chunks, rows, capture, aborted;
+    unsigned long long ptr[kReplayChunks];
+    int32_t start[kReplayChunks + 1], dst[kReplayRows], tok[kReplayRows];
+};
+
+void snapshot_replay(Replay* dst, const Replay* mapped, const uint32_t* final_flag, void* stream);
+void finish_replay(float* parts, const Replay* replay, int rows, int width, void* stream);
+void capture_output(float* mapped, const float* out, const Replay* replay, int64_t size, void* stream);
+}  // namespace seabraid_hot_mirror
 
 /// D4 (prompt reading in the expert process): the chunk-scale form of the reduction this file owns ("sum of w * expert(x)
 /// per token").  out16[t] = fp16(sum over k with row_of[t, k] >= 0 of wt[t, k] * rows[row_of[t, k]], fmaf in k order from
@@ -47,6 +64,11 @@ public:
                    const int32_t* hit_rows, const int32_t* count, void* stream) const;
     void combine(float* dst, float* scratch, int token_begin, int tokens,
                  const uint32_t* skip, uint32_t ring, void* stream) const;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    void copy_rows_abortable(float* dst, const float* src, int token_begin, int tokens, const int32_t* hit_rows,
+                             const int32_t* count, const int32_t* aborted, void* stream) const;
+    void combine_abortable(float* dst, int token_begin, int tokens, const int32_t* aborted, void* stream) const;
+#endif
 
 private:
     friend class RemoteExperts;

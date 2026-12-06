@@ -107,6 +107,7 @@ bool RemoteExperts::holds(int64_t layer, int32_t expert) const {
 
 bool RemoteExperts::holds_locked(int64_t layer, int32_t expert) const {
     if (!physically_holds_locked(layer, expert)) return false;
+    if (bl_ && !bl_mirror_.empty() && bl_mirror_[(size_t) layer * (size_t) n_expert_ + (size_t) expert]) return false;
 #if defined(STRATA_HAVE_SEABRAID)
     return placement_view_ == nullptr || placement_view_->routes_to(layer, expert, placement_rung_);
 #else
@@ -129,7 +130,8 @@ bool RemoteExperts::physically_holds_locked(int64_t layer, int32_t expert) const
     }
     if (bl_) return bl_closed_.load(std::memory_order_relaxed) == 0 && layer >= 0 && expert >= 0 && expert < n_expert_ &&
                     (size_t) layer * (size_t) n_expert_ + (size_t) expert < bl_held_.size() &&
-                    bl_held_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != 0;
+                    bl_held_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != 0 &&
+                    (bl_mirror_.empty() || bl_loss_code() == 0);
     std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
     return cache_.slot_of(layer, expert) >= 0 && !tier_suspect_locked(layer, expert);
 }

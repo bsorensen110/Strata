@@ -319,6 +319,7 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
     pf_open_ = pf_pending_ = false;
     pf_dead_.store(false, std::memory_order_release);
     if (!bl_) { err = "D4: the expert tier is not a seabraid expert process"; return false; }
+    if (!bl_mirror_.empty()) { err = "D4: not supported with a static hot mirror session"; return false; }
     const seabraid::Header* h = bl_->header();
     const auto& limits = bl_->limits();
     // Open-time mismatch fails fast, naming both sides: a region of another width or format would be read as shifted

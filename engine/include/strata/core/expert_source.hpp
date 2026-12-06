@@ -396,6 +396,8 @@ private:
     static constexpr int kVoteN = 16;
 };
 
+namespace seabraid_hot_mirror { struct Dispatch; struct Replay; }
+
 /// Plan v0.3 P6: what the GPU computes in a verify window's layer, written by the pool (mapped host memory) right
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
 /// blob is a VRAM slot or a pinned host blob read over PCIe.
@@ -431,6 +433,10 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    seabraid_hot_mirror::Dispatch* mirror_dispatch = nullptr;
+    seabraid_hot_mirror::Replay* mirror_replay = nullptr;   ///< this batch graph site's payload, released by the final CPU flag
+    int mirror_token_begin = 0;     ///< group's offset in the batch's draft/anchor tags
+    const char* mirror_pool_error = nullptr;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
