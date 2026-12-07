@@ -82,5 +82,67 @@ int main() {
         std::fprintf(stderr, "quiet-boundary policy mismatch\n");
         return 1;
     }
+
+    // Sub-mode startup matrix (STRATA_BATCH_CONCURRENT_BORROW=1):
+    // 1. borrow-on x sub-mode off -> must still refuse with "pass --no-prefill-borrow"
+    s.batch = true;
+    s.remote_compute = true;
+    s.concurrent_read_enabled = true;
+    s.no_prefill_borrow = false;
+    s.concurrent_borrow = false;
+    if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+        err.find("pass --no-prefill-borrow") == std::string::npos) {
+        std::fprintf(stderr, "borrow-on x sub-mode off was not refused with pass --no-prefill-borrow: %s\n",
+                     err.c_str());
+        return 1;
+    }
+    // 2. borrow-on x sub-mode on x concurrent-read on -> must allow
+    s.concurrent_borrow = true;
+    if (!strata::core::batch_concurrent_read::startup_allowed(s, err) || !err.empty()) {
+        std::fprintf(stderr, "borrow-on x sub-mode on x concurrent-read on failed: %s\n", err.c_str());
+        return 1;
+    }
+    // 3. borrow-on x sub-mode on x read disabled -> must refuse
+    s.concurrent_read_enabled = false;
+    if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+        err.find("STRATA_BATCH_CONCURRENT_READ=1") == std::string::npos) {
+        std::fprintf(stderr, "borrow-on x sub-mode on x read-off was not refused: %s\n", err.c_str());
+        return 1;
+    }
+    s.concurrent_read_enabled = true;
+    // 4. borrow-off (--no-prefill-borrow) unchanged under sub-mode off or on
+    s.no_prefill_borrow = true;
+    s.concurrent_borrow = false;
+    if (!strata::core::batch_concurrent_read::startup_allowed(s, err) || !err.empty()) {
+        std::fprintf(stderr, "borrow-off x sub-mode off failed: %s\n", err.c_str());
+        return 1;
+    }
+    s.concurrent_borrow = true;
+    if (!strata::core::batch_concurrent_read::startup_allowed(s, err) || !err.empty()) {
+        std::fprintf(stderr, "borrow-off x sub-mode on failed: %s\n", err.c_str());
+        return 1;
+    }
+    // 5. Non-negotiable rejections still refuse under sub-mode on + borrow-on
+    s.no_prefill_borrow = false;
+    s.mtp_selected = true;
+    if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+        err.find("MTP drafter") == std::string::npos) {
+        std::fprintf(stderr, "mtp_selected under sub-mode was not refused: %s\n", err.c_str());
+        return 1;
+    }
+    s.mtp_selected = false;
+    s.no_peer = false;
+    if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+        err.find("no peer") == std::string::npos) {
+        std::fprintf(stderr, "no_peer under sub-mode was not refused: %s\n", err.c_str());
+        return 1;
+    }
+    s.no_peer = true;
+    s.elastic_kv_off = false;
+    if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+        err.find("elastic KV") == std::string::npos) {
+        std::fprintf(stderr, "elastic_kv_off under sub-mode was not refused: %s\n", err.c_str());
+        return 1;
+    }
     return 0;
 }
