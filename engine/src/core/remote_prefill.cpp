@@ -320,6 +320,15 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
     pf_dead_.store(false, std::memory_order_release);
     if (!bl_) { err = "D4: the expert tier is not a seabraid expert process"; return false; }
     if (!bl_mirror_.empty()) { err = "D4: not supported with a static hot mirror session"; return false; }
+    const char* v = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE");
+    const D4PfMode mode = d4_pf_mode_from_env(v != nullptr ? std::atoi(v) : 0);
+    pf_mode_ = static_cast<int>(mode);
+    if (mode == D4PfMode::NoCompute) {
+        err.clear();
+        std::fprintf(stderr, "strata serve: STRATA_PREFILL_REMOTE_COMPUTE=3: prompt compute on the expert card is OFF; "
+                             "every prompt chunk reads locally and lends, decode on that card is unchanged\n");
+        return true;
+    }
     const seabraid::Header* h = bl_->header();
     const auto& limits = bl_->limits();
     // Open-time mismatch fails fast, naming both sides: a region of another width or format would be read as shifted
@@ -334,8 +343,6 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
               ", card 1 k " + std::to_string((long long) k) + " format " + std::to_string((int) seabraid::kPfFp16) + " (fp16)";
         return false;
     }
-    const char* v = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE");
-    pf_mode_ = v != nullptr && std::atoi(v) == 2 ? 2 : 1;
     pf_lend_Bps_ = env_or("STRATA_D4_LEND_GBPS", kD4LendBps / 1e9) * 1e9;
     pf_wire_Bps_ = env_or("STRATA_D4_WIRE_GBPS", kD4WireBps / 1e9) * 1e9;
     pf_rate_ = env_or("STRATA_D4_PICK_RATE", kD4PickRate);
@@ -344,7 +351,7 @@ bool RemoteExperts::prefill_open(int64_t k, std::string& err) {
     pf_open_ = true;
     std::fprintf(stderr, "D4: prompt reading computes the experts %s holds on that card (%s): region %lld tokens/request "
                          "(%.1f MiB), lend %.2f GB/s, wire %.2f GB/s, %.0f picks/s, %.0f us/layer\n",
-                 seabraid::bounded_text(h->helper_name, sizeof h->helper_name).c_str(), pf_mode_ == 2 ? "every eligible chunk" : "per-chunk byte/time model", (long long) limits.pf_tokens,
+                 seabraid::bounded_text(h->helper_name, sizeof h->helper_name).c_str(), pf_mode_ == static_cast<int>(D4PfMode::Always) ? "every eligible chunk" : "per-chunk byte/time model", (long long) limits.pf_tokens,
                  (double) bl_->prefill_region().bytes / 1048576.0, pf_lend_Bps_ / 1e9, pf_wire_Bps_ / 1e9, pf_rate_, pf_layer_s_ * 1e6);
     return true;
 }
@@ -390,7 +397,9 @@ PrefillChoice RemoteExperts::prefill_choose(int64_t tokens, bool stream_all, int
         c.wire_Bps = 1e30;
     }
     PrefillChoice r = prefill_cost(c);
-    if (pf_mode_ == 2) r.compute = true;
+    if (pf_mode_ == static_cast<int>(D4PfMode::Always)) r.compute = true;
+    // The region check is skipped in NoCompute, so a usable-but-unneeded region must never compute.
+    if (pf_mode_ == static_cast<int>(D4PfMode::NoCompute)) r.compute = false;
     std::fprintf(stderr, "D4 chunk %lld tokens (%s): %s - lend %.2f GB %.3f s vs compute %.0f picks + %.2f GB %.3f s "
                          "(share %.3f, %.0f picks/s; crossover %.0f tokens)\n",
                  (long long) tokens, stream_all ? "streamed" : "staged", r.compute ? "COMPUTE on the expert card" : "lend",

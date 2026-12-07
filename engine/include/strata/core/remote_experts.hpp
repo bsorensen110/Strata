@@ -36,6 +36,25 @@ extern "C" int strata_hybrid_hip_index(int ordinal);
 namespace strata::core {
 class RemoteExpertOpt;
 
+/// D4 (STRATA_PREFILL_REMOTE_COMPUTE) prompt-read modes:
+///   Off (0):       D4 prompt path off entirely.
+///   Model (1):     per-chunk byte/time model decides compute vs lend.
+///   Always (2):    compute every eligible chunk (arms).
+///   NoCompute (3): prompt compute on the expert card is OFF; every prompt chunk reads locally and lends.
+///                  Keeps the helper's DECODE tier and batch/concurrent-read admission intact.  The helper's
+///                  --prefill-tokens host RAM is then unused (reclaiming it means restarting the helper with 0).
+enum class D4PfMode : int { Off = 0, Model = 1, Always = 2, NoCompute = 3 };
+
+inline constexpr D4PfMode d4_pf_mode_from_env(int raw) noexcept {
+    switch (raw) {
+        case 0: return D4PfMode::Off;
+        case 1: return D4PfMode::Model;
+        case 2: return D4PfMode::Always;
+        case 3: return D4PfMode::NoCompute;
+        default: return D4PfMode::Model;
+    }
+}
+
 struct SeabraidFileFacts {
     int32_t io = 0, count = 0;
     uint64_t table_id = 0, direct_bytes = 0, buffered_bytes = 0, reads = 0;
@@ -279,6 +298,7 @@ public:
 private:
     friend class RemoteExpertOpt;
     friend class RemoteExpertsConcurrencyTestAccess;
+    friend class RemotePrefillTestAccess;
     enum ProfileGpuStage : size_t { profile_h2d, profile_quant, profile_grouped, profile_reduce, profile_d2h, profile_gpu_stages };
     bool profile_event_record(ProfileGpuStage stage, bool end, cudaStream_t stream, std::string& err);
     bool profile_collect_gpu(std::string& err);
@@ -437,7 +457,7 @@ private:
     uint64_t pf_seq_ = 0;
     double pf_share_ = -1, pf_rate_ = 0, pf_lend_Bps_ = 0, pf_wire_Bps_ = 0, pf_layer_s_ = 0;
     double pf_deadline_s_ = 60.0;
-    int pf_mode_ = 0;                           ///< 1: the model decides per chunk; 2: compute every eligible chunk (arms)
+    int pf_mode_ = 0;                           ///< D4PfMode: 1 model, 2 always, 3 no-compute (0 off)
     int64_t pf_picks_ = 0, pf_slots_ = 0;       ///< measured share: picks asked / pick slots offered, all requests
     bool pf_range(std::string& err);            ///< pack + publish the range starting at pf_t0_
     // D4 expert process side: device buffers for serving (remote_prefill.cpp), made on the first request

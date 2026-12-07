@@ -73,3 +73,16 @@ Terminology:
 1. **Unbounded concurrent loan (Path 1A without cap):** rejected because borrowing ~2752 slots (8.01 GiB) removes ~33% of card-1 expert cache during decode and takes ~330 ms to refill.
 2. **Overlapping async `refill_issue` with decode windows:** rejected for Phase A because `refill_issue` mutates `host_res[i] = slot` before `sync_queued()`, risking stale/un-refilled slot exposure if `res_upload()` fires, and H2D refill traffic would contend with `--pcie-frac 0.20`.
 3. **Concurrent `Prefill::relayout` without a window boundary:** rejected because `Prefill::relayout` synchronizes prefill streams and overwrites cache slot memory that `verify.cpp:3455` reads via `hits_.d_res`.
+
+---
+
+## 4. `STRATA_PREFILL_REMOTE_COMPUTE=3` (`D4PfMode::NoCompute`)
+
+`STRATA_PREFILL_REMOTE_COMPUTE=3` disables prompt compute on the helper/expert card while keeping the rest of the D4 / Path 2 configuration intact.
+
+- **Why `=0` is not usable at `parallel: 2` (`--batch 2`):** `generate.cpp:13490` only enters the D4 / Path 2 startup gate when `STRATA_PREFILL_REMOTE_COMPUTE` is non-zero. With `=0` (or unset), D4 is off entirely; with `=1` or `=2` and `--batch 2`, `batch_concurrent_read::startup_allowed` checks the Path 2 invariants (refusing misconfigurations with `"batch with STRATA_PREFILL_REMOTE_COMPUTE requires Path 2: <reason>"`, e.g. `"pass --no-prefill-borrow"` when neither `--no-prefill-borrow` nor `STRATA_BATCH_CONCURRENT_BORROW=1` is active), and `RemoteExperts::prefill_open()` refuses startup if the helper has `--prefill-tokens 0` (`"D4: the expert process offers no prefill region ..."`). Mode `3` keeps the non-zero D4 mode so the batch + concurrent-read + concurrent-borrow shape stays admissible, while `prefill_open()` skips the region check, leaves `pf_open_ = false`, and returns `true` with an empty error string.
+- **What IS disabled:** prompt-chunk compute on the helper/expert card (`prefill_usable()` stays `false`, and `prefill_choose()` also forces `.compute = false` in `NoCompute`). Every prompt chunk falls back to the existing local read + lend path.
+- **What is NOT disabled:**
+  - The helper's DECODE expert tier (`seabraid` decode serving is unchanged).
+  - Concurrent prompt read and bounded concurrent borrow (`STRATA_BATCH_CONCURRENT_READ=1`, `STRATA_BATCH_CONCURRENT_BORROW=1`).
+  - The helper's `--prefill-tokens` host RAM allocation, if the helper was started with non-zero `--prefill-tokens` (reclaiming that host RAM requires restarting the helper with `--prefill-tokens 0`, which is separate from this flag).
