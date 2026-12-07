@@ -8476,6 +8476,16 @@ int main(int argc, char** argv) {
         const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    static const bool concurrent_borrow_env = [] {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_BORROW");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool concurrent_borrow_enabled = concurrent_read_enabled && !o.no_prefill_borrow && concurrent_borrow_env;
+    static const uint64_t conc_loan_max_bytes = [] {
+        const char* v = std::getenv("STRATA_CONC_LOAN_MAX_MIB");
+        const int64_t mib = (v != nullptr && v[0] != '\0') ? std::max<int64_t>(0, std::atoll(v)) : int64_t{2304};
+        return (uint64_t) mib << 20;
+    }();
     bool batch_mtp = batch_mtp_requested || batch_df2_wanted;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
@@ -13493,6 +13503,7 @@ int main(int argc, char** argv) {
                 admission.no_private_helper = d4_processes == 1 && d4_remote != nullptr;
                 admission.expert_source = srcp != nullptr;
                 admission.concurrent_read_enabled = concurrent_read_enabled;
+                admission.concurrent_borrow = concurrent_borrow_enabled;
                 admission.no_prefill_borrow = o.no_prefill_borrow;
                 admission.elastic_kv_off = !kvg.on;
                 admission.batch_df2 = batch_df2;
@@ -13511,6 +13522,10 @@ int main(int argc, char** argv) {
             else
                 (void) d4_remote->prefill_open(K, d4err);
             if (d4err.empty() && o.batch > 0) (void) d4_remote->prefill_open(K, d4err);
+            if (d4err.empty() && o.batch > 0 && concurrent_borrow_enabled) {
+                std::fprintf(stderr, "strata serve: STRATA_BATCH_CONCURRENT_BORROW=1: concurrent read with bounded prompt loan (max %llu MiB)\n",
+                             (unsigned long long) (conc_loan_max_bytes >> 20));
+            }
             if (!d4err.empty()) {
                 std::fprintf(stderr, "strata serve: STRATA_PREFILL_REMOTE_COMPUTE: %s\n", d4err.c_str());
                 return 2;
@@ -18790,6 +18805,8 @@ int main(int argc, char** argv) {
         double bt_adapt_wait = 0;
         bool in_prompt_read = false;   // batch_step runs between a prompt's chunks: the adaptive tier stands still then
         bool conc_read = false;        // reader thread shares the cache with batch decode
+        bool conc_refill_pending = false;
+        bool conc_loan_degrade = false;
         double serve_adapt_drain_ms = 0.0;   // 149: the request's wait for the adaptive round in flight
         int64_t bt_a_rounds0 = 0, bt_a_swapped0 = 0;   // the asynchronous tier's counters when the timed windows began
         Clock::time_point bt_start = Clock::now();
@@ -20001,6 +20018,23 @@ int main(int argc, char** argv) {
                         }, tick_retier)) return false;
             }
 #endif
+            if (concurrent_borrow_enabled && conc_refill_pending) {
+                if (!strata::core::batch_concurrent_read::tick_at_batch_boundary(
+                        in_prompt_read, conc_read, true,
+                        [&] {
+                            if (ver.wait_commit(err)) return true;
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        },
+                        [&] {
+                            if (xcache.sync_queued(err)) {
+                                conc_refill_pending = false;
+                                return true;
+                            }
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        })) return false;
+            }
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
@@ -23318,6 +23352,7 @@ int main(int argc, char** argv) {
             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
+                if (concurrent_borrow_enabled) conc_refill_pending = true;
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
@@ -23351,6 +23386,7 @@ int main(int argc, char** argv) {
                     for (const auto& [i, slot] : p.lent) src.deactivate_loan(i);
                 p.lent.clear();
                 p.lent_chunk = 0;
+                if (concurrent_borrow_enabled) conc_refill_pending = false;
                 return true;
             };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
@@ -23463,8 +23499,12 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        const bool cap_reuse_ok = !concurrent_borrow_enabled || conc_loan_degrade || o.batch <= 0 ||
+                                              !stages.empty() || conc_loan_max_bytes == 0 ||
+                                              part_bytes(p, p.first_now) <= conc_loan_max_bytes;
+                        if (cap_reuse_ok &&
+                            (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                          : want <= p.lent_chunk)) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -23527,6 +23567,30 @@ int main(int argc, char** argv) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
+                        }
+                        if (concurrent_borrow_enabled && !conc_loan_degrade && o.batch > 0 && stages.empty() &&
+                            conc_loan_max_bytes > 0) {
+                            while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots() ||
+                                    part_bytes(p, (int32_t) (p.cache->slots() - need_p)) > conc_loan_max_bytes) &&
+                                   want_p > 256) {
+                                want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                tail_p = tail_for(want_p);
+                                need_p = part_slots(p, want_p, tail_p);
+                            }
+                            if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots() ||
+                                part_bytes(p, (int32_t) (p.cache->slots() - need_p)) > conc_loan_max_bytes) {
+                                conc_loan_degrade = true;
+                                std::fprintf(stderr, "strata batch: concurrent borrow degrading to serial (loan cap %llu MiB cannot be honoured)\n",
+                                             (unsigned long long) (conc_loan_max_bytes >> 20));
+                                want_p = want;
+                                tail_p = tail_for(want_p);
+                                need_p = part_slots(p, want_p, tail_p);
+                                while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
+                                    want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                    tail_p = tail_for(want_p);
+                                    need_p = part_slots(p, want_p, tail_p);
+                                }
+                            }
                         }
                         if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
@@ -23841,7 +23905,8 @@ int main(int argc, char** argv) {
                 // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
                 // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
-                    if (!concurrent_read_enabled || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                    const bool borrow_conc_ok = o.no_prefill_borrow || (concurrent_borrow_enabled && !conc_loan_degrade);
+                    if (!concurrent_read_enabled || piped || !stages.empty() || o.batch <= 0 || !borrow_conc_ok || !batch_on() ||
                         !req_imgs.empty() || !co_set.empty() || kvg.on)
                         return run(q, r, e);
                     if (!sp.reserve_uploads(r - q)) {
@@ -24635,6 +24700,7 @@ int main(int argc, char** argv) {
                                           : std::min<int64_t>(S, mt);
                 return strata::core::admit_merge_from(a0, to, n, mt, all_ar, single_stage_hybrid, win_w);
             };
+            conc_loan_degrade = false;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -24647,10 +24713,22 @@ int main(int argc, char** argv) {
                     // Admission can already have active slots; set independent CPU-share and co-ring policies before
                     // the lender sizes ring-backed buffers.
                     share_gate();
+                    if (concurrent_borrow_enabled && !conc_loan_degrade) {
+                        std::string werr;
+                        if (!ver.wait_commit(werr)) {
+                            conc_loan_degrade = true;
+                            std::fprintf(stderr, "strata batch: concurrent borrow degrading to serial (window boundary wait failed: %s)\n",
+                                         werr.c_str());
+                        }
+                    }
                     if (!lend(to - at, err, plan_lend)) {
                         std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                         return 1;
                     }
+                }
+                if (win && concurrent_borrow_enabled && !ver.wait_commit(err)) {
+                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    return 1;
                 }
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
@@ -24713,6 +24791,10 @@ int main(int argc, char** argv) {
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
+            }
+            if (concurrent_borrow_enabled && !ver.wait_commit(err)) {
+                std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                return 1;
             }
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());

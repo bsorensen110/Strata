@@ -13,6 +13,7 @@ struct Startup {
     bool no_private_helper = false;
     bool expert_source = false;
     bool concurrent_read_enabled = false;
+    bool concurrent_borrow = false;
     bool no_prefill_borrow = false;
     bool elastic_kv_off = false;
     bool batch_df2 = false;
@@ -33,7 +34,7 @@ inline bool startup_allowed(const Startup& s, std::string& err) {
     else if (!s.no_private_helper) err = "does not support a private helper";
     else if (!s.expert_source) err = "requires an expert source";
     else if (!s.concurrent_read_enabled) err = "set STRATA_BATCH_CONCURRENT_READ=1";
-    else if (!s.no_prefill_borrow) err = "pass --no-prefill-borrow";
+    else if (!s.no_prefill_borrow && !s.concurrent_borrow) err = "pass --no-prefill-borrow";
     else if (s.batch_df2 && !s.prompt_df2_ready) err = "requires a prepared prompt DFlash2 clone";
     else return true;
     err = "batch with STRATA_PREFILL_REMOTE_COMPUTE requires Path 2: " + err;
