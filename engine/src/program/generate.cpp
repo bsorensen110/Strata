@@ -18805,7 +18805,6 @@ int main(int argc, char** argv) {
         double bt_adapt_wait = 0;
         bool in_prompt_read = false;   // batch_step runs between a prompt's chunks: the adaptive tier stands still then
         bool conc_read = false;        // reader thread shares the cache with batch decode
-        bool conc_refill_pending = false;
         bool conc_loan_degrade = false;
         double serve_adapt_drain_ms = 0.0;   // 149: the request's wait for the adaptive round in flight
         int64_t bt_a_rounds0 = 0, bt_a_swapped0 = 0;   // the asynchronous tier's counters when the timed windows began
@@ -20018,23 +20017,6 @@ int main(int argc, char** argv) {
                         }, tick_retier)) return false;
             }
 #endif
-            if (concurrent_borrow_enabled && conc_refill_pending) {
-                if (!strata::core::batch_concurrent_read::tick_at_batch_boundary(
-                        in_prompt_read, conc_read, true,
-                        [&] {
-                            if (ver.wait_commit(err)) return true;
-                            std::printf("ERR %s\n", err.c_str());
-                            return false;
-                        },
-                        [&] {
-                            if (xcache.sync_queued(err)) {
-                                conc_refill_pending = false;
-                                return true;
-                            }
-                            std::printf("ERR %s\n", err.c_str());
-                            return false;
-                        })) return false;
-            }
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
@@ -23352,7 +23334,6 @@ int main(int argc, char** argv) {
             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
-                if (concurrent_borrow_enabled) conc_refill_pending = true;
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
@@ -23386,7 +23367,6 @@ int main(int argc, char** argv) {
                     for (const auto& [i, slot] : p.lent) src.deactivate_loan(i);
                 p.lent.clear();
                 p.lent_chunk = 0;
-                if (concurrent_borrow_enabled) conc_refill_pending = false;
                 return true;
             };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
@@ -23494,14 +23474,16 @@ int main(int argc, char** argv) {
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                      !o.prefill_head_alias && o.batch <= 1;
+                const bool conc_borrow_cap_on = concurrent_borrow_enabled && !conc_loan_degrade && o.batch > 0 &&
+                                                stages.empty() && !piped && batch_on() && req_imgs.empty() &&
+                                                co_set.empty() && !kvg.on && conc_loan_max_bytes > 0;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        const bool cap_reuse_ok = !concurrent_borrow_enabled || conc_loan_degrade || o.batch <= 0 ||
-                                              !stages.empty() || conc_loan_max_bytes == 0 ||
-                                              part_bytes(p, p.first_now) <= conc_loan_max_bytes;
+                        const bool cap_reuse_ok = !conc_borrow_cap_on ||
+                                                  part_bytes(p, p.first_now) <= conc_loan_max_bytes;
                         if (cap_reuse_ok &&
                             (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                           : want <= p.lent_chunk)) continue;
@@ -23568,8 +23550,7 @@ int main(int argc, char** argv) {
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
                         }
-                        if (concurrent_borrow_enabled && !conc_loan_degrade && o.batch > 0 && stages.empty() &&
-                            conc_loan_max_bytes > 0) {
+                        if (conc_borrow_cap_on) {
                             while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots() ||
                                     part_bytes(p, (int32_t) (p.cache->slots() - need_p)) > conc_loan_max_bytes) &&
                                    want_p > 256) {
