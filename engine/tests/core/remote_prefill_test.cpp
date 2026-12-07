@@ -43,6 +43,13 @@ using strata::kernels::f32_from_f16;
 static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++g_fail; } } while (0)
 
+namespace strata::core {
+struct RemotePrefillTestAccess {
+    static void set_pf_mode(RemoteExperts& re, D4PfMode mode) { re.pf_mode_ = static_cast<int>(mode); }
+    static int pf_mode(const RemoteExperts& re) { return re.pf_mode_; }
+};
+}  // namespace strata::core
+
 constexpr int H = strata::kernels::cpu::H, K = 10, NL = 3, NE = 16, LAYER = 1, PF_TOK = 8, MAXE = 13;
 constexpr int MAXT = strata::kernels::kWindowMaxT;
 constexpr double kTol = 2e-3;
@@ -299,6 +306,58 @@ int main() {
         c.stream_all = false; c.tokens = 64;   // a short staged chunk touches few blobs: the model must still be sane
         const auto s = strata::core::prefill_cost(c);
         CHECK(s.lend_bytes < c.remote_bytes && s.lend_bytes > 0);
+    }
+    // ---- 7. D4PfMode env mapper, NoCompute open (even with pf_tokens=0), and chooser mode guard
+    {
+        using strata::core::D4PfMode;
+        using strata::core::d4_pf_mode_from_env;
+        using strata::core::RemotePrefillTestAccess;
+        CHECK(d4_pf_mode_from_env(0) == D4PfMode::Off);
+        CHECK(d4_pf_mode_from_env(1) == D4PfMode::Model);
+        CHECK(d4_pf_mode_from_env(2) == D4PfMode::Always);
+        CHECK(d4_pf_mode_from_env(3) == D4PfMode::NoCompute);
+        CHECK(d4_pf_mode_from_env(4) == D4PfMode::Model);
+        CHECK(d4_pf_mode_from_env(99) == D4PfMode::Model);
+        CHECK(d4_pf_mode_from_env(-1) == D4PfMode::Model);
+
+        struct EnvGuard {
+            ~EnvGuard() { unsetenv("STRATA_PREFILL_REMOTE_COMPUTE"); }
+        } env_guard;
+
+        // NoCompute succeeds with empty err even when the helper offers no prefill region (pf_tokens=0),
+        // leaves prefill_usable() false, and forces prefill_choose().compute == false.
+        setenv("STRATA_PREFILL_REMOTE_COMPUTE", "3", 1);
+        {
+            Fixture fnc0("nc0", 0, 0);
+            CHECK(fnc0.re.prefill_open(K, fnc0.err));
+            CHECK(fnc0.err.empty());
+            CHECK(!fnc0.re.prefill_usable());
+            CHECK(RemotePrefillTestAccess::pf_mode(fnc0.re) == static_cast<int>(D4PfMode::NoCompute));
+            CHECK(!fnc0.re.prefill_choose(4, false, NL, H, K).compute);
+        }
+        {
+            Fixture fnc1("nc1");
+            CHECK(fnc1.re.prefill_open(K, fnc1.err));
+            CHECK(fnc1.err.empty());
+            CHECK(!fnc1.re.prefill_usable());
+            CHECK(!fnc1.re.prefill_choose(4, false, NL, H, K).compute);
+        }
+
+        // Defence-in-depth chooser guard when pf_open_ is true (opened in Model mode):
+        // NoCompute -> always false; Always -> always true; Model -> cost-model decision unchanged.
+        setenv("STRATA_PREFILL_REMOTE_COMPUTE", "1", 1);
+        Fixture fg("guard");
+        CHECK(fg.re.prefill_open(K, fg.err));
+        CHECK(fg.re.prefill_usable());
+        RemotePrefillTestAccess::set_pf_mode(fg.re, D4PfMode::NoCompute);
+        CHECK(!fg.re.prefill_choose(4, false, NL, H, K).compute);
+        CHECK(!fg.re.prefill_choose(1000000, true, NL, H, K).compute);
+        RemotePrefillTestAccess::set_pf_mode(fg.re, D4PfMode::Always);
+        CHECK(fg.re.prefill_choose(4, false, NL, H, K).compute);
+        CHECK(fg.re.prefill_choose(1000000, true, NL, H, K).compute);
+        RemotePrefillTestAccess::set_pf_mode(fg.re, D4PfMode::Model);
+        CHECK(fg.re.prefill_choose(4, false, NL, H, K).compute);
+        CHECK(!fg.re.prefill_choose(1000000, true, NL, H, K).compute);
     }
     if (g_fail) { std::printf("remote_prefill_test: %d FAILED\n", g_fail); return 1; }
     std::printf("remote_prefill_test: all checks passed\n");
