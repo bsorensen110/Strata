@@ -294,6 +294,10 @@ public:
     /// Helper slots a kTierLoad can still take: the slots the plan filled (the cache never grows past them) minus what
     /// is held now, never negative.  Every SWAP keeps the count, so on a full helper this is 0 for good.
     int64_t seabraid_free_slots() const;
+    /// v12 decode shared-expert offload: mask of layers 0..63 where helper holds shared-expert weights (0 when off/v11).
+    uint64_t shared_layers_mask() const noexcept;
+    bool shared_layer_offloadable(int64_t layer) const noexcept;
+    bool last_shared_computed() const noexcept { return bl_resp_shared_; }
 
 private:
     friend class RemoteExpertOpt;
@@ -439,6 +443,11 @@ private:
     bool bl_pending_ = false;
     bool bl_mirror_reject_reply_ = false, bl_mirror_fault_exercised_ = false;
     bool bl_per_token_ = false;            ///< the request in flight asked for kOutPerToken (--remote-expert-opt): finish() checks the echo
+    uint32_t bl_version_ = 0;              ///< v12+: helper channel protocol version observed at attach
+    uint32_t bl_shared_cap_ = 0;           ///< v12+: helper shared_cap (kSharedCapOff / kSharedCapDecode)
+    uint64_t bl_shared_layers_mask_ = 0;   ///< v12+: helper resident shared-expert layers (0..63)
+    bool bl_req_shared_ = false;           ///< v12+: current in-flight request set kReqSharedExpert
+    bool bl_resp_shared_ = false;          ///< v12+: last finished request echoed kRespSharedExpert
     int64_t bl_ntok_ = 0;                  ///< its n_tok: the rows the helper must report
     int64_t bl_npick_ = 0;                 ///< n_tok * k: the rows a per-pick answer must report
     std::vector<float> bl_reply_;           ///< Engine-owned scratch; reused across layers, packed by original_row_ in per-pick mode.

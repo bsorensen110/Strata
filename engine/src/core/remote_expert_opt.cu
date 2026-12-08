@@ -1,5 +1,6 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/decode_shared_helper.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -196,6 +197,7 @@ void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens) {
     weights_ = weights;
     token_begin_ = token_begin;
     tokens_ = tokens;
+    shared_computed_ = false;
     std::memset(h_sum_ + token_begin * H, 0, tokens * H * sizeof(float));
     std::memset(h_mask_ + token_begin * K, 0, tokens * K * sizeof(int32_t));
 }
@@ -243,8 +245,21 @@ void RemoteExpertOpt::accumulate(const RemoteExperts& remote) { accumulate(remot
 
 void RemoteExpertOpt::accumulate(const float* rows, const RemoteExperts& remote) {
     for (int64_t i = 0; i < tokens_ * H; ++i) h_sum_[token_begin_ * H + i] += rows[i];
+    if (remote.last_shared_computed() && !shared_computed_) {
+        const float* sh_rows = rows + tokens_ * H;
+        for (int64_t i = 0; i < tokens_ * H; ++i) h_sum_[token_begin_ * H + i] += sh_rows[i];
+        shared_computed_ = true;
+    }
     for (int i = 0; i < tokens_ * K; ++i)
         h_mask_[token_begin_ * K + i] |= remote.owns(i);
+}
+
+bool RemoteExpertOpt::shared_offload_layer(int64_t layer) const noexcept {
+    if (!strata::core::decode_shared_helper_enabled()) return false;
+    for (const auto& p : peers_) {
+        if (p.remote != nullptr && p.remote->shared_layer_offloadable(layer)) return true;
+    }
+    return false;
 }
 
 void RemoteExpertOpt::copy_rows(float* dst, const float* src, int token_begin, int tokens,
