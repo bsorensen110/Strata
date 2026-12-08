@@ -330,6 +330,11 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(private_decode_policy_test PRIVATE cxx_std_17)
   add_test(NAME private_decode_policy_test COMMAND private_decode_policy_test)
 
+  add_executable(decode_shared_helper_test tests/core/decode_shared_helper_test.cpp)
+  target_include_directories(decode_shared_helper_test PRIVATE include)
+  target_compile_features(decode_shared_helper_test PRIVATE cxx_std_20)
+  add_test(NAME decode_shared_helper_test COMMAND decode_shared_helper_test)
+
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
   target_include_directories(batch_telemetry_test PRIVATE include)
   add_test(NAME batch_telemetry_test COMMAND batch_telemetry_test)
