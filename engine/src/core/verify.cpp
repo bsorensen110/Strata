@@ -14,6 +14,8 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/decode_shared_helper.hpp"
+#include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/cpu_reduce_miss_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
@@ -875,6 +877,7 @@ Verifier::~Verifier() {
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
+    if (sh_fallback_cs_) { cudaStreamSynchronize(sh_fallback_cs_); cudaStreamDestroy(sh_fallback_cs_); }
     if (pcie_cs_) { cudaStreamSynchronize(pcie_cs_); cudaStreamDestroy(pcie_cs_); }
     if (ev_pcie_fork_) cudaEventDestroy(ev_pcie_fork_);
     if (ev_pcie_join_) cudaEventDestroy(ev_pcie_join_);
@@ -903,6 +906,54 @@ Verifier::~Verifier() {
                      h_mirror_replay_, h_mirror_output_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+bool Verifier::run_shared_fallback(int l, int tb, int n, std::string& err) {
+    using namespace strata::kernels;
+    if (n <= 0 || g_ == nullptr || wt_ == nullptr) return true;
+    const OnDevice on_device(device_);
+    if (sh_fallback_cs_ == nullptr && cudaStreamCreateWithFlags(&sh_fallback_cs_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "verify shared fallback: failed to create stream";
+        return false;
+    }
+    const ModelGeometry& g = *g_;
+    const int64_t N = g.n_embd;
+    const LayerView v(*wt_, l);
+    const WeightRef* wgi = v.get("ffn_gate_inp_shexp.weight");
+    const WeightRef* wsg = v.get("ffn_gate_shexp.weight");
+    const WeightRef* wsu = v.get("ffn_up_shexp.weight");
+    const WeightRef* wsd = v.get("ffn_down_shexp.weight");
+    if (!wgi || !wsg || !wsu || !wsd) {
+        err = v.name("shexp.weight") + " is missing";
+        return false;
+    }
+    if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) ||
+        !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+        !native_of(wsd, v.name("ffn_down_shexp.weight"), err)) {
+        return false;
+    }
+    NativeSharedWeights nsw;
+    nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+    nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+    nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+    nsw.q8_1 = sh_xq_;
+    nsw.q8_il = (n >= 2 && n <= kVerifyMaxT && g_mmvq_il()) ? sh_xil_ : nullptr;
+    if (!shared_expert_native_bf16_enabled()) {
+        f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_fallback_cs_);
+    }
+    try {
+        shared_expert_multi(n, mixed_ + tb * N, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data,
+                            sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb,
+                            shared_ + tb * N, N, g.n_ff, sh_fallback_cs_, nullptr, 0);
+    } catch (const std::exception& e) {
+        err = std::string("verify shared fallback: ") + e.what();
+        return false;
+    }
+    if (cudaStreamSynchronize(sh_fallback_cs_) != cudaSuccess) {
+        err = "verify shared fallback: stream sync failed";
+        return false;
+    }
+    return true;
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -3362,7 +3413,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return false;
         }
         stamp(l, 16, grp);
-        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+        const bool sh_offload = strata::core::decode_shared_helper_enabled() &&
+                                remote_opt_ != nullptr && remote_opt_->shared_offload_layer(l);
+        const bool sh_fork = !sh_offload && sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
         if (!wgi || !wsg || !wsu || !wsd) return false;
@@ -3397,7 +3450,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-16 rows)
-        const bool sg_aux_ok = dec_batch && n > 1 && n <= kVerifyMaxT && shared_expert_native_bf16_enabled() && g_lfuse_gate() &&
+        const bool sg_aux_ok = !sh_offload && dec_batch && n > 1 && n <= kVerifyMaxT && shared_expert_native_bf16_enabled() && g_lfuse_gate() &&
                                (!sh_fork || sh_fork_late);
         const WeightRef* w_sgi = sg_aux_ok ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_aux = false;
@@ -3492,15 +3545,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 17, grp);
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         {
-            if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
-                !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
-                return false;
-            NativeSharedWeights nsw;
-            nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
-            nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
-            nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-            nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
-            nsw.q8_il = (n >= 2 && n <= kVerifyMaxT && g_mmvq_il()) ? (sh_fork ? sh_xil_ : xil_) : nullptr;
             // STRATA_VERIFY_QDEDUP=1 (or by default when STRATA_QFUSE_HC already wrote nat_xq_ in gr_read_group and the
             // shared expert runs on the same stream): the shared expert's gate/up reuse nat_xq_ directly instead of
             // launching a second native_quantize_q8_1(xm) pass per layer (quantize_q8_1_rows and native_quantize_q8_1
@@ -3515,28 +3559,45 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
                 }
             }
-            if (!shared_expert_native_bf16_enabled()) {
-                if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
-                else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
-            }
-            try {
-                const bool can_hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch && n > 1 &&
-                                                 native_moe_combine_enabled() && n <= kVerifyMaxT &&
-                                                 native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-                const bool sg_ready = sg_aux && (lfuse_on(n) || (g_lfuse() && can_hits_in_combine));
-                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (g_lfuse_pair() ? 2 : 0) | (sg_aux ? 4 : 0) |
-                                        (qdedup && ffn_il_ready ? 8 : 0));
-                sg_gated_[grp] = sg_ready;
-            } catch (const std::exception& e) {
-                err = std::string("verify shared expert: ") + e.what();
-                return false;
-            }
-            if (sh_fork) {
-                note_prio_tail(sh_cs_, -1);
-                cudaEventRecord(ev_join_, sh_cs_);
+            if (sh_offload) {
+                if (cudaMemsetAsync(shared_ + tb * N, 0, (size_t) n * N * sizeof(float), cs) != cudaSuccess) {
+                    err = "verify shared expert offload: cudaMemsetAsync failed";
+                    return false;
+                }
+                sg_gated_[grp] = false;
+            } else {
+                if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+                    !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+                    return false;
+                NativeSharedWeights nsw;
+                nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+                nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+                nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+                nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
+                nsw.q8_il = (n >= 2 && n <= kVerifyMaxT && g_mmvq_il()) ? (sh_fork ? sh_xil_ : xil_) : nullptr;
+                if (!shared_expert_native_bf16_enabled()) {
+                    if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
+                    else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
+                }
+                try {
+                    const bool can_hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch && n > 1 &&
+                                                     native_moe_combine_enabled() && n <= kVerifyMaxT &&
+                                                     native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+                    const bool sg_ready = sg_aux && (lfuse_on(n) || (g_lfuse() && can_hits_in_combine));
+                    shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
+                                        sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
+                                        qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                        (sg_ready ? 1 : 0) | (g_lfuse_pair() ? 2 : 0) | (sg_aux ? 4 : 0) |
+                                            (qdedup && ffn_il_ready ? 8 : 0));
+                    sg_gated_[grp] = sg_ready;
+                } catch (const std::exception& e) {
+                    err = std::string("verify shared expert: ") + e.what();
+                    return false;
+                }
+                if (sh_fork) {
+                    note_prio_tail(sh_cs_, -1);
+                    cudaEventRecord(ev_join_, sh_cs_);
+                }
             }
         }
         if (strata::kernels::cpu::expert_layout().native) {
@@ -5041,6 +5102,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  red_miss ? (h_ymiss_ + (size_t) tb * g.n_embd) : (h_ymiss_ + (size_t) tb * ss.k * g.n_embd), l);
+        if (remote_opt_ && remote_opt_->shared_offload_layer(l) && !remote_opt_->shared_computed()) {
+            if (!run_shared_fallback((int) l, tb, n, err)) return false;
+        }
         sink_.reduce_miss = false;
         sink_.w_host = nullptr;
         if (remote_opt_) remote_opt_->end();
@@ -6636,6 +6700,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         sink_.mirror_replay = nullptr;
         sink_.mirror_token_begin = 0;
         const char* pool_error = std::exchange(sink_.mirror_pool_error, nullptr);
+        if (!pool_error && remote_opt_ && remote_opt_->shared_offload_layer(l) && !remote_opt_->shared_computed()) {
+            if (!run_shared_fallback((int) l, tb, n, err)) return false;
+        }
         if (remote_opt_) remote_opt_->end();
         sink_.reduce_miss = false;
         sink_.w_host = nullptr;
@@ -6952,6 +7019,13 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         sink_.reduce_miss = red_miss;
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        if (remote_opt_ && remote_opt_->shared_offload_layer(lb_ + k) && !remote_opt_->shared_computed()) {
+            std::string ferr;
+            if (!run_shared_fallback((int) (lb_ + k), 0, S, ferr)) {
+                std::fprintf(stderr, "verify batch_serve shared fallback: %s\n", ferr.c_str());
+                return -1;
+            }
+        }
         sink_.reduce_miss = false;
         sink_.w_host = nullptr;
         if (remote_opt_) remote_opt_->end();
