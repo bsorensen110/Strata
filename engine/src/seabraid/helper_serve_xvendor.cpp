@@ -141,7 +141,7 @@ void serve_plans(Session& s) {
         if (!Channel::wait([&] { return g_stop || s.h->state.load(std::memory_order_acquire) == kPlanReady; }, 0) || g_stop)
             break;
         if (!load_plan(s)) continue;
-        if (s.ch.limits().pf_tokens > 0 &&
+        if (should_eager_warm_prefill(s.ch.limits().pf_tokens, decode_shared_enabled()) &&
             !s.re.warm_prefill(s.ch.limits().pf_tokens, s.ch.limits().pf_k, s.err)) {
             fail_plan(s, s.err);
             continue;
