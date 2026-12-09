@@ -524,6 +524,7 @@ private:
     int last_batch_g_ = 1;
     int last_batch_split_ = 0;
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
+    std::map<std::vector<int>, uint64_t> exec_bm_sh_mask_;   ///< baked sh_offload layer mask per captured batch graph
     std::map<std::vector<int>, int> batch_split_map_;   ///< split point (>0 => G=2) captured per batch graph key
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
@@ -546,6 +547,7 @@ private:
     std::atomic<bool> b_running_{false};
     std::atomic<int64_t> b_k_{0};
     int64_t b_steps_ = 0;
+    uint64_t b_sh_mask_ = 0;   ///< baked sh_offload layer mask for the active batch_launch window
     std::atomic<bool> ext_serve_{false};
     // when a layer was last served (steady clock ticks): the serving thread writes it, batch_poll's checks read it
     std::atomic<int64_t> b_last_{0};
@@ -692,7 +694,7 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window(int T, cudaStream_t cs, std::string& err, uint64_t* sh_offload_mask_out = nullptr);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -742,6 +744,8 @@ private:
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    uint64_t exec_sh_mask_[2][strata::kernels::kVerifyLongT + 1] = {};
+    uint64_t exec_nr_sh_mask_[2][strata::kernels::kVerifyLongT + 1] = {};
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the

@@ -46,8 +46,9 @@ inline constexpr bool shared_layer_in_mask(bool caps_active, uint64_t mask, int6
 /// is true iff the layer is actually submitting a request to the helper.
 inline constexpr bool should_request_shared_expert(bool knob_on, bool caps_active, uint64_t mask, int64_t layer,
                                                    bool per_token_mode, bool will_submit,
-                                                   bool already_computed = false) noexcept {
-    return knob_on && per_token_mode && will_submit && !already_computed &&
+                                                   bool already_computed = false,
+                                                   bool graph_offload = true) noexcept {
+    return knob_on && per_token_mode && will_submit && !already_computed && graph_offload &&
            shared_layer_in_mask(caps_active, mask, layer);
 }
 

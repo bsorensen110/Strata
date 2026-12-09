@@ -912,8 +912,8 @@ bool Verifier::run_shared_fallback(int l, int tb, int n, std::string& err) {
     using namespace strata::kernels;
     if (n <= 0 || g_ == nullptr || wt_ == nullptr) return true;
     const OnDevice on_device(device_);
-    if (sh_fallback_cs_ == nullptr && cudaStreamCreateWithFlags(&sh_fallback_cs_, cudaStreamNonBlocking) != cudaSuccess) {
-        err = "verify shared fallback: failed to create stream";
+    if (sh_fallback_cs_ == nullptr) {
+        err = "verify shared fallback: dedicated priority stream not available";
         return false;
     }
     const ModelGeometry& g = *g_;
@@ -1757,6 +1757,26 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+    if (strata::core::decode_shared_helper_enabled() && sh_fallback_cs_ == nullptr) {
+        // Dedicated non-default priority stream so sh_fallback_cs_ gets its own ROCm hardware queue and
+        // cannot AB-BA deadlock behind cs_'s spinning wait_flag_ge graph (see copy_ above).
+        int lo = 0, hi = 0;
+#if defined(STRATA_USE_HIP)
+        const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && (hi != 0 || lo != 0);
+        const int prio = hi != 0 ? hi : lo;
+        const bool ok_prio = have_prio && hipStreamCreateWithPriority(&sh_fallback_cs_, hipStreamNonBlocking, prio) == hipSuccess;
+#else
+        const bool have_prio = cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && (hi != 0 || lo != 0);
+        const int prio = hi != 0 ? hi : lo;
+        const bool ok_prio = have_prio && cudaStreamCreateWithPriority(&sh_fallback_cs_, cudaStreamNonBlocking, prio) == cudaSuccess;
+#endif
+        if (!ok_prio) {
+            (void) cudaGetLastError();
+            sh_fallback_cs_ = nullptr;
+            std::fprintf(stderr, "strata verify: WARNING: failed to create dedicated priority sh_fallback_cs_ stream; "
+                                 "shared-expert fallback will error rather than fall back to default priority\n");
+        }
+    }
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1908,8 +1928,9 @@ bool Verifier::mirror_batch_shape(const int* rows, int n) const {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t* sh_offload_mask_out) {
     using namespace strata::kernels;
+    if (sh_offload_mask_out != nullptr) *sh_offload_mask_out = 0ULL;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
     SessionState& ss = *ss_;
@@ -3414,7 +3435,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 16, grp);
         const bool sh_offload = strata::core::decode_shared_helper_enabled() &&
+                                !ar_on() && !device_plan_ &&
                                 remote_opt_ != nullptr && remote_opt_->shared_offload_layer(l);
+        if (sh_offload && sh_offload_mask_out != nullptr && l >= 0 && l < 64)
+            *sh_offload_mask_out |= (1ULL << l);
         const bool sh_fork = !sh_offload && sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
@@ -3518,6 +3542,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr, peer_autonomous_);
+            if (sh_offload) {
+                if (cudaMemsetAsync(shared_ + tb * N, 0, (size_t) n * N * sizeof(float), cs) != cudaSuccess) {
+                    err = "verify shared expert offload: cudaMemsetAsync failed";
+                    return false;
+                }
+                sg_gated_[grp] = false;
+            }
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
@@ -3559,13 +3590,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
                 }
             }
-            if (sh_offload) {
-                if (cudaMemsetAsync(shared_ + tb * N, 0, (size_t) n * N * sizeof(float), cs) != cudaSuccess) {
-                    err = "verify shared expert offload: cudaMemsetAsync failed";
-                    return false;
-                }
-                sg_gated_[grp] = false;
-            } else {
+            if (!sh_offload) {
                 if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
                     !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
                     return false;
@@ -4277,7 +4302,8 @@ bool Verifier::capture(int T, std::string& err) {
     prio_tails_.clear();
 #endif
     std::string rerr;
-    const bool ok = record_window(T, cs_, rerr);
+    uint64_t sh_mask = 0;
+    const bool ok = record_window(T, cs_, rerr, &sh_mask);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -4409,6 +4435,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    (ar_off_ ? exec_nr_sh_mask_ : exec_sh_mask_)[sel_long_][T] = sh_mask;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -5098,11 +5125,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const bool red_miss = can_cpu_reduce_miss(n, true);
         sink_.w_host = red_miss ? (h_w_ + (size_t) tb * ss.k) : nullptr;
         sink_.reduce_miss = red_miss;
-        if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
+        const uint64_t sh_offload_mask = ar_off_ ? exec_nr_sh_mask_[sel_long_][T] : exec_sh_mask_[sel_long_][T];
+        const bool layer_sh_offload = l >= 0 && l < 64 && ((sh_offload_mask & (1ULL << l)) != 0);
+        if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n, layer_sh_offload);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  red_miss ? (h_ymiss_ + (size_t) tb * g.n_embd) : (h_ymiss_ + (size_t) tb * ss.k * g.n_embd), l);
-        if (remote_opt_ && remote_opt_->shared_offload_layer(l) && !remote_opt_->shared_computed()) {
+        if (layer_sh_offload && (!remote_opt_ || !remote_opt_->shared_computed())) {
             if (!run_shared_fallback((int) l, tb, n, err)) return false;
         }
         sink_.reduce_miss = false;
@@ -5349,12 +5378,12 @@ void Verifier::megakernel_off() {
     const OnDevice on(device_);
     if (cs_) (void) cudaStreamSynchronize(cs_);
     mk_in_graph_ = false;
-    for (auto& row : exec_)
-        for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& row : exec_nr_)
-        for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+    for (int s = 0; s < 2; ++s)
+        for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
+            if (exec_[s][t] != nullptr) { (void) cudaGraphExecDestroy(exec_[s][t]); exec_[s][t] = nullptr; }
+            if (exec_nr_[s][t] != nullptr) { (void) cudaGraphExecDestroy(exec_nr_[s][t]); exec_nr_[s][t] = nullptr; }
+            exec_sh_mask_[s][t] = exec_nr_sh_mask_[s][t] = 0;
+        }
 }
 
 // set_pcie_balance: each stamped step's times into the model's fits (PcieModel::sample), solved once a window.
@@ -5731,7 +5760,8 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, const std::vecto
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
-    const bool ok = record_window(S, cs_, rerr);
+    uint64_t sh_mask = 0;
+    const bool ok = record_window(S, cs_, rerr, &sh_mask);
     mirror_capture_ = false;
     batch_rec_ = false;
     row_base_ = 0;
@@ -5745,6 +5775,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, const std::vecto
     const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    exec_bm_sh_mask_[key] = sh_mask;
     static const bool warm_upload = [] {
         const char* e = std::getenv("STRATA_BATCH_GRAPH_UPLOAD");
         return e != nullptr && std::atoi(e) != 0;
@@ -6150,6 +6181,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
+    const auto sh_it = exec_bm_sh_mask_.find(key);
+    b_sh_mask_ = sh_it != exec_bm_sh_mask_.end() ? sh_it->second : 0ULL;
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -6208,6 +6241,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     const auto old_key = old->first;
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
+    exec_bm_sh_mask_.erase(old_key);
     bm_used_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
@@ -6237,6 +6271,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                     ++dropped;
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
+            exec_sh_mask_[s][t] = exec_nr_sh_mask_[s][t] = 0;
         }
     return true;
 }
@@ -6257,6 +6292,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    (ar_off_ ? exec_nr_sh_mask_ : exec_sh_mask_)[sel_long_][victim] = 0;
     evicted = true;
     return true;
 }
@@ -6589,8 +6625,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0, mirror_graph)], cs_);
+    const auto b_key = bkey(rows, S, 0, mirror_graph);
+    const cudaError_t le = cudaGraphLaunch(exec_bm_[b_key], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    const auto sh_mask_it = exec_bm_sh_mask_.find(b_key);
+    const uint64_t sh_offload_mask = sh_mask_it != exec_bm_sh_mask_.end() ? sh_mask_it->second : 0ULL;
     auto release_on_error = [this](Verifier*) {
         if (!released_.load() && !release_gpu_waits(5000))
             std::fprintf(stderr, "hot mirror: batch GPU waits did not drain\n");
@@ -6686,7 +6725,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         const bool red_miss = can_cpu_reduce_miss(n, true);
         sink_.w_host = red_miss ? (h_w_ + (size_t) tb * ss_->k) : nullptr;
         sink_.reduce_miss = red_miss;
-        if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss_->k, tb, n);
+        const bool layer_sh_offload = l >= 0 && l < 64 && ((sh_offload_mask & (1ULL << l)) != 0);
+        if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss_->k, tb, n, layer_sh_offload);
         auto* replay = mirror_graph && n > 1 ? h_mirror_replay_ + (size_t) (l - lb_) * 2 + grp : nullptr;
         sink_.mirror_replay = replay;
         sink_.mirror_dispatch = mirror_graph ? mirror_dispatch_ : nullptr;
@@ -6700,7 +6740,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         sink_.mirror_replay = nullptr;
         sink_.mirror_token_begin = 0;
         const char* pool_error = std::exchange(sink_.mirror_pool_error, nullptr);
-        if (!pool_error && remote_opt_ && remote_opt_->shared_offload_layer(l) && !remote_opt_->shared_computed()) {
+        if (!pool_error && layer_sh_offload && (!remote_opt_ || !remote_opt_->shared_computed())) {
             if (!run_shared_fallback((int) l, tb, n, err)) return false;
         }
         if (remote_opt_) remote_opt_->end();
@@ -6973,9 +7013,10 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    const auto key = bkey(rows, S, base);
+    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+        le = cudaGraphLaunch(commit_bm_[key], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
@@ -6986,6 +7027,8 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
         }
     b_k_ = 0;
     b_steps_ = le_ - lb_;
+    const auto sh_it = exec_bm_sh_mask_.find(key);
+    b_sh_mask_ = sh_it != exec_bm_sh_mask_.end() ? sh_it->second : 0ULL;
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -7017,11 +7060,13 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         const bool red_miss = can_cpu_reduce_miss(S, true);
         sink_.w_host = red_miss ? h_w_ : nullptr;
         sink_.reduce_miss = red_miss;
-        if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
-        if (remote_opt_ && remote_opt_->shared_offload_layer(lb_ + k) && !remote_opt_->shared_computed()) {
+        const int64_t layer = lb_ + k;
+        const bool layer_sh_offload = layer >= 0 && layer < 64 && ((b_sh_mask_ & (1ULL << layer)) != 0);
+        if (remote_opt_) remote_opt_->begin(h_w_, 0, S, layer_sh_offload);
+        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, layer);
+        if (layer_sh_offload && (!remote_opt_ || !remote_opt_->shared_computed())) {
             std::string ferr;
-            if (!run_shared_fallback((int) (lb_ + k), 0, S, ferr)) {
+            if (!run_shared_fallback((int) layer, 0, S, ferr)) {
                 std::fprintf(stderr, "verify batch_serve shared fallback: %s\n", ferr.c_str());
                 return -1;
             }

@@ -193,11 +193,12 @@ RemoteExpertOpt::~RemoteExpertOpt() {
 
 size_t RemoteExpertOpt::metadata_bytes() { return sizeof(ReduceMeta); }
 
-void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens) {
+void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens, bool allow_shared) {
     weights_ = weights;
     token_begin_ = token_begin;
     tokens_ = tokens;
     shared_computed_ = false;
+    allow_shared_ = allow_shared;
     std::memset(h_sum_ + token_begin * H, 0, tokens * H * sizeof(float));
     std::memset(h_mask_ + token_begin * K, 0, tokens * K * sizeof(int32_t));
 }

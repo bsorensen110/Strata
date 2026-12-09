@@ -58,10 +58,11 @@ public:
                ExpertSource& source);
 
     // Bracket the existing pool callback; its signature and dispatch remain unchanged.
-    void begin(const float* weights, int token_begin, int tokens);
-    void end() { weights_ = nullptr; shared_computed_ = false; }
+    void begin(const float* weights, int token_begin, int tokens, bool allow_shared = true);
+    void end() { weights_ = nullptr; shared_computed_ = false; allow_shared_ = false; }
     bool shared_offload_layer(int64_t layer) const noexcept;
     bool shared_computed() const noexcept { return shared_computed_; }
+    bool shared_allowed() const noexcept { return allow_shared_; }
     void copy_rows(float* dst, const float* src, int token_begin, int tokens,
                    const int32_t* hit_rows, const int32_t* count, void* stream) const;
     void combine(float* dst, float* scratch, int token_begin, int tokens,
@@ -92,6 +93,7 @@ private:
     const float* weights_ = nullptr;
     int token_begin_ = 0, tokens_ = 0;
     bool shared_computed_ = false;
+    bool allow_shared_ = false;
     bool host_only_ = false;   // h_sum_ is caller-owned (init_host_only): never cudaFreeHost it
 };
 } // namespace strata::core

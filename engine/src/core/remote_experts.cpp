@@ -1649,10 +1649,11 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
     hd->out_mode = bl_per_token_ ? seabraid::kOutPerToken : seabraid::kOutPerPick;
     hd->out_rows = -1;   // a stale count from the previous request must never pass the check in seabraid_helper_finish()
     const bool already_sh = remote_opt_ != nullptr && remote_opt_->shared_computed();
+    const bool graph_allows_sh = remote_opt_ == nullptr || remote_opt_->shared_allowed();
     const bool req_shared = strata::core::should_request_shared_expert(
         strata::core::decode_shared_helper_enabled(),
         bl_version_ >= 12 && bl_shared_cap_ == seabraid::kSharedCapDecode,
-        bl_shared_layers_mask_, layer, bl_per_token_, /*will_submit=*/true, already_sh) &&
+        bl_shared_layers_mask_, layer, bl_per_token_, /*will_submit=*/true, already_sh, graph_allows_sh) &&
         (2 * n_tok <= CAP);
     bl_req_shared_ = req_shared;
     hd->req_flags = req_shared ? seabraid::kReqSharedExpert : 0u;
