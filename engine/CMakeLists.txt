@@ -564,6 +564,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME seabraid_hot_share_test COMMAND seabraid_hot_share_test)
   add_executable(decode_shared_tc_host_test tests/kernels/decode_shared_tc_host_test.cpp)
   add_test(NAME decode_shared_tc_host_test COMMAND decode_shared_tc_host_test)
+  add_executable(decode_shared_fuse_host_test tests/kernels/decode_shared_fuse_host_test.cpp)
+  add_test(NAME decode_shared_fuse_host_test COMMAND decode_shared_fuse_host_test)
 
   # N-card ladder M3: the expert ownership map and its prepare/commit/abort transition on fake cards (host only, no GPU)
   add_executable(ownership_map_test tests/core/ownership_map_test.cpp src/core/ownership_map.cpp)

@@ -13,6 +13,10 @@
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "decode_shared_options.hpp"
+#if !defined(__HIPCC__)
+#include "decode_shared_scale.cuh"
+#include "strata/core/dispatch_stats.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -987,10 +991,10 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //   - Compute phase: warp w (0..7) owns sub-block b = w (32 elements of the 256-elem superblock), executing just ONE
 //     mma.m16n8k32.s8 (or two m16n8k16 for Q6_K) per 8-token tile!
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
-template <int GTYPE, int NTILES, bool PAIR = false>
+template <int GTYPE, int NTILES, bool PAIR = false, bool SCALE = false>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
-    int n_in, int n_out, int T, const uint8_t* __restrict__ up = nullptr) {
+    int n_in, int n_out, int T, const uint8_t* __restrict__ up = nullptr, const float* __restrict__ g_scalar = nullptr) {
 #if STRATA_DENSE_I8_SM80
     static_assert(!PAIR || GTYPE == kTypeQ8_0);
     constexpr int MAX_T = NTILES * 8;
@@ -1452,11 +1456,12 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                 for (int w = K_SPLIT; w < 8; ++w) up_sum += s_red[w][tk][lr];
                 sum = __fmul_rn(__fdividef(sum, __fadd_rn(1.0f, __expf(-sum))), up_sum);
             }
+            if constexpr (SCALE) sum = decode_shared::sigmoid_scale(sum, g_scalar[tk]);
             y[(size_t) tk * n_out + row] = sum;
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) up;
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) up; (void) g_scalar;
 #endif
 }
 
@@ -1807,6 +1812,25 @@ bool dense_i8_tc_pair_swiglu(const void* gate, const void* up, const void* xq, f
         throw std::runtime_error(std::string("dense_i8_tc_pair_swiglu: ") + cudaGetErrorString(err));
     return true;
 }
+
+#if !defined(__HIPCC__)
+void decode_shared_down_tc(const void* weights, const void* xq, float* y, const float* g, int n_tok, void* stream) {
+    constexpr int n_in = 640, n_out = 2560;
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(xq);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (n_tok <= 8)
+        dense_i8_tc_decode_ksplit_kernel<kTypeQ8_0, 1, false, true>
+            <<<n_out / 16, 256, 0, s>>>(w, x, y, n_in, n_out, n_tok, nullptr, g);
+    else
+        dense_i8_tc_decode_ksplit_kernel<kTypeQ8_0, 2, false, true>
+            <<<n_out / 16, 256, 0, s>>>(w, x, y, n_in, n_out, n_tok, nullptr, g);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("decode_shared_down_tc: ") + cudaGetErrorString(err));
+    strata::dispatch::kernel(strata::dispatch::kDense, 30, kTypeQ8_0, n_in, n_out, n_tok);
+}
+#endif
 
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K) {
     return (size_t) T * (size_t) (K / 32) * sizeof(Q81Block);
