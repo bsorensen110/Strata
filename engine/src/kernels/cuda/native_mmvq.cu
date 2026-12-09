@@ -1574,8 +1574,12 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     if constexpr (NCOLS == 1) {
-        const unsigned pad_blocks = (unsigned(n_out) + ROWS - 1) / ROWS;
-        if (blockIdx.x >= pad_blocks * (PAIR ? 2u : 1u)) return;   // grid_pad's empty blocks
+        if constexpr (SWIGLU_PAIR) {
+            if (blockIdx.x >= unsigned(n_out)) return;   // grid_pad's empty blocks
+        } else {
+            const unsigned pad_blocks = (unsigned(n_out) + ROWS - 1) / ROWS;
+            if (blockIdx.x >= pad_blocks * (PAIR ? 2u : 1u)) return;   // grid_pad's empty blocks
+        }
     }
 
     int bxi = int(blockIdx.x);
@@ -4165,7 +4169,7 @@ void q8_0_pair_swiglu_launch(const Q80Block* w1, const Q80Block* w2, const Q81Bl
                              int n_in, int n_out, cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
-    const dim3 grid = NCOLS == 1 ? dim3(grid_pad((unsigned(n_out) + 1) / 2, WARP * WARPS, 1)) : dim3(unsigned(n_out));
+    const dim3 grid = NCOLS == 1 ? dim3(grid_pad(unsigned(n_out), WARP * WARPS, 1)) : dim3(unsigned(n_out));
     native_mmvq_multi_kernel<F, NCOLS, WARPS, 2, false, true, false, true><<<grid, threads, 0, s>>>(
         w1, x, y_swiglu, n_in, n_out, w2, nullptr);
 }
