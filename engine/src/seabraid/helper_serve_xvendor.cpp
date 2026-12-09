@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <thread>
 
@@ -23,6 +24,14 @@ namespace {
 bool remote_profile_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("STRATA_REMOTE_PROFILE");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+bool decode_shared_reg_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_DECODE_SHARED_REG");
         return value != nullptr && value[0] == '1' && value[1] == '\0';
     }();
     return enabled;
@@ -131,12 +140,76 @@ void apply_ada_defaults(int device) {
 }
 #endif
 
+// Pin the seabraid shm channel once at helper startup when STRATA_DECODE_SHARED_REG=1 so
+// DecodeSharedTier H2D/D2H transfers DMA directly instead of bouncing through a pageable copy.
+// Fail-open on any CUDA error; unregister best-effort on clean teardown before Channel::unmap().
+class ChannelHostRegGuard {
+public:
+    ChannelHostRegGuard(int device, void* region, size_t bytes) noexcept {
+        if (!decode_shared_reg_enabled()) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (region == nullptr || bytes == 0) {
+            std::fprintf(stderr,
+                         "seabraid-helper: WARNING decode-shared channel cudaHostRegister(%zu bytes) skipped (null/empty region); continuing on pageable path\n",
+                         bytes);
+            return;
+        }
+        DeviceScope scope(device);
+        if (!scope.ok()) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr,
+                         "seabraid-helper: WARNING decode-shared channel cudaHostRegister(%zu bytes) failed (%s); continuing on pageable path\n",
+                         bytes, cudaGetErrorString(scope.status));
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const cudaError_t st = cudaHostRegister(region, bytes, cudaHostRegisterDefault);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (st == cudaSuccess) {
+            device_ = device;
+            region_ = region;
+            registered_ = true;
+            std::fprintf(stderr, "seabraid-helper: decode-shared channel pinned (%zu bytes in %.2f ms)\n",
+                         bytes, ms);
+        } else {
+            (void) cudaGetLastError();
+            std::fprintf(stderr,
+                         "seabraid-helper: WARNING decode-shared channel cudaHostRegister(%zu bytes) failed (%s); continuing on pageable path\n",
+                         bytes, cudaGetErrorString(st));
+        }
+#else
+        (void) device;
+        (void) region;
+        (void) bytes;
+#endif
+    }
+
+    ~ChannelHostRegGuard() noexcept {
+        if (!registered_) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        DeviceScope scope(device_);
+        (void) cudaHostUnregister(region_);
+        (void) cudaGetLastError();
+#endif
+    }
+
+    ChannelHostRegGuard(const ChannelHostRegGuard&) = delete;
+    ChannelHostRegGuard& operator=(const ChannelHostRegGuard&) = delete;
+
+private:
+    int device_ = -1;
+    void* region_ = nullptr;
+    bool registered_ = false;
+};
+
 }  // namespace
 
 void serve_plans(Session& s) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     apply_ada_defaults(s.args.device);
 #endif
+    ChannelHostRegGuard channel_reg(s.args.device, s.ch.region(), s.ch.bytes());
+    DecodeSharedStatsScope shared_stats_scope(s.shared_stats, stderr);
     while (!g_stop) {
         if (!Channel::wait([&] { return g_stop || s.h->state.load(std::memory_order_acquire) == kPlanReady; }, 0) || g_stop)
             break;
