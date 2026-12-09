@@ -26,6 +26,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_wmma_gfx12.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "decode_shared_options.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -4186,6 +4187,12 @@ bool native_mmvq_pair_swiglu(int ggml_type, const void* w_gate, const void* w_up
         return false;
     const auto& reg = q8_packed_registry();
     if (reg.count(w_gate) || reg.count(w_up)) return false;
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 8
+    static const bool tc9_16 = decode_shared::enabled(std::getenv("STRATA_DECODE_SHARED_TC9_16"));
+    if (tc9_16 && ncols >= 9 && ncols <= 16 && n_in == 2560 && n_out == 640 &&
+        dense_i8_tc_pair_swiglu(w_gate, w_up, x_q8_1, y_swiglu, n_in, n_out, ncols, stream))
+        return true;
+#endif
     const auto* a = static_cast<const Q80Block*>(w_gate);
     const auto* b = static_cast<const Q80Block*>(w_up);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
