@@ -36,6 +36,25 @@ extern "C" int strata_hybrid_hip_index(int ordinal);
 namespace strata::core {
 class RemoteExpertOpt;
 
+/// D4 (STRATA_PREFILL_REMOTE_COMPUTE) prompt-read modes:
+///   Off (0):       D4 prompt path off entirely.
+///   Model (1):     per-chunk byte/time model decides compute vs lend.
+///   Always (2):    compute every eligible chunk (arms).
+///   NoCompute (3): prompt compute on the expert card is OFF; every prompt chunk reads locally and lends.
+///                  Keeps the helper's DECODE tier and batch/concurrent-read admission intact.  The helper's
+///                  --prefill-tokens host RAM is then unused (reclaiming it means restarting the helper with 0).
+enum class D4PfMode : int { Off = 0, Model = 1, Always = 2, NoCompute = 3 };
+
+inline constexpr D4PfMode d4_pf_mode_from_env(int raw) noexcept {
+    switch (raw) {
+        case 0: return D4PfMode::Off;
+        case 1: return D4PfMode::Model;
+        case 2: return D4PfMode::Always;
+        case 3: return D4PfMode::NoCompute;
+        default: return D4PfMode::Model;
+    }
+}
+
 struct SeabraidFileFacts {
     int32_t io = 0, count = 0;
     uint64_t table_id = 0, direct_bytes = 0, buffered_bytes = 0, reads = 0;
@@ -65,6 +84,13 @@ inline constexpr bool fused_native_reduce_eligible(const FusedNativeReduceSpec& 
            fused_native_reduce_type_ok(s.d_type);
 }
 
+namespace seabraid_hot_mirror {
+enum class HelperState;
+struct PlacementCaps;
+struct Request;
+struct Residency;
+}
+
 /// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all
 /// dense weights and state; results return through the existing pinned CPU rows.
 class RemoteExperts {
@@ -85,6 +111,10 @@ public:
                        int slots, int64_t layers, int64_t experts,
                        const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
                        std::vector<uint8_t>& claimed, std::string& err);
+    bool open_seabraid_mirrors(int slots, int64_t layers, int64_t experts,
+                              const std::vector<std::pair<int32_t, int32_t>>& ranked, size_t profile_entries,
+                              const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed,
+                              std::string& err, bool auto_size, const seabraid_hot_mirror::PlacementCaps& caps);
     void close();
     void disable_seabraid() noexcept;
 
@@ -92,7 +122,11 @@ public:
     /// or null on the one-token path. Entries already served on CUDA0 are excluded.
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
-               std::string& err, const float* router_weights = nullptr, const uint8_t* helper_skip = nullptr);
+               std::string& err, const float* router_weights = nullptr, const uint8_t* helper_skip = nullptr,
+               seabraid_hot_mirror::Request* mirror = nullptr);
+    seabraid_hot_mirror::HelperState hot_mirror_residency(int64_t layer, int64_t n_tok, int64_t k,
+        const int32_t* ids, const int32_t* primary_res, seabraid_hot_mirror::Residency* residency) const;
+    bool hot_mirror_fault_exercised() const { return bl_mirror_fault_exercised_; }
     bool owns(int64_t index) const {
         if (private_rows_lost_) return private_lost_.owns((size_t) index);
         if (seabraid_) return seabraid_owns((size_t) index);
@@ -100,7 +134,7 @@ public:
     }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const;
-    /// Physical residency without the placement publisher's executor filter.
+    /// Physical residency, including mirrors and without the placement publisher's executor filter.
     bool physically_holds(int64_t layer, int32_t expert) const;
     /// Bind this process tier to its fixed rung in the placement publisher.
     void attach_view(const seabraid::strata_adapter::ExecutorView* view, uint8_t rung) {
@@ -132,6 +166,7 @@ public:
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
     int64_t resident() const { return bl_ || seabraid_ ? bl_resident_ : cache_.resident(); }
+    int64_t resident_without_mirrors() const;
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
     double gib() const { return bl_ ? bl_gib_ : (seabraid_ ? 0.0 : cache_.gib()); }
@@ -254,15 +289,20 @@ public:
 
     /// D7 call site (seabraid/retier_loop.hpp) reads these at a window boundary to snapshot the helper's residency for
     /// the planner.  ENGINE THREAD ONLY: seabraid_retier rewrites bl_held_ on that thread, unsynchronised.
-    /// What the helper holds as this engine last adopted it: n_layers * n_expert, layer-major, nonzero = held.
+    /// Physical residency, not ownership: n_layers * n_expert, layer-major. Static mirror sessions prohibit D7.
     const std::vector<uint8_t>& seabraid_held() const { return bl_held_; }
     /// Helper slots a kTierLoad can still take: the slots the plan filled (the cache never grows past them) minus what
     /// is held now, never negative.  Every SWAP keeps the count, so on a full helper this is 0 for good.
     int64_t seabraid_free_slots() const;
+    /// v12 decode shared-expert offload: mask of layers 0..63 where helper holds shared-expert weights (0 when off/v11).
+    uint64_t shared_layers_mask() const noexcept;
+    bool shared_layer_offloadable(int64_t layer) const noexcept;
+    bool last_shared_computed() const noexcept { return bl_resp_shared_; }
 
 private:
     friend class RemoteExpertOpt;
     friend class RemoteExpertsConcurrencyTestAccess;
+    friend class RemotePrefillTestAccess;
     enum ProfileGpuStage : size_t { profile_h2d, profile_quant, profile_grouped, profile_reduce, profile_d2h, profile_gpu_stages };
     bool profile_event_record(ProfileGpuStage stage, bool end, cudaStream_t stream, std::string& err);
     bool profile_collect_gpu(std::string& err);
@@ -286,14 +326,18 @@ private:
     // seabraid (device >= seabraid::kDeviceBase): the helper process's channel, what it holds, and a pending request
     bool seabraid_open(int slots, int64_t layers, int64_t experts,
                       const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-                      std::vector<uint8_t>& claimed, std::string& err, bool auto_size);
+                      ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err, bool auto_size,
+                      const seabraid_hot_mirror::PlacementCaps* caps = nullptr, size_t profile_entries = 0);
+    bool seabraid_request_blobs(seabraid::Channel& ch, int count, uint64_t& seq);
     /// D7: open() for a channel whose helper is already gone: a closed card (code 6) with the channel mapped, nothing published.
     bool seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, int64_t layers, int64_t experts, const std::string& why);
     bool seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                       const int32_t* kind, const int32_t* primary_res, const uint8_t* helper_skip, std::string& err);
+                       const int32_t* kind, const int32_t* primary_res, const uint8_t* helper_skip, std::string& err,
+                       seabraid_hot_mirror::Request* mirror);
     bool begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                     int64_t k, const int32_t* kind, const int32_t* primary_res,
-                    std::string& err, const float* router_weights, const uint8_t* helper_skip);
+                    std::string& err, const float* router_weights, const uint8_t* helper_skip,
+                    seabraid_hot_mirror::Request* mirror);
     bool finish_impl(float* out, std::string& err);
     struct DecodeGraphSnapshot {
         const void* stream = nullptr;
@@ -379,7 +423,8 @@ private:
     /// Watches the helper's pid + start time (pidfd + /proc stat, no signal ever sent): sets one atomic when it exits (D1/D2).
     std::unique_ptr<seabraid::PeerWatch> watch_;
     std::string bl_name_;                  ///< the channel's name, for the log lines that name the helper
-    std::vector<uint8_t> bl_held_;
+    std::vector<uint8_t> bl_held_;          ///< physical read-back; only non-mirrors are exclusive claims
+    std::vector<uint8_t> bl_mirror_;        ///< verified startup copies; only an explicit, exact mixed claim may use them
     mutable std::shared_mutex bl_state_mu_;
     std::atomic<int> bl_closed_{0};        ///< see seabraid_closed(); atomic: the prompt path's stager reads holds() off-thread
     std::atomic<int> bl_off_{0};           ///< a loss code recorded off the engine thread, see bl_note_loss()
@@ -396,7 +441,13 @@ private:
     int64_t bl_resident_ = 0;
     double bl_gib_ = 0;
     bool bl_pending_ = false;
+    bool bl_mirror_reject_reply_ = false, bl_mirror_fault_exercised_ = false;
     bool bl_per_token_ = false;            ///< the request in flight asked for kOutPerToken (--remote-expert-opt): finish() checks the echo
+    uint32_t bl_version_ = 0;              ///< v12+: helper channel protocol version observed at attach
+    uint32_t bl_shared_cap_ = 0;           ///< v12+: helper shared_cap (kSharedCapOff / kSharedCapDecode)
+    uint64_t bl_shared_layers_mask_ = 0;   ///< v12+: helper resident shared-expert layers (0..63)
+    bool bl_req_shared_ = false;           ///< v12+: current in-flight request set kReqSharedExpert
+    bool bl_resp_shared_ = false;          ///< v12+: last finished request echoed kRespSharedExpert
     int64_t bl_ntok_ = 0;                  ///< its n_tok: the rows the helper must report
     int64_t bl_npick_ = 0;                 ///< n_tok * k: the rows a per-pick answer must report
     std::vector<float> bl_reply_;           ///< Engine-owned scratch; reused across layers, packed by original_row_ in per-pick mode.
@@ -415,7 +466,7 @@ private:
     uint64_t pf_seq_ = 0;
     double pf_share_ = -1, pf_rate_ = 0, pf_lend_Bps_ = 0, pf_wire_Bps_ = 0, pf_layer_s_ = 0;
     double pf_deadline_s_ = 60.0;
-    int pf_mode_ = 0;                           ///< 1: the model decides per chunk; 2: compute every eligible chunk (arms)
+    int pf_mode_ = 0;                           ///< D4PfMode: 1 model, 2 always, 3 no-compute (0 off)
     int64_t pf_picks_ = 0, pf_slots_ = 0;       ///< measured share: picks asked / pick slots offered, all requests
     bool pf_range(std::string& err);            ///< pack + publish the range starting at pf_t0_
     // D4 expert process side: device buffers for serving (remote_prefill.cpp), made on the first request

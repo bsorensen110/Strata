@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/decode_shared_helper.hpp"
 #include "strata/seabraid/channel_names.hpp"
 #include "strata/seabraid/file_ref.hpp"
 #include "strata/seabraid/peer_watch.hpp"
@@ -6,6 +7,7 @@
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/route_hist.hpp"
+#include "strata/core/seabraid_hot_mirror.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -501,9 +503,12 @@ void RemoteExperts::close() {
         {
             std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
             bl_held_.clear();
+            bl_mirror_.clear();
             layers_present_.clear();
         }
         bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
+    bl_version_ = 0; bl_shared_cap_ = 0; bl_shared_layers_mask_ = 0;
+    bl_req_shared_ = false; bl_resp_shared_ = false;
         pf_open_ = pf_pending_ = false;   // D4: a reopened channel is checked again by prefill_open
         pf_dead_.store(false, std::memory_order_release);
         device_ = -1;
@@ -574,7 +579,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (device >= seabraid::kDeviceBase) {
         device_ = device;
         n_expert_ = experts;
-        return seabraid_open(slots, layers, experts, ranked, primary, claimed, err, auto_size);
+        return seabraid_open(slots, layers, experts, ranked, primary, source, claimed, err, auto_size);
     }
     int count = 0;
     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
@@ -718,7 +723,9 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
-                          std::string& err, const float* router_weights, const uint8_t* helper_skip) {
+                          std::string& err, const float* router_weights, const uint8_t* helper_skip,
+                          seabraid_hot_mirror::Request* mirror) {
+    if (mirror && !bl_) { err = "hot mirror: request requires the named helper"; return false; }
     const bool client = bl_ != nullptr || seabraid_ != nullptr;
     std::chrono::steady_clock::time_point profile_begin;
     if (remote_profile_ && client) profile_begin = std::chrono::steady_clock::now();
@@ -734,13 +741,13 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         if (remote_profile_)
             profile_add_host(&RemoteExperts::profile_lock_us_,
                              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lock_start).count());
-        if (!begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights, helper_skip)) {
+        if (!begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights, helper_skip, mirror)) {
             decode_cache_lock_.unlock();
             return false;
         }
         ok = true;
     } else {
-        ok = begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights, helper_skip);
+        ok = begin_impl(layer, x, ids, n_tok, k, kind, primary_res, err, router_weights, helper_skip, mirror);
     }
     if (remote_profile_ && client) {
         profile_add_host(&RemoteExperts::profile_client_begin_us_,
@@ -751,11 +758,12 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 
 bool RemoteExperts::begin_impl(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                                int64_t k, const int32_t* kind, const int32_t* primary_res,
-                               std::string& err, const float* router_weights, const uint8_t* helper_skip) {
+                               std::string& err, const float* router_weights, const uint8_t* helper_skip,
+                               seabraid_hot_mirror::Request* mirror) {
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point& end; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { end = std::chrono::steady_clock::now(); acc += std::chrono::duration<double, std::milli>(end - t0).count(); } } timer{ms_begin_, begin_end_};
-    if (bl_) return seabraid_helper_begin(layer, x, ids, n_tok, k, kind, primary_res, helper_skip, err);
+    if (bl_) return seabraid_helper_begin(layer, x, ids, n_tok, k, kind, primary_res, helper_skip, err, mirror);
     if (seabraid_) return seabraid_begin(layer, x, ids, n_tok, k, router_weights, kind, primary_res, helper_skip, err);
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
@@ -1279,9 +1287,20 @@ bool RemoteExperts::tier_verify(int layer, int expert, const uint8_t* blob, std:
 }
 
 // ---- seabraid: the tier lives in a helper process (another GPU vendor), reached over shared memory -------------
+bool RemoteExperts::open_seabraid_mirrors(int slots, int64_t layers, int64_t experts,
+                                         const std::vector<std::pair<int32_t, int32_t>>& ranked, size_t profile_entries,
+                                         const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed,
+                                         std::string& err, bool auto_size, const seabraid_hot_mirror::PlacementCaps& caps) {
+    close();
+    device_ = seabraid::kDeviceBase;
+    n_expert_ = experts;
+    return seabraid_open(slots, layers, experts, ranked, primary, source, claimed, err, auto_size, &caps, profile_entries);
+}
+
 bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
                                  const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-                                 std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+                                 ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err, bool auto_size,
+                                 const seabraid_hot_mirror::PlacementCaps* caps, size_t profile_entries) {
     if (slots <= 0 || ranked.empty() || layers <= 0 || experts <= 0 ||
         claimed.size() != (size_t) layers * (size_t) experts) {
         err = "seabraid: need ranked experts and a positive slot count"; device_ = -1; return false;
@@ -1305,11 +1324,15 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
     // is dead at start is the same fact as one lost a second after start whatever state its last engine left (kShutdown after a
     // graceful stop, kLoaded or kFailed after a SIGKILL), and refusing on the state first turned that fact into a dead engine (live run S9a).
     auto fail = [&](const std::string& msg) { err = msg; device_ = -1; watch_.reset(); return false; };
+    auto absent = [&](const std::string& why) {
+        if (caps) return fail("seabraid hot mirror: helper unavailable: " + why);
+        watch_.reset();
+        return seabraid_open_closed(std::move(ch), layers, experts, why);
+    };
     {
         auto w = std::make_unique<seabraid::PeerWatch>();
         std::string why;
-        if (!w->start(hd->helper_pid, hd->helper_start, why))
-            return seabraid_open_closed(std::move(ch), layers, experts, why);
+        if (!w->start(hd->helper_pid, hd->helper_start, why)) return absent(why);
         watch_ = std::move(w);
     }
     uint32_t st = hd->state.load(std::memory_order_acquire);   // the acquire: helper_pid/helper_start above are complete after it (D9)
@@ -1317,7 +1340,7 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         // A LIVE helper reads kShutdown for as long as its plan_over() takes to put kHelperUp back (helper_serve.cpp), so it is
         // waited for, bounded; a helper that dies meanwhile ends the wait through bl_wait and opens closed like any dead one.
         bl_wait([&] { return hd->state.load(std::memory_order_acquire) != seabraid::kShutdown; }, 30);
-        if (bl_loss_code() != 0) { watch_.reset(); return seabraid_open_closed(std::move(ch), layers, experts, "it exited while the last engine's session was ending"); }
+        if (bl_loss_code() != 0) return absent("it exited while the last engine's session was ending");
         st = hd->state.load(std::memory_order_acquire);
     }
     // kHelperUp: fresh.  kLoaded / kFailed: an earlier engine died without kShutdown; the helper reloads on a new plan.
@@ -1326,6 +1349,18 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
     if (st != seabraid::kHelperUp) std::fprintf(stderr, "seabraid: the helper still held an earlier engine's plan; replacing it\n");
     // The same selection as the in-process tier: ranked order, nothing the primary or another tier holds.
     const auto& lay = strata::kernels::cpu::expert_layout();
+    auto slot_bytes = [&](int32_t layer) -> uint64_t {
+        return lay.native ? (lay.blob_bytes(layer) + 255) / 256 * 256 : lay.max_blob;
+    };
+    if (caps) {
+        if (!caps->valid() || profile_entries == 0 || profile_entries > ranked.size() ||
+            !lay.native || lay.n_layers != layers || lay.n_expert != experts || !remote_opt_ ||
+            (hd->version != 11 && hd->version != seabraid::kVersion) || hd->engine != seabraid::kEngineQwen ||
+            hd->spec_layers != 0 || hd->spec_files != 0)
+            return fail("seabraid hot mirror: requires a frozen native profile and the named v11/v12 weighted helper");
+        if (ch->limits().blob_max != (int64_t) lay.max_blob)
+            return fail("seabraid hot mirror: helper and primary native blob sizes differ");
+    }
     const uint64_t free_bytes = (uint64_t) (hd->free_gib * 1073741824.0);
     uint64_t needed = 0;
     std::vector<uint8_t> picked(claimed.size(), 0);
@@ -1335,7 +1370,7 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
         const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
         if (primary.slot_of(pair.first, pair.second) >= 0 || claimed[index] || picked[index]) continue;
-        const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
+        const uint64_t bytes = slot_bytes(pair.first);
         if (auto_size && needed + bytes + (512ull << 20) > free_bytes) break;
         plan[2 * count] = pair.first;
         plan[2 * count + 1] = pair.second;
@@ -1345,6 +1380,27 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
         if (count >= slots) break;
     }
     if (count == 0) return fail("seabraid: no unclaimed expert fits the helper");
+    namespace mirror = seabraid_hot_mirror;
+    mirror::Placement placement;
+    std::vector<uint8_t> requested_mirrors;
+    const auto cell = [&](const mirror::ExpertId& id) { return (size_t) id.first * (size_t) experts + (size_t) id.second; };
+    if (caps) {
+        std::vector<mirror::ExpertId> legacy;
+        legacy.reserve((size_t) count);
+        for (int64_t i = 0; i < count; ++i) legacy.emplace_back(plan[2 * i], plan[2 * i + 1]);
+        placement = mirror::place(std::span(ranked).first(profile_entries), legacy, (size_t) layers, *caps,
+                                  [&](const mirror::ExpertId& id) {
+                                      return id.second < experts && !claimed[cell(id)] && primary.slot_of(id.first, id.second) >= 0;
+                                  }, slot_bytes);
+        if (placement.replacements.empty())
+            return fail("seabraid hot mirror: no same-layer replacement fits the caps while retaining an exclusive slot");
+        requested_mirrors.assign(claimed.size(), 0);
+        for (const auto& r : placement.replacements) {
+            picked[cell(legacy[r.slot])] = 0;
+            requested_mirrors[cell(r.mirror)] = picked[cell(r.mirror)] = 1;
+            plan[2 * r.slot + 1] = r.mirror.second;  // same layer, so the legacy slot and aligned byte totals stand
+        }
+    }
     hd->plan_count = count;
     hd->plan_slots = count;
     hd->plan_auto = auto_size ? 1 : 0;
@@ -1355,20 +1411,60 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
                        return s2 == seabraid::kLoaded || s2 == seabraid::kFailed; }, 1800)) {
         // The helper died while it loaded (the watch fired) or never finished: a dead helper is a closed card (D7); only
         // the 30-minute timeout with a live helper is a refusal, because the card may still be loading.
-        if (bl_loss_code() != 0) { watch_.reset(); return seabraid_open_closed(std::move(ch), layers, experts, "it exited while loading its plan"); }
+        if (bl_loss_code() != 0) return absent("it exited while loading its plan");
         return fail("seabraid: the helper did not finish loading in 30 minutes");
     }
     if (hd->state.load() == seabraid::kFailed) return fail("seabraid helper: " + seabraid::bounded_text(hd->msg, sizeof hd->msg));
+    std::vector<uint8_t> physical;
+    if (caps) {
+        auto reject_plan = [&](const std::string& why) {
+            hd->state.store(seabraid::kShutdown, std::memory_order_release);
+            return fail("seabraid hot mirror: " + why);
+        };
+        physical.assign(ch->held(), ch->held() + picked.size());
+        if (hd->resident != count || !mirror::loaded_as_planned(picked, physical))
+            return reject_plan("helper did not load the exact replacement plan");
+        uint64_t seq = hd->blob_req_seq.load(std::memory_order_acquire);
+        for (size_t at = 0; at < placement.replacements.size();) {
+            const int n = (int) std::min<size_t>(seabraid::kBlobBatch, placement.replacements.size() - at);
+            for (int i = 0; i < n; ++i) {
+                const auto& id = placement.replacements[at + i].mirror;
+                hd->blob_layer[i] = id.first;
+                hd->blob_expert[i] = id.second;
+            }
+            const bool answered = seabraid_request_blobs(*ch, n, seq);
+            if (bl_loss_code() != 0) return reject_plan("helper lost during native blob read-back");
+            if (!answered) return reject_plan("native blob read-back timed out");
+            if (!hd->blob_ok) return reject_plan("helper rejected native blob read-back");
+            for (int i = 0; i < n; ++i) {
+                const auto& [l, e] = placement.replacements[at + i].mirror;
+                const uint8_t* native = source.blob_stable(l, e);
+                if (!hd->blob_hit[i] || !native || std::memcmp(native, ch->blob(i), (size_t) lay.blob_bytes(l)) != 0)
+                    return reject_plan("native blob read-back mismatch at layer " + std::to_string(l) +
+                                       ", expert " + std::to_string(e));
+            }
+            at += (size_t) n;
+        }
+        if (bl_loss_code() != 0 || hd->state.load(std::memory_order_acquire) != seabraid::kLoaded)
+            return reject_plan("helper lost its loaded plan before placement publication");
+    }
     {
         std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
-        bl_held_.assign(ch->held(), ch->held() + (size_t) layers * (size_t) experts);
+        if (caps) {
+            bl_held_ = std::move(physical);
+            bl_mirror_ = std::move(requested_mirrors);
+        } else {
+            bl_held_.assign(ch->held(), ch->held() + (size_t) layers * (size_t) experts);
+        }
         layers_present_.assign((size_t) layers, 0);
         for (int64_t l = 0; l < layers; ++l)
-            for (int64_t e = 0; e < experts; ++e)
-                if (bl_held_[(size_t) l * (size_t) experts + (size_t) e]) {
+            for (int64_t e = 0; e < experts; ++e) {
+                const size_t i = (size_t) l * (size_t) experts + (size_t) e;
+                if (bl_held_[i] && (!caps || !bl_mirror_[i])) {
                     layers_present_[(size_t) l] = 1;
-                    claimed[(size_t) l * (size_t) experts + (size_t) e] = 1;
+                    claimed[i] = 1;
                 }
+            }
     }
     bl_resident_ = hd->resident;
     bl_gib_ = hd->gib;
@@ -1378,13 +1474,38 @@ bool RemoteExperts::seabraid_open(int slots, int64_t layers, int64_t experts,
     bl_seq_ = hd->req_seq.load(std::memory_order_acquire);
     bl_blob_seq_ = hd->blob_req_seq.load(std::memory_order_acquire);
     bl_pending_ = false;
-    {   // the channel's blob slots must hold this engine's largest blob
+    bl_version_ = hd->version;
+    bl_req_shared_ = false;
+    bl_resp_shared_ = false;
+    {
+        const auto sh_caps = strata::core::negotiate_shared_helper(
+            strata::core::decode_shared_helper_enabled(), hd->version, hd->shared_cap, hd->shared_layers_mask);
+        if (sh_caps.active) {
+            bl_shared_cap_ = hd->shared_cap;
+            bl_shared_layers_mask_ = sh_caps.mask;
+            std::fprintf(stderr, "seabraid: decode shared-expert offload enabled on %s (v%u, shared_layers_mask=0x%llx)\n",
+                         name.c_str(), hd->version, (unsigned long long) bl_shared_layers_mask_);
+        } else {
+            bl_shared_cap_ = 0;
+            bl_shared_layers_mask_ = 0;
+            if (sh_caps.v11_downgrade_note) {
+                std::fprintf(stderr,
+                             "seabraid: decode shared-expert offload requested, but helper on %s is v%u (shared_cap=%u); using primary shared path\n",
+                             name.c_str(), hd->version, hd->shared_cap);
+            }
+        }
+    }
+    if (!caps) {   // the static path already checked the exact blob size before sending its plan
         int64_t need = 0;
         for (int64_t l = 0; l < layers; ++l) need = std::max<int64_t>(need, (int64_t) lay.blob_bytes(l));
         if (ch->limits().blob_max < need) return fail("seabraid: the helper's blob slots are smaller than this model's blobs");
     }
     bl_thread_ = std::this_thread::get_id();   // the fence asserts against this
     bl_ = std::move(ch);
+    if (caps)
+        std::fprintf(stderr, "seabraid hot mirror: static placement; physical=%lld exclusive=%lld verified_mirrors=%zu mirror_bytes=%llu\n",
+                     (long long) count, (long long) (count - (int64_t) placement.replacements.size()),
+                     placement.replacements.size(), (unsigned long long) placement.bytes);
     return true;
 }
 
@@ -1401,6 +1522,8 @@ bool RemoteExperts::seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, 
     owned_.resize(CAP);
     original_row_.reserve(CAP);
     bl_resident_ = 0; bl_gib_ = 0; bl_pending_ = false;
+    bl_version_ = 0; bl_shared_cap_ = 0; bl_shared_layers_mask_ = 0;
+    bl_req_shared_ = false; bl_resp_shared_ = false;
     computed_ = 0; launched_layers_ = 0; returned_bytes_ = full_row_bytes_ = 0;
     bl_seq_ = ch->header()->req_seq.load(std::memory_order_acquire);
     bl_blob_seq_ = ch->header()->blob_req_seq.load(std::memory_order_acquire);
@@ -1410,9 +1533,29 @@ bool RemoteExperts::seabraid_open_closed(std::unique_ptr<seabraid::Channel> ch, 
     return true;
 }
 
+seabraid_hot_mirror::HelperState RemoteExperts::hot_mirror_residency(int64_t layer, int64_t n_tok, int64_t k,
+    const int32_t* ids, const int32_t* primary_res, seabraid_hot_mirror::Residency* residency) const {
+    using seabraid_hot_mirror::HelperState;
+    if (!bl_ || placement_view_ || !remote_opt_ || !remote_opt_->active() || remote_opt_->tokens_ != n_tok ||
+        primary_res == nullptr || k != 10 || n_tok <= 1 || n_tok > strata::kernels::kWindowMaxT ||
+        layer < 0 || (size_t) layer >= layers_present_.size()) return HelperState::Inactive;
+    if (bl_pending_) return HelperState::Busy;
+    if (bl_fenced_ || seabraid_closed() != 0) return HelperState::Fenced;
+    std::shared_lock<std::shared_mutex> lock(bl_state_mu_);
+    if (bl_mirror_.empty()) return HelperState::Inactive;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    for (int64_t i = 0; i < n_tok * k; ++i) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        residency[e] = {primary_res[base + e] >= 0, holds_locked(layer, e),
+                        bl_mirror_[base + e] && physically_holds_locked(layer, e), 0};
+    }
+    return HelperState::Ready;
+}
+
 bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                                   const int32_t* kind, const int32_t* primary_res, const uint8_t* helper_skip,
-                                  std::string& err) {
+                                  std::string& err, seabraid_hot_mirror::Request* mirror) {
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != 10 || layer < 0 ||
         (size_t) layer >= layers_present_.size()) {
@@ -1431,12 +1574,16 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     original_row_.clear();
     bl_rows_lost_ = false;
+    bl_req_shared_ = false;
+    bl_resp_shared_ = false;
+    bl_mirror_reject_reply_ = bl_mirror_fault_exercised_ = false;
     // An idle death (or a loss the stager saw) is found here, at the engine thread's next request: close now, so layers_present_
     // is zero and this request owns nothing (D3: only this thread rewrites the held bitmaps).
     if (const int closed = seabraid_closed(); closed != 0 && bl_closed_.load(std::memory_order_relaxed) == 0)
         seabraid_lose(closed, closed == 3 ? "the helper on " + bl_name_ + " exited (found at the next layer request)"
                                          : "lost on the prompt path (logged there)");
     int32_t* sid = bl_->ids();
+    if (mirror) mirror->submission = mirror->offer.confirm_submission(false, {});
     {
         std::shared_lock<std::shared_mutex> state_lock(bl_state_mu_);
         if (!layers_present_[(size_t) layer]) return true;
@@ -1449,6 +1596,31 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
             owned_[(size_t) i] = 1;
             sid[i] = e;
             original_row_.push_back((int32_t) i);
+        }
+        if (mirror && !original_row_.empty() && !bl_mirror_.empty() && !placement_view_ &&
+            kind && primary_res && remote_opt_ && remote_opt_->active() && remote_opt_->tokens_ == n_tok) {
+            std::array<uint8_t, CAP> staged;
+            std::copy_n(owned_.data(), n, staged.data());
+            const size_t base = (size_t) layer * (size_t) n_expert_;
+            for (const int32_t i : mirror->offer.mirror_rows) {
+                if (i < 0 || i >= n || kind[i] != 0 || (helper_skip && helper_skip[i])) continue;
+                const int32_t e = ids[i];
+                if (e >= 0 && e < n_expert_ && primary_res[base + e] >= 0 && bl_mirror_[base + e] &&
+                    physically_holds_locked(layer, e)) staged[i] = 1;
+            }
+            const auto verified = mirror->offer.confirm_submission(true, {staged.data(), (size_t) n});
+            if (verified.exact) {
+                // The exact staged mask is the source of the wire IDs, weights and owns(). On a mismatch
+                // nothing mixed is posted: retain the untouched legacy-exclusive claim in this same begin.
+                std::copy_n(staged.data(), n, owned_.data());
+                original_row_.clear();
+                for (int32_t i = 0; i < n; ++i) {
+                    sid[i] = staged[i] ? ids[i] : -1;
+                    if (staged[i]) original_row_.push_back(i);
+                }
+                mirror->submission = verified;
+                bl_mirror_reject_reply_ = mirror->reject_reply;
+            }
         }
     }
     if (original_row_.empty()) {
@@ -1476,6 +1648,16 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
     }
     hd->out_mode = bl_per_token_ ? seabraid::kOutPerToken : seabraid::kOutPerPick;
     hd->out_rows = -1;   // a stale count from the previous request must never pass the check in seabraid_helper_finish()
+    const bool already_sh = remote_opt_ != nullptr && remote_opt_->shared_computed();
+    const bool graph_allows_sh = remote_opt_ == nullptr || remote_opt_->shared_allowed();
+    const bool req_shared = strata::core::should_request_shared_expert(
+        strata::core::decode_shared_helper_enabled(),
+        bl_version_ >= 12 && bl_shared_cap_ == seabraid::kSharedCapDecode,
+        bl_shared_layers_mask_, layer, bl_per_token_, /*will_submit=*/true, already_sh, graph_allows_sh) &&
+        (2 * n_tok <= CAP);
+    bl_req_shared_ = req_shared;
+    hd->req_flags = req_shared ? seabraid::kReqSharedExpert : 0u;
+    hd->resp_flags = 0u;
     bl_npick_ = n;
     hd->layer = layer; hd->n_tok = n_tok; hd->k = k;
     hd->req_seq.store(++bl_seq_, std::memory_order_release);
@@ -1489,7 +1671,7 @@ bool RemoteExperts::seabraid_helper_begin(int64_t layer, const float* x, const i
 }
 
 bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
-    if (!bl_pending_) return true;
+    if (!bl_pending_) { bl_resp_shared_ = false; return true; }
     const auto w0 = std::chrono::steady_clock::now();
     if (RouteHist::get().on()) ms_own_ += std::chrono::duration<double, std::milli>(w0 - begin_end_).count();
     seabraid::Header* hd = bl_->header();
@@ -1518,7 +1700,7 @@ bool RemoteExperts::seabraid_helper_finish(float* out, std::string& err) {
 
 void RemoteExperts::seabraid_copy_reply() {
     // Copy only rows the protocol defines. A helper leaves unowned per-pick rows untouched.
-    const size_t count = bl_per_token_ ? (size_t) bl_ntok_ : original_row_.size();
+    const size_t count = bl_per_token_ ? (size_t) (bl_resp_shared_ ? 2 * bl_ntok_ : bl_ntok_) : original_row_.size();
     bl_reply_.resize(count * H);
     if (bl_per_token_) {
         std::memcpy(bl_reply_.data(), bl_->out(), bl_reply_.size() * sizeof(float));
@@ -1531,16 +1713,34 @@ void RemoteExperts::seabraid_copy_reply() {
 void RemoteExperts::seabraid_accept_rows(float* out) {
     const auto* hd = bl_->header();
     const int32_t mode = bl_per_token_ ? seabraid::kOutPerToken : seabraid::kOutPerPick;
-    const int64_t rows = bl_per_token_ ? bl_ntok_ : bl_npick_;
-    if (hd->out_mode != mode || hd->out_rows != rows) {
-        seabraid_lose(5, "seabraid helper: answered mode " + std::to_string(hd->out_mode) + " with " + std::to_string(hd->out_rows) +
-                        " rows; expected mode " + std::to_string(mode) + " with " + std::to_string(rows) + " rows");
-        return;
+    if (bl_per_token_) {
+        const auto col = strata::core::collect_shared_expert_rows(
+            bl_req_shared_, hd->resp_flags, /*rows_lost=*/false, bl_ntok_, hd->out_mode, hd->out_rows, true);
+        if (!col.ok) {
+            bl_resp_shared_ = false;
+            seabraid_lose(5, "seabraid helper: answered mode " + std::to_string(hd->out_mode) + " with " + std::to_string(hd->out_rows) +
+                            " rows; expected mode " + std::to_string(mode) + " with " + std::to_string(col.expected_rows) + " rows");
+            return;
+        }
+        bl_resp_shared_ = col.helper_computed_shared;
+    } else {
+        bl_resp_shared_ = false;
+        if (hd->out_mode != mode || hd->out_rows != bl_npick_) {
+            seabraid_lose(5, "seabraid helper: answered mode " + std::to_string(hd->out_mode) + " with " + std::to_string(hd->out_rows) +
+                            " rows; expected mode " + std::to_string(mode) + " with " + std::to_string(bl_npick_) + " rows");
+            return;
+        }
     }
     seabraid_copy_reply();
     // Validate the same snapshot we publish: a late bad row must leave sums, masks and per-pick outputs untouched for CPU replay.
     if (!seabraid::all_finite(bl_reply_.data(), bl_reply_.size())) {
+        bl_resp_shared_ = false;
         seabraid_lose(5, "seabraid helper: non-finite decode result");
+        return;
+    }
+    if (bl_mirror_reject_reply_) {
+        bl_resp_shared_ = false;
+        bl_mirror_fault_exercised_ = bl_rows_lost_ = true;
         return;
     }
     std::chrono::steady_clock::time_point accum_start;
@@ -1564,6 +1764,7 @@ bool RemoteExperts::seabraid_retier(const seabraid::TierWireOp* ops, int32_t n, 
 
 bool RemoteExperts::seabraid_retier_blob(const seabraid::TierWireOp& op, const uint8_t* bytes, size_t n, uint8_t& res, std::string& err) {
     if (!bl_) { err = "seabraid retier: no helper channel is open"; return false; }
+    if (!bl_mirror_.empty()) { err = "seabraid retier: static hot mirror session"; return false; }
     if (op.kind != seabraid::kTierSwap && op.kind != seabraid::kTierSwapBlob) { err = "seabraid retier: a blob round carries one swap"; return false; }
     if (op.layer_old != op.layer_new || op.layer_new < 0 || (size_t) op.layer_new >= layers_present_.size()) {
         err = "seabraid retier: a blob swap is same-layer and inside the model"; return false;
@@ -1591,6 +1792,7 @@ bool RemoteExperts::seabraid_retier_blob(const seabraid::TierWireOp& op, const u
 bool RemoteExperts::seabraid_retier_file(const seabraid::TierWireOp& op, const seabraid::FileRef& ref, const uint64_t* file_size,
                                         int32_t file_count, uint8_t& res, std::string& err) {
     if (!bl_) { err = "seabraid retier: no helper channel is open"; return false; }
+    if (!bl_mirror_.empty()) { err = "seabraid retier: static hot mirror session"; return false; }
     if (op.kind != seabraid::kTierSwap && op.kind != seabraid::kTierSwapFile) { err = "seabraid retier: a file round carries one swap"; return false; }
     if (op.layer_old != op.layer_new || op.layer_new < 0 || (size_t) op.layer_new >= layers_present_.size()) {
         err = "seabraid retier: a file swap is same-layer and inside the model"; return false;
@@ -1615,6 +1817,7 @@ bool RemoteExperts::seabraid_retier_file(const seabraid::TierWireOp& op, const s
 bool RemoteExperts::seabraid_round(const seabraid::TierWireOp* ops, const seabraid::TierWireOp* plain, int32_t n, uint8_t* res,
                                   std::vector<uint8_t>* claimed, std::string& err) {
     if (!bl_) { err = "seabraid retier: no helper channel is open"; return false; }
+    if (!bl_mirror_.empty()) { err = "seabraid retier: static hot mirror session"; return false; }
     if (ops == nullptr || n <= 0 || n > seabraid::kTierMaxOps) {
         err = "seabraid retier: " + std::to_string((long long) n) + " ops, but a round carries 1.." +
               std::to_string((long long) seabraid::kTierMaxOps);
@@ -1723,9 +1926,14 @@ void RemoteExperts::seabraid_close(int why, const std::string& msg) {
     // Nothing is routed to this card from here on: holds() says no, no layer is present, the prompt path lends
     // nothing, seabraid_retier refuses.  Its experts are served from RAM / the drive -- slower, never wrong.
     pf_dead_.store(true, std::memory_order_release);
+    bl_shared_cap_ = 0;
+    bl_shared_layers_mask_ = 0;
+    bl_req_shared_ = false;
+    bl_resp_shared_ = false;
     {
         std::unique_lock<std::shared_mutex> state_lock(bl_state_mu_);
         std::fill(bl_held_.begin(), bl_held_.end(), 0);
+        std::fill(bl_mirror_.begin(), bl_mirror_.end(), 0);
         std::fill(layers_present_.begin(), layers_present_.end(), 0);
     }
     if (bl_) bl_->bump_epoch();
@@ -1738,7 +1946,21 @@ void RemoteExperts::seabraid_close(int why, const std::string& msg) {
 void RemoteExperts::seabraid_lose(int why, const std::string& msg) {
     seabraid_close(why, msg);
     bl_pending_ = false;                          // the request is over: nothing will answer it
+    bl_resp_shared_ = false;
     bl_rows_lost_ = !original_row_.empty();       // and its rows were never delivered: the caller computes them (owns(i) still names them)
+}
+
+uint64_t RemoteExperts::shared_layers_mask() const noexcept {
+    if (!bl_ || seabraid_closed() != 0 || bl_version_ < 12 || bl_shared_cap_ != seabraid::kSharedCapDecode) return 0ULL;
+    return bl_shared_layers_mask_;
+}
+
+bool RemoteExperts::shared_layer_offloadable(int64_t layer) const noexcept {
+    if (!strata::core::decode_shared_helper_enabled()) return false;
+    const uint64_t mask = shared_layers_mask();
+    if (!strata::core::shared_layer_in_mask(mask != 0, mask, layer)) return false;
+    std::shared_lock<std::shared_mutex> lock(bl_state_mu_);
+    return (size_t) layer < layers_present_.size() && layers_present_[(size_t) layer] != 0;
 }
 
 int RemoteExperts::bl_loss_code() const {
@@ -1759,6 +1981,21 @@ int64_t RemoteExperts::seabraid_free_slots() const {
     return bl_resident_ > held ? bl_resident_ - held : 0;
 }
 
+int64_t RemoteExperts::resident_without_mirrors() const {
+    std::shared_lock<std::shared_mutex> lock(bl_state_mu_);
+    if (bl_mirror_.empty()) return resident();
+    if (seabraid_closed() != 0) return 0;
+    return bl_resident_ - std::count(bl_mirror_.begin(), bl_mirror_.end(), uint8_t{1});
+}
+
+bool RemoteExperts::seabraid_request_blobs(seabraid::Channel& ch, int count, uint64_t& seq) {
+    auto* hd = ch.header();
+    hd->blob_n = count;
+    const uint64_t want = ++seq;
+    hd->blob_req_seq.store(want, std::memory_order_release);
+    return bl_wait([&] { return hd->blob_resp_seq.load(std::memory_order_acquire) == want; }, bl_deadline_s_);
+}
+
 bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst,
                                       size_t n, uint8_t* hit, std::string& err) {
     std::fill(hit, hit + n, 0);
@@ -1776,10 +2013,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
                 hd->blob_layer[nb] = layers[at]; hd->blob_expert[nb] = experts[at]; idx[nb] = at; ++nb;
             }
             if (nb == 0) break;
-            hd->blob_n = nb;
-            const uint64_t want = ++bl_blob_seq_;
-            hd->blob_req_seq.store(want, std::memory_order_release);
-            if (!bl_wait([&] { return hd->blob_resp_seq.load(std::memory_order_acquire) == want; }, bl_deadline_s_)) {
+            if (!seabraid_request_blobs(*bl_, nb, bl_blob_seq_)) {
                 // A lost helper or a missed deadline is a closed card and all misses, not an error: the prompt falls back to
                 // the file source for these blobs (it used to fail the prompt and, through it, the engine).
                 const int lost = bl_loss_code();

@@ -11,7 +11,11 @@
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/seabraid_hot_mirror.hpp"
+
+#include <optional>
 #include "strata/core/remote_expert_plan.hpp"
 #include "strata/core/route_hist.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -5804,7 +5808,8 @@ void quantize_window_act(ExpertDispatch& d, const strata::kernels::cpu::ExpertLa
 }
 
 bool redo_lost_rows_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out, int r,
-                          strata::kernels::cpu::NativeArithmetic arithmetic) {
+                          strata::kernels::cpu::NativeArithmetic arithmetic,
+                          const seabraid_hot_mirror::Reply* mirror_reply = nullptr) {
     using namespace strata::kernels::cpu;
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
@@ -5812,7 +5817,11 @@ bool redo_lost_rows_multi(ExpertDispatch& d, const float* x_f, const int32_t* id
     static thread_local LostRowsPlan plan;
     static thread_local std::vector<ExpertJobMulti> jobs;
     lost.assign((size_t) (n_tok * k), 0);
-    for (int64_t i = 0; i < n_tok * k; ++i) lost[(size_t) i] = d.remote[r]->owns(i) ? 1 : 0;
+    if (mirror_reply) {
+        for (const int32_t i : mirror_reply->legacy_fallback_rows) lost[(size_t) i] = 1;
+    } else {
+        for (int64_t i = 0; i < n_tok * k; ++i) lost[(size_t) i] = d.remote[r]->owns(i) ? 1 : 0;
+    }
     plan_lost_rows(ids, lost.data(), n_tok, k, d.n_expert, MAXT, plan);
     // The fork may defer activation quantization to its CPU pool.
     d.pool->clear_act_quant();
@@ -5861,6 +5870,7 @@ int draft_tail_skip_rank() {
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
+    namespace mirror = seabraid_hot_mirror;
     if (d.failed) return;
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
         d.failed = true;
@@ -5913,6 +5923,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     uint64_t cpu_tok_mask = 0;
     bool plan_fast_ok = false;
     int64_t planned_vram_entries = -1, planned_gpu_entries = -1;
+    std::optional<mirror::Handoff> mirror_offer;
+    mirror::Submission mirror_submission;
+    mirror::Replay replay;
+    bool helper_started_early = false;
+    struct DrainEarlyHelper {
+        RemoteExperts* remote = nullptr;
+        ~DrainEarlyHelper() {
+            if (!remote) return;
+            std::string err;
+            if (!remote->finish(nullptr, err))
+                std::fprintf(stderr, "strata: hot mirror could not drain helper: %s\n", err.c_str());
+        }
+    } drain_early;
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int16_t tail_same[kMaxWindowEntries], cnt_same[kMaxWindowEntries];
@@ -6175,20 +6198,120 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ++groups;
         };
-        if (bucket_plan && vram_n > 1) {
-            int max_bucket = 4;
-            if (bucket_chunk_cfg > 4) {
-                for (int idx = 0; idx < vram_n; ++idx) {
-                    const int c = (int) cnt_same[vram_i0[idx]];
-                    if (c > max_bucket) max_bucket = c;
+        auto visit_vram_groups = [&](auto emit) {
+            if (bucket_plan && vram_n > 1) {
+                int max_bucket = 4;
+                if (bucket_chunk_cfg > 4) {
+                    for (int idx = 0; idx < vram_n; ++idx) {
+                        const int c = (int) cnt_same[vram_i0[idx]];
+                        if (c > max_bucket) max_bucket = c;
+                    }
                 }
+                for (int me = max_bucket; me >= 1; --me)
+                    for (int idx = 0; idx < vram_n; ++idx)
+                        if (cnt_same[vram_i0[idx]] == me) emit(idx);
+            } else {
+                for (int idx = 0; idx < vram_n; ++idx) emit(idx);
             }
-            for (int me = max_bucket; me >= 1; --me)
-                for (int idx = 0; idx < vram_n; ++idx)
-                    if (cnt_same[vram_i0[idx]] == me) emit_vram_group(idx);
-        } else {
-            for (int idx = 0; idx < vram_n; ++idx) emit_vram_group(idx);
+        };
+        if (auto* cfg = P.mirror_dispatch; cfg && P.mirror_replay) {
+            auto try_mirror = [&]() {
+                using mirror::Owner;
+                if (bad_id || P.device_hits_only || P.reduce_miss || n_tok <= 1 || k != 10 ||
+                    !native || !d.row_is_draft || d.peer || d.fs || fetch_on || d.remote_count != 1) {
+                    ++cfg->skip_window;
+                    return;
+                }
+                auto& remote = *d.remote[0];
+                std::vector<mirror::Residency> res((size_t) d.n_expert);
+                const auto state = remote.hot_mirror_residency(d.layers, n_tok, k, ids, d.host_res, res.data());
+                if (state != mirror::HelperState::Ready) { ++cfg->skip_helper; return; }
+                for (int q = 0; q < vram_n; ++q) ++res[ids[vram_i0[q]]].primary_chunks;
+                std::vector<mirror::Pick> picks;
+                picks.reserve((size_t) n);
+                int primary_groups = 0, exclusive_groups = 0;
+                for (int64_t i = 0; i < n; ++i) {
+                    auto& e = res[ids[i]];
+                    const bool exclusive = kind[i] == -1 && e.exclusive && !e.primary &&
+                                           !(helper_bypass_active && helper_skip[i]);
+                    picks.push_back({ids[i], kind[i] == 0 ? Owner::Primary : exclusive ? Owner::Helper :
+                                            kind[i] == -2 ? Owner::Skipped : Owner::Uncovered});
+                    if (!d.row_is_draft[P.mirror_token_begin + i / k]) e.mirror = false;
+                    if (first_of[i] == i) {
+                        primary_groups += kind[i] == 0;
+                        exclusive_groups += exclusive;
+                    }
+                }
+                if (!exclusive_groups) { ++cfg->skip_exclusive; return; }
+                if (primary_groups <= 1) { ++cfg->skip_primary; return; }
+                if (std::none_of(res.begin(), res.end(), [](const auto& e) { return e.primary && e.mirror; })) {
+                    ++cfg->skip_mirror;
+                    return;
+                }
+                const auto budget = cfg->budget;
+                mirror_offer.emplace(mirror::prepare_handoff({n_tok, true, state}, picks, res, budget));
+                if (mirror_offer->mirror_rows.empty()) { ++cfg->skip_price; return; }
+
+                // Save the exact chunks the legacy plan would emit, with the original slot and output indices.
+                replay = {};
+                visit_vram_groups([&](int idx) {
+                    const int16_t i0 = vram_i0[idx];
+                    if (!mirror_offer->helper_mask[i0] || replay.chunks >= mirror::kReplayChunks) return;
+                    replay.ptr[replay.chunks] = vram_ptr[idx];
+                    replay.start[replay.chunks++] = replay.rows;
+                    for (int16_t i = i0; i >= 0 && replay.rows < mirror::kReplayRows; i = next_same[i]) {
+                        replay.dst[replay.rows] = i;
+                        replay.tok[replay.rows++] = (int32_t) (i / k);
+                    }
+                });
+                const auto& moved = mirror_offer->mirror_rows;
+                if (moved.size() != (size_t) replay.rows || replay.rows > n_tok ||
+                    std::adjacent_find(moved.begin(), moved.end(), [&](int a, int b) { return a / k == b / k; }) != moved.end()) {
+                    ++cfg->skip_bounds;
+                    return;
+                }
+                replay.start[replay.chunks] = replay.rows;
+                ++cfg->candidates;
+                cfg->primary_groups += primary_groups;
+                cfg->primary_chunks += vram_n;
+                cfg->exclusive_picks += mirror_offer->exclusive_rows.size();
+                cfg->exclusive_groups += exclusive_groups;
+                cfg->mirror_picks += moved.size();
+                ++cfg->mirror_groups;
+                cfg->mirror_chunks += replay.chunks;
+                cfg->predicted_gain_us += mirror_offer->predicted_gain_us;
+                if (cfg->mode == mirror::Mode::Dry) return;
+                if (cfg->fault_mode() && (cfg->fault_exercised ||
+                    (cfg->fault_layer >= 0 && cfg->fault_layer != d.layers) || ++cfg->fault_seen != cfg->fault_ordinal)) return;
+                if (cfg->mode == mirror::Mode::Reference)
+                    mirror_offer.emplace(mirror::prepare_handoff({n_tok, false, state}, picks, res, budget));
+
+                mirror::Request request{*mirror_offer, {}, cfg->fault_mode()};
+                static thread_local std::string err;
+                if (!remote.begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, err, nullptr,
+                                  helper_bypass_active ? helper_skip : nullptr, &request)) {
+                    d.failed = true; d.fail = err.c_str(); d.fail_layer = d.layers;
+                    return;
+                }
+                helper_started_early = true;
+                drain_early.remote = &remote;
+                mirror_submission = request.submission;
+                if (!mirror_submission.exact) ++cfg->declined;
+                else if (!mirror_submission.mirror_rows.empty()) {
+                    ++cfg->submitted;
+                    cfg->submitted_primary_groups += primary_groups - 1;
+                    cfg->submitted_exclusive_groups += exclusive_groups;
+                    cfg->submitted_exclusive_picks += mirror_submission.exclusive_rows.size();
+                    cfg->submitted_mirror_picks += mirror_submission.mirror_rows.size();
+                }
+                for (int64_t i = 0; i < n; ++i)
+                    if (remote.owns(i)) kind[i] = 2;
+            };
+            try_mirror();
         }
+        visit_vram_groups([&](int idx) {
+            if (kind[vram_i0[idx]] == 0) emit_vram_group(idx);
+        });
         P.start[groups] = entries;
         planned_vram_entries = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
@@ -6273,6 +6396,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
+        if (d.failed) return;
     }
     if (d.lookahead != nullptr) {
         if (d.lookahead->stats_on()) {
@@ -6315,7 +6439,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             d.plan->peer_signals_flag = true;
         }
     }
-    if (d.remote_count > 0) {
+    if (d.remote_count > 0 && !helper_started_early) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
             if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error,
@@ -6667,8 +6791,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        drain_early.remote = nullptr;
+        const bool exact = helper_started_early && mirror_submission.exact;
+        const auto reply = mirror_submission.resolve_reply(exact && !d.remote[0]->rows_lost());
         for (int r = 0; r < d.remote_count; ++r)   // a helper lost mid-request: its picks are computed here, the engine goes on
-            if (d.remote[r]->rows_lost() && !redo_lost_rows_multi(d, x_f, ids, n_tok, k, out, r, arithmetic)) return;
+            if (d.remote[r]->rows_lost() && !redo_lost_rows_multi(d, x_f, ids, n_tok, k, out, r, arithmetic,
+                                                               exact ? &reply : nullptr)) return;
+        if (exact) {
+            auto& cfg = *d.plan->mirror_dispatch;
+            const bool mixed = !mirror_submission.mirror_rows.empty();
+            if (mixed && reply.use_weighted_reply) ++cfg.accepted;
+            if (!reply.native_replay_rows.empty()) {
+                ++cfg.lost;
+                *d.plan->mirror_replay = replay;
+            }
+            if (d.remote[0]->hot_mirror_fault_exercised()) {
+                ++cfg.fault_exercised;
+                d.plan->mirror_replay->capture = 1;
+            }
+        }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

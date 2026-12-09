@@ -111,6 +111,7 @@ public:
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
     void set_remote_experts(bool on) { has_remote_experts_ = on; }         // before init/capture
+    void set_hot_mirror_dispatch(seabraid_hot_mirror::Dispatch* dispatch) { mirror_dispatch_ = dispatch; }
     uint32_t* h_seq() const { return h_seq_; }
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
@@ -285,7 +286,7 @@ public:
     /// The same over the S slots `rows` (row t is slot rows[t], any distinct slots in any order): the slots not
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
-                       int32_t* out, std::string& err);
+                       int32_t* out, std::string& err, bool df2_batch_decode = false);
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -511,20 +512,27 @@ private:
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    bool mirror_capture_ = false;
+    bool mirror_batch_shape(const int* rows, int n) const;
+    seabraid_hot_mirror::Dispatch* mirror_dispatch_ = nullptr;
+    seabraid_hot_mirror::Replay *h_mirror_replay_ = nullptr, *m_mirror_replay_ = nullptr, *d_mirror_replay_ = nullptr;
+    float *h_mirror_output_ = nullptr, *m_mirror_output_ = nullptr;
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot)
+    bool last_mirror_batch_ = false;
     int last_batch_g_ = 1;
     int last_batch_split_ = 0;
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
+    std::map<std::vector<int>, uint64_t> exec_bm_sh_mask_;   ///< baked sh_offload layer mask per captured batch graph
     std::map<std::vector<int>, int> batch_split_map_;   ///< split point (>0 => G=2) captured per batch graph key
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
-    std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
+    std::vector<int> bkey(const int* rows, int S, int hbase, bool mirror = false) const {
         std::vector<int> k = batch_key(rows, S, hbase);
-        k.push_back(ar_off_ ? 1 : 0);
+        k.push_back((ar_off_ ? 1 : 0) + (mirror ? 2 : 0));
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -539,6 +547,7 @@ private:
     std::atomic<bool> b_running_{false};
     std::atomic<int64_t> b_k_{0};
     int64_t b_steps_ = 0;
+    uint64_t b_sh_mask_ = 0;   ///< baked sh_offload layer mask for the active batch_launch window
     std::atomic<bool> ext_serve_{false};
     // when a layer was last served (steady clock ticks): the serving thread writes it, batch_poll's checks read it
     std::atomic<int64_t> b_last_{0};
@@ -564,7 +573,7 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
-    bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_batch(const int* rows, int S, int hbase, const std::vector<int>& key, bool mirror, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
     int dc_rows_ = 0;
@@ -617,8 +626,9 @@ private:
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
-    bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
-    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
+    bool capture_commit_batch(const int* rows, int S, int hbase, const std::vector<int>& key, std::string& err);
+    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
+                     bool df2_batch_decode = false);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -684,7 +694,7 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window(int T, cudaStream_t cs, std::string& err, uint64_t* sh_offload_mask_out = nullptr);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -720,7 +730,9 @@ private:
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
+    cudaStream_t sh_fallback_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+    bool run_shared_fallback(int l, int tb, int n, std::string& err);
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
     bool df_branch_ = false;
@@ -732,6 +744,8 @@ private:
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    uint64_t exec_sh_mask_[2][strata::kernels::kVerifyLongT + 1] = {};
+    uint64_t exec_nr_sh_mask_[2][strata::kernels::kVerifyLongT + 1] = {};
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
