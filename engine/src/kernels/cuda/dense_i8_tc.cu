@@ -1680,10 +1680,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
 #endif
 }
 
-int current_cc() {
-#if defined(__HIPCC__)
-    return 0;
-#else
+#if !defined(__HIPCC__)
+int query_current_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
     int mj = 0, mn = 0;
@@ -1693,6 +1691,23 @@ int current_cc() {
         return 0;
     }
     return mj * 10 + mn;
+}
+#endif
+
+int current_cc() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    // The helper sees one device. Preserve current-device dispatch in multi-GPU processes.
+    static const int single_device_cc = [] {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return count == 1 ? query_current_cc() : 0;
+    }();
+    return single_device_cc > 0 ? single_device_cc : query_current_cc();
 #endif
 }
 
