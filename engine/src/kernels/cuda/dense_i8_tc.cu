@@ -12,6 +12,11 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "decode_shared_options.hpp"
+#if !defined(__HIPCC__)
+#include "decode_shared_scale.cuh"
+#include "strata/core/dispatch_stats.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -25,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace strata::kernels {
 namespace {
@@ -985,13 +991,15 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //   - Compute phase: warp w (0..7) owns sub-block b = w (32 elements of the 256-elem superblock), executing just ONE
 //     mma.m16n8k32.s8 (or two m16n8k16 for Q6_K) per 8-token tile!
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
-template <int GTYPE, int NTILES>
+template <int GTYPE, int NTILES, bool PAIR = false, bool SCALE = false>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
-    int n_in, int n_out, int T) {
+    int n_in, int n_out, int T, const uint8_t* __restrict__ up = nullptr, const float* __restrict__ g_scalar = nullptr) {
 #if STRATA_DENSE_I8_SM80
+    static_assert(!PAIR || GTYPE == kTypeQ8_0);
     constexpr int MAX_T = NTILES * 8;
     constexpr int MAX_U32 = chunk_u32_of<GTYPE>();
+    constexpr int K_SPLIT = PAIR ? 4 : 8;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;   // 0..7 -> sub-block b = warp within each K=256 chunk!
     const int lane = tid & 31;
@@ -1013,7 +1021,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xs[kNeedXs ? (MAX_T * 8 * kXsMul) : 1];
-    __shared__ alignas(16) uint32_t s_w[16][MAX_U32];
+    __shared__ alignas(16) uint32_t s_w[PAIR ? 32 : 16][MAX_U32];
     __shared__ alignas(16) uint32_t s_grid[grid_u32_of<GTYPE>()];
     stage_type_grid<GTYPE>(s_grid, tid, 256);
 
@@ -1023,11 +1031,13 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
         acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
 
-    const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[g]);
-    const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[8 + g]);
+    // In the pair variant each projection gets four warps and both share the activation tile.
+    const int tile_row = PAIR && warp >= K_SPLIT ? 16 : 0;
+    const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[tile_row + g]);
+    const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[tile_row + 8 + g]);
 
-    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
-        const int nb_here = min(8, nb32 - k_blk0);
+    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += K_SPLIT) {
+        const int nb_here = min(K_SPLIT, nb32 - k_blk0);
         const int n_bytes = (GTYPE == kTypeQ8_0) ? (nb_here * 34) :
                             (GTYPE == kTypeIQ4_NL) ? (nb_here * 18) : (int) kChunkBytes;
         const int full_u32 = n_bytes >> 2;
@@ -1080,27 +1090,28 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
             }
         }
 
-        // 8 warps cooperatively load 16 weight rows (ONLY 2 rows per warp, 100% coalesced 128B transactions!).
+        const uint8_t* tile_weights = tile_row ? up : weights;
 #pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-            const int lr = warp * 2 + rr;
+        for (int rr = 0; rr < 16 / K_SPLIT; ++rr) {
+            const int lr = (warp % K_SPLIT) * (16 / K_SPLIT) + rr;
             if (r_base + lr < n_out) {
-                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
+                const uint8_t* p = tile_weights + (size_t) (r_base + lr) * rbytes + blk_off;
+                auto& dst = s_w[tile_row + lr];
                 if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
                     const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
-                    for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
+                    for (int u = lane; u < full_u32; u += 32) dst[u] = __ldg(p32 + u);
                 } else {
                     const bool al4 = (((uintptr_t) p & 3u) == 0u);
                     for (int u = lane; u < full_u32; u += 32) {
                         if (al4) {
-                            s_w[lr][u] = __ldg(reinterpret_cast<const uint32_t*>(p) + u);
+                            dst[u] = __ldg(reinterpret_cast<const uint32_t*>(p) + u);
                         } else {
                             const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
-                            s_w[lr][u] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+                            dst[u] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
                         }
                     }
                     if (has_tail2 && lane == 0) {
-                        s_w[lr][full_u32] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + full_u32 * 4));
+                        dst[full_u32] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + full_u32 * 4));
                     }
                 }
             }
@@ -1108,7 +1119,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
         __syncthreads();
 
         // Each warp w (0..7) evaluates ONLY sub-block b = warp (32 elements)!
-        const int b = warp;
+        const int b = warp % K_SPLIT;
         if (b < nb_here) {
             if constexpr (GTYPE == kTypeQ8_0) {
                 const uint8_t* p0 = blk0 + b * 34;
@@ -1438,12 +1449,19 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
         if (row < n_out) {
             float sum = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) sum += s_red[w][tk][lr];
+            for (int w = 0; w < K_SPLIT; ++w) sum += s_red[w][tk][lr];
+            if constexpr (PAIR) {
+                float up_sum = 0.0f;
+#pragma unroll
+                for (int w = K_SPLIT; w < 8; ++w) up_sum += s_red[w][tk][lr];
+                sum = __fmul_rn(__fdividef(sum, __fadd_rn(1.0f, __expf(-sum))), up_sum);
+            }
+            if constexpr (SCALE) sum = decode_shared::sigmoid_scale(sum, g_scalar[tk]);
             y[(size_t) tk * n_out + row] = sum;
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) up; (void) g_scalar;
 #endif
 }
 
@@ -1680,10 +1698,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
 #endif
 }
 
-int current_cc() {
-#if defined(__HIPCC__)
-    return 0;
-#else
+#if !defined(__HIPCC__)
+int query_current_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
     int mj = 0, mn = 0;
@@ -1693,6 +1709,23 @@ int current_cc() {
         return 0;
     }
     return mj * 10 + mn;
+}
+#endif
+
+int current_cc() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    // The helper sees one device. Preserve current-device dispatch in multi-GPU processes.
+    static const int single_device_cc = [] {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return count == 1 ? query_current_cc() : 0;
+    }();
+    return single_device_cc > 0 ? single_device_cc : query_current_cc();
 #endif
 }
 
@@ -1766,6 +1799,38 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     }
     return cudaGetLastError() == cudaSuccess;
 }
+
+bool dense_i8_tc_pair_swiglu(const void* gate, const void* up, const void* xq, float* y,
+                              int n_in, int n_out, int n_tok, void* stream) {
+    if (!dense_i8_tc_decode_enabled()) return false;
+    dense_i8_tc_decode_ksplit_kernel<kTypeQ8_0, 2, true>
+        <<<(n_out + 15) / 16, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<const uint8_t*>(gate), static_cast<const Q81Block*>(xq), y,
+            n_in, n_out, n_tok, static_cast<const uint8_t*>(up));
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("dense_i8_tc_pair_swiglu: ") + cudaGetErrorString(err));
+    return true;
+}
+
+#if !defined(__HIPCC__)
+void decode_shared_down_tc(const void* weights, const void* xq, float* y, const float* g, int n_tok, void* stream) {
+    constexpr int n_in = 640, n_out = 2560;
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(xq);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (n_tok <= 8)
+        dense_i8_tc_decode_ksplit_kernel<kTypeQ8_0, 1, false, true>
+            <<<n_out / 16, 256, 0, s>>>(w, x, y, n_in, n_out, n_tok, nullptr, g);
+    else
+        dense_i8_tc_decode_ksplit_kernel<kTypeQ8_0, 2, false, true>
+            <<<n_out / 16, 256, 0, s>>>(w, x, y, n_in, n_out, n_tok, nullptr, g);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("decode_shared_down_tc: ") + cudaGetErrorString(err));
+    strata::dispatch::kernel(strata::dispatch::kDense, 30, kTypeQ8_0, n_in, n_out, n_tok);
+}
+#endif
 
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K) {
     return (size_t) T * (size_t) (K / 32) * sizeof(Q81Block);

@@ -24,7 +24,7 @@
 #include <memory>
 #include <string>
 
-namespace strata::core { class PeerExperts; }
+namespace strata::core { class PeerExperts; class RemoteExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
 
 namespace strata::prefill {
@@ -283,6 +283,8 @@ public:
     /// thread takes the driver's lock).  Before the run, with nothing of this path in flight.  False: a slot could
     /// not be had (it then grows at first use, as before).
     bool reserve_uploads(int64_t T);
+    /// Reserve D4 request and fallback buffers before a concurrent batch reader starts.
+    bool warm_remote_compute(int64_t T, std::string& err);
 
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
@@ -315,6 +317,8 @@ public:
     /// layer-yield batch mode may alternate prompt and decode uses on the scheduler thread. A concurrent reader thread
     /// shares the pool with decode and must keep this path blocked while both run.
     void set_cpu_pool(kernels::cpu::ExpertPool* pool);
+    /// Optional Seabraid prompt compute; files supplies the local failure path.
+    void set_remote_compute(core::RemoteExperts* remote, core::ExpertSource* files) { rc_ = remote; rc_files_ = files; }
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 2560) instead of 1024.
     /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.
@@ -371,6 +375,8 @@ private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src, int64_t tail = -1);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
+    core::RemoteExperts* rc_ = nullptr;              ///< set_remote_compute (D4)
+    core::ExpertSource* rc_files_ = nullptr;
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.

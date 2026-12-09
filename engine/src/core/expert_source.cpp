@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/lost_rows.hpp"
 #include "strata/core/tail_skip_policy.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
@@ -10,7 +11,13 @@
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/seabraid_hot_mirror.hpp"
+
+#include <optional>
+#include "strata/core/remote_expert_plan.hpp"
+#include "strata/core/route_hist.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -1168,15 +1175,26 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
             const uint64_t per = role_bytes_[i];
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
             const size_t f = (size_t) role_file_[i];
-            out[r] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at};
+            out[r] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at, f};
             at += per;
         }
         return 3;
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return 0;
-    out[0] = {b, layer_blob_bytes_[(size_t) layer], io_fds_.empty() ? -1 : io_fds_[0], (uint64_t) (b - base_), 0};
+    out[0] = {b, layer_blob_bytes_[(size_t) layer], io_fds_.empty() ? -1 : io_fds_[0], (uint64_t) (b - base_), 0, 0};
     return 1;
+}
+
+bool FileExpertSource::file_extents(int64_t layer, int64_t expert, FileExtent out[3], int& n) const {
+    n = 0;
+    Span sp[3];
+    const int ns = out != nullptr ? spans(layer, expert, sp) : 0;
+    for (int i = 0; i < ns; ++i)   // refuse the whole blob if any piece cannot be named (a FileExtent length is 32 bits)
+        if (sp[i].n == 0 || sp[i].n > 0xFFFFFFFFull || sp[i].file >= paths_.size()) return false;
+    for (int i = 0; i < ns; ++i) out[i] = {(uint32_t) sp[i].file, (uint32_t) sp[i].n, sp[i].off};
+    n = ns;
+    return ns > 0;
 }
 
 uint64_t FileExpertSource::cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact) const {
@@ -3811,7 +3829,7 @@ void RouterLookahead::run() {
         layer = layer0 + dj;
         if (dj > 0 && !stats_on_ && fs == nullptr && src_ != nullptr && host_res != nullptr) {
             bool any_cold = false;
-            const int32_t* hr = host_res + (size_t) (layer * n_expert_);
+            const int32_t* hr = host_res + (size_t) ((layer - layer0) * n_expert_);
             for (int64_t e = 0; e < n_expert_; ++e) {
                 if (hr[e] < 0 && !src_->has_resident_blob(layer, e)) { any_cold = true; break; }
             }
@@ -5591,6 +5609,39 @@ bool ExpertDispatch::fetch_can(int64_t layer) const {
            src != nullptr && src->pcie_layer(layer);
 }
 
+namespace {
+// A helper that was lost while it held this layer's request (RemoteExperts::rows_lost()) delivered none of the rows it owned.
+// DEFENCE (D5): computed HERE, not inside RemoteExperts, because this dispatch already owns how an expert runs on the CPU
+// (source, pool, kernels) and a second owner of that would drift; D4 prefill does the same ("card 1 computes the handed-over
+// picks itself").  The rows are the plain per-pick expert outputs, exactly what a CPU pick yields, so the combine weights them
+// with the router's own weights whether or not --remote-expert-opt was on (h_mask_ stays 0 for these picks).
+// A null blob fails like the main loop's "could not produce a blob" path.
+bool lost_blob_missing(ExpertDispatch& d, int64_t expert) {
+    d.failed = true;
+    d.fail = "the expert source could not produce a blob";
+    d.fail_layer = d.layers;
+    d.fail_expert = expert;
+    ++d.missing;
+    return false;
+}
+
+bool redo_lost_rows_single(ExpertDispatch& d, const int32_t* ids, int64_t k, float* out, int64_t n_embd, int r) {
+    using namespace strata::kernels::cpu;
+    int64_t njobs = 0;
+    for (int64_t i = 0; i < k; ++i) {
+        if (!d.remote[r]->owns(i)) continue;
+        const uint8_t* b = d.src->blob(d.layers, ids[i]);
+        if (b == nullptr) return lost_blob_missing(d, ids[i]);
+        ExpertJob& j = d.jobs[(size_t) njobs++];   // d.jobs holds k entries (resized at the top of the dispatch)
+        j.blob = b; j.act = &d.act; j.out = out + (size_t) i * (size_t) n_embd; j.weight = 1.0f; j.slot = (int) i;
+    }
+    if (njobs == 0) return true;
+    if (d.split_rows) d.pool->run_split(d.jobs.data(), (int) njobs);
+    else d.pool->run(d.jobs.data(), (int) njobs);
+    return true;
+}
+}  // namespace
+
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
@@ -5645,7 +5696,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
                 : d.is_hit[(size_t) i] != 0) ? 0 : -1;
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
-            if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error)) {
+            if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error, weights)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
             for (int64_t i = 0; i < k; ++i)
@@ -5715,6 +5766,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        for (int r = 0; r < d.remote_count; ++r)   // a helper lost mid-request: its picks are computed here, the engine goes on
+            if (d.remote[r]->rows_lost() && !redo_lost_rows_single(d, ids, k, out, n_embd, r)) return;
     }
     ++d.layers;
     d.experts += k;
@@ -5744,6 +5797,58 @@ int tail_skip_rank() {
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
 namespace {
+void quantize_window_act(ExpertDispatch& d, const strata::kernels::cpu::ExpertLayout& lay, bool native, const float* x_f, int64_t t) {
+    using namespace strata::kernels::cpu;
+    if (native && q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))
+        act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+    else if (native)
+        native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+    else
+        act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+}
+
+bool redo_lost_rows_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out, int r,
+                          strata::kernels::cpu::NativeArithmetic arithmetic,
+                          const seabraid_hot_mirror::Reply* mirror_reply = nullptr) {
+    using namespace strata::kernels::cpu;
+    const ExpertLayout& lay = expert_layout();
+    const bool native = lay.native;
+    static thread_local std::vector<uint8_t> lost;
+    static thread_local LostRowsPlan plan;
+    static thread_local std::vector<ExpertJobMulti> jobs;
+    lost.assign((size_t) (n_tok * k), 0);
+    if (mirror_reply) {
+        for (const int32_t i : mirror_reply->legacy_fallback_rows) lost[(size_t) i] = 1;
+    } else {
+        for (int64_t i = 0; i < n_tok * k; ++i) lost[(size_t) i] = d.remote[r]->owns(i) ? 1 : 0;
+    }
+    plan_lost_rows(ids, lost.data(), n_tok, k, d.n_expert, MAXT, plan);
+    // The fork may defer activation quantization to its CPU pool.
+    d.pool->clear_act_quant();
+    for (int64_t t = 0; t < n_tok; ++t)
+        if (plan.need_act[(size_t) t]) quantize_window_act(d, lay, native, x_f, t);
+    jobs.assign(plan.jobs.size(), ExpertJobMulti{});
+    for (size_t q = 0; q < plan.jobs.size(); ++q) {
+        const uint8_t* b = d.src->blob(d.layers, plan.jobs[q].expert);
+        if (b == nullptr) return lost_blob_missing(d, plan.jobs[q].expert);
+        ExpertJobMulti& jb = jobs[q];
+        jb.blob = b;
+        for (const int32_t i : plan.jobs[q].entries) {
+            const size_t t = (size_t) (i / k);
+            jb.act[jb.nt] = &d.act_multi[t];
+            jb.nact[jb.nt] = native ? d.nact_multi.data() + t * kNativeActBytes : nullptr;
+            jb.out[jb.nt] = out + (size_t) i * H;
+            ++jb.nt;
+            ++d.multi_entries;
+        }
+    }
+    if (jobs.empty()) return true;
+    if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], jobs.data(), (int) jobs.size(), arithmetic);
+    else d.pool->run_split_multi(jobs.data(), (int) jobs.size());
+    if (d.plan != nullptr) d.plan->cpu_jobs += (int) jobs.size();
+    return true;
+}
+
 int batch_tail_skip_rank() {
     static const int r = [] {
         const char* v = std::getenv("STRATA_BATCH_TAIL_SKIP");
@@ -5765,6 +5870,7 @@ int draft_tail_skip_rank() {
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
+    namespace mirror = seabraid_hot_mirror;
     if (d.failed) return;
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
         d.failed = true;
@@ -5801,6 +5907,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+    if (RouteHist::get().on()) RouteHist::get().note(d.layers, ids, n_tok * k);
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
@@ -5808,34 +5915,63 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int64_t i = 0; i < n; ++i) lid[i] = ids[i];
     ids = lid;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    uint8_t helper_skip[kMaxWindowEntries];
+    bool helper_bypass_active = false;
     int16_t next_same[kMaxWindowEntries];
     int16_t cpu_i0[kMaxWindowEntries];
     int n_cpu_exp = 0;
     uint64_t cpu_tok_mask = 0;
     bool plan_fast_ok = false;
     int64_t planned_vram_entries = -1, planned_gpu_entries = -1;
+    std::optional<mirror::Handoff> mirror_offer;
+    mirror::Submission mirror_submission;
+    mirror::Replay replay;
+    bool helper_started_early = false;
+    struct DrainEarlyHelper {
+        RemoteExperts* remote = nullptr;
+        ~DrainEarlyHelper() {
+            if (!remote) return;
+            std::string err;
+            if (!remote->finish(nullptr, err))
+                std::fprintf(stderr, "strata: hot mirror could not drain helper: %s\n", err.c_str());
+        }
+    } drain_early;
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int16_t tail_same[kMaxWindowEntries], cnt_same[kMaxWindowEntries];
         int minr_i0[kMaxWindowEntries];
         bool any_anchor_i0[kMaxWindowEntries];
+        int32_t helper_candidates[kMaxWindowEntries];
+        int helper_count = 0;
         int nd = 0, nmiss = 0;
         bool bad_id = false, any_tail_skip = false;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
         // helper experts per layer-window moved to PCIe, 59 ms per window against 34 ms)
+        int32_t helper_bypass_ids[kMaxWindowEntries];
+        int helper_bypass_count = 0;
+        auto is_helper_bypassed = [&](int32_t e) {
+            if (helper_bypass_count == 0) return false;
+            for (int q = 0; q < helper_bypass_count; ++q)
+                if (helper_bypass_ids[q] == e) return true;
+            return false;
+        };
         auto helper_holds = [&](int32_t e) {
+            if (is_helper_bypassed(e)) return false;
             for (int r = 0; r < d.remote_count; ++r)
 #if defined(STRATA_HYBRID)
-                if (d.remote[r]->claims(d.layers, e)) return true;
+                if (d.remote[r]->seabraid_tier() ? d.remote[r]->can_claim_decode(d.layers, e)
+                                                 : d.remote[r]->claims(d.layers, e)) return true;
 #else
-                if (d.remote[r]->holds(d.layers, e)) return true;
+                if (d.remote[r]->seabraid_tier() ? d.remote[r]->can_claim_decode(d.layers, e)
+                                                 : d.remote[r]->holds(d.layers, e)) return true;
 #endif
             return false;
         };
         int16_t seen_i0[512];
         const bool fast_seen = d.n_expert > 0 && d.n_expert <= 512;
+        const int64_t min_helper_picks = remote_min_picks();
         if (fast_seen) std::memset(seen_i0, 0xff, (size_t) d.n_expert * sizeof(int16_t));
         for (int64_t i = 0; i < n; ++i) {
             first_of[i] = i;
@@ -5863,8 +5999,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 any_anchor_i0[i] = is_anchor;
                 distinct[nd++] = i;
                 const int32_t e = ei;
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+                if (e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e))) {
+                    if (min_helper_picks > 1) {
+                        if (helper_holds(e)) helper_candidates[helper_count++] = e;
+                        else ++nmiss;
+                    } else if (!helper_holds(e)) {
+                        ++nmiss;
+                    }
+                }
             } else {
                 const int64_t i0 = first_of[i];
                 next_same[tail_same[i0]] = (int16_t) i;
@@ -5873,6 +6017,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (rk < minr_i0[i0]) minr_i0[i0] = rk;
                 any_anchor_i0[i0] = any_anchor_i0[i0] || is_anchor;
             }
+        }
+        if (remote_helper_selection_bypassed(helper_count, min_helper_picks)) {
+            helper_bypass_active = true;
+            std::fill(helper_skip, helper_skip + n, 0);
+            for (int q = 0; q < helper_count; ++q)
+                helper_bypass_ids[helper_bypass_count++] = helper_candidates[q];
+            nmiss += helper_count;
         }
         // STRATA_ROUTE_TAIL_SKIP=R (default off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
@@ -5883,7 +6034,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int draft_tail_rank = draft_tail_skip_rank();
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
-        if ((tail_rank > 0 || batch_tail_rank > 0 || draft_tail_rank > 0) && d.peer == nullptr && d.remote_count == 0) {
+        bool seabraid_helper = false;
+        for (int r = 0; r < d.remote_count; ++r) seabraid_helper = seabraid_helper || d.remote[r]->process_tier();
+        if ((tail_rank > 0 || batch_tail_rank > 0 || draft_tail_rank > 0) && d.peer == nullptr &&
+            (d.remote_count == 0 || seabraid_helper)) {
             for (int q = 0; q < nd; ++q) {
                 const int64_t i0 = distinct[q];
                 const int32_t e = lid[i0];
@@ -5892,6 +6046,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                            tail_rank, batch_tail_rank, draft_tail_rank))
                     continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
+                if (helper_holds(e)) continue;                                                       // a helper's expert
                 skip_d[q] = true;
                 any_tail_skip = true;
                 --nmiss;
@@ -5972,6 +6127,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = -2;
                 continue;
             }
+            if (is_helper_bypassed(e))
+                for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) helper_skip[i] = 1;
             if (e >= 0 && e < d.n_expert) {
                 const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
                 if (slot >= 0) {
@@ -6041,20 +6198,120 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ++groups;
         };
-        if (bucket_plan && vram_n > 1) {
-            int max_bucket = 4;
-            if (bucket_chunk_cfg > 4) {
-                for (int idx = 0; idx < vram_n; ++idx) {
-                    const int c = (int) cnt_same[vram_i0[idx]];
-                    if (c > max_bucket) max_bucket = c;
+        auto visit_vram_groups = [&](auto emit) {
+            if (bucket_plan && vram_n > 1) {
+                int max_bucket = 4;
+                if (bucket_chunk_cfg > 4) {
+                    for (int idx = 0; idx < vram_n; ++idx) {
+                        const int c = (int) cnt_same[vram_i0[idx]];
+                        if (c > max_bucket) max_bucket = c;
+                    }
                 }
+                for (int me = max_bucket; me >= 1; --me)
+                    for (int idx = 0; idx < vram_n; ++idx)
+                        if (cnt_same[vram_i0[idx]] == me) emit(idx);
+            } else {
+                for (int idx = 0; idx < vram_n; ++idx) emit(idx);
             }
-            for (int me = max_bucket; me >= 1; --me)
-                for (int idx = 0; idx < vram_n; ++idx)
-                    if (cnt_same[vram_i0[idx]] == me) emit_vram_group(idx);
-        } else {
-            for (int idx = 0; idx < vram_n; ++idx) emit_vram_group(idx);
+        };
+        if (auto* cfg = P.mirror_dispatch; cfg && P.mirror_replay) {
+            auto try_mirror = [&]() {
+                using mirror::Owner;
+                if (bad_id || P.device_hits_only || P.reduce_miss || n_tok <= 1 || k != 10 ||
+                    !native || !d.row_is_draft || d.peer || d.fs || fetch_on || d.remote_count != 1) {
+                    ++cfg->skip_window;
+                    return;
+                }
+                auto& remote = *d.remote[0];
+                std::vector<mirror::Residency> res((size_t) d.n_expert);
+                const auto state = remote.hot_mirror_residency(d.layers, n_tok, k, ids, d.host_res, res.data());
+                if (state != mirror::HelperState::Ready) { ++cfg->skip_helper; return; }
+                for (int q = 0; q < vram_n; ++q) ++res[ids[vram_i0[q]]].primary_chunks;
+                std::vector<mirror::Pick> picks;
+                picks.reserve((size_t) n);
+                int primary_groups = 0, exclusive_groups = 0;
+                for (int64_t i = 0; i < n; ++i) {
+                    auto& e = res[ids[i]];
+                    const bool exclusive = kind[i] == -1 && e.exclusive && !e.primary &&
+                                           !(helper_bypass_active && helper_skip[i]);
+                    picks.push_back({ids[i], kind[i] == 0 ? Owner::Primary : exclusive ? Owner::Helper :
+                                            kind[i] == -2 ? Owner::Skipped : Owner::Uncovered});
+                    if (!d.row_is_draft[P.mirror_token_begin + i / k]) e.mirror = false;
+                    if (first_of[i] == i) {
+                        primary_groups += kind[i] == 0;
+                        exclusive_groups += exclusive;
+                    }
+                }
+                if (!exclusive_groups) { ++cfg->skip_exclusive; return; }
+                if (primary_groups <= 1) { ++cfg->skip_primary; return; }
+                if (std::none_of(res.begin(), res.end(), [](const auto& e) { return e.primary && e.mirror; })) {
+                    ++cfg->skip_mirror;
+                    return;
+                }
+                const auto budget = cfg->budget;
+                mirror_offer.emplace(mirror::prepare_handoff({n_tok, true, state}, picks, res, budget));
+                if (mirror_offer->mirror_rows.empty()) { ++cfg->skip_price; return; }
+
+                // Save the exact chunks the legacy plan would emit, with the original slot and output indices.
+                replay = {};
+                visit_vram_groups([&](int idx) {
+                    const int16_t i0 = vram_i0[idx];
+                    if (!mirror_offer->helper_mask[i0] || replay.chunks >= mirror::kReplayChunks) return;
+                    replay.ptr[replay.chunks] = vram_ptr[idx];
+                    replay.start[replay.chunks++] = replay.rows;
+                    for (int16_t i = i0; i >= 0 && replay.rows < mirror::kReplayRows; i = next_same[i]) {
+                        replay.dst[replay.rows] = i;
+                        replay.tok[replay.rows++] = (int32_t) (i / k);
+                    }
+                });
+                const auto& moved = mirror_offer->mirror_rows;
+                if (moved.size() != (size_t) replay.rows || replay.rows > n_tok ||
+                    std::adjacent_find(moved.begin(), moved.end(), [&](int a, int b) { return a / k == b / k; }) != moved.end()) {
+                    ++cfg->skip_bounds;
+                    return;
+                }
+                replay.start[replay.chunks] = replay.rows;
+                ++cfg->candidates;
+                cfg->primary_groups += primary_groups;
+                cfg->primary_chunks += vram_n;
+                cfg->exclusive_picks += mirror_offer->exclusive_rows.size();
+                cfg->exclusive_groups += exclusive_groups;
+                cfg->mirror_picks += moved.size();
+                ++cfg->mirror_groups;
+                cfg->mirror_chunks += replay.chunks;
+                cfg->predicted_gain_us += mirror_offer->predicted_gain_us;
+                if (cfg->mode == mirror::Mode::Dry) return;
+                if (cfg->fault_mode() && (cfg->fault_exercised ||
+                    (cfg->fault_layer >= 0 && cfg->fault_layer != d.layers) || ++cfg->fault_seen != cfg->fault_ordinal)) return;
+                if (cfg->mode == mirror::Mode::Reference)
+                    mirror_offer.emplace(mirror::prepare_handoff({n_tok, false, state}, picks, res, budget));
+
+                mirror::Request request{*mirror_offer, {}, cfg->fault_mode()};
+                static thread_local std::string err;
+                if (!remote.begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, err, nullptr,
+                                  helper_bypass_active ? helper_skip : nullptr, &request)) {
+                    d.failed = true; d.fail = err.c_str(); d.fail_layer = d.layers;
+                    return;
+                }
+                helper_started_early = true;
+                drain_early.remote = &remote;
+                mirror_submission = request.submission;
+                if (!mirror_submission.exact) ++cfg->declined;
+                else if (!mirror_submission.mirror_rows.empty()) {
+                    ++cfg->submitted;
+                    cfg->submitted_primary_groups += primary_groups - 1;
+                    cfg->submitted_exclusive_groups += exclusive_groups;
+                    cfg->submitted_exclusive_picks += mirror_submission.exclusive_rows.size();
+                    cfg->submitted_mirror_picks += mirror_submission.mirror_rows.size();
+                }
+                for (int64_t i = 0; i < n; ++i)
+                    if (remote.owns(i)) kind[i] = 2;
+            };
+            try_mirror();
         }
+        visit_vram_groups([&](int idx) {
+            if (kind[vram_i0[idx]] == 0) emit_vram_group(idx);
+        });
         P.start[groups] = entries;
         planned_vram_entries = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
@@ -6139,6 +6396,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
+        if (d.failed) return;
     }
     if (d.lookahead != nullptr) {
         if (d.lookahead->stats_on()) {
@@ -6181,10 +6439,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             d.plan->peer_signals_flag = true;
         }
     }
-    if (d.remote_count > 0) {
+    if (d.remote_count > 0 && !helper_started_early) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
-            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
+            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error,
+                                    nullptr, helper_bypass_active ? helper_skip : nullptr)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
@@ -6243,12 +6502,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         } else {
             for (int qi = 0; qi < n_act_toks; ++qi) {
                 const int t = act_toks[qi];
-                if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))
-                    act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-                else if (native)
-                    native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
-                else
-                    act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                quantize_window_act(d, lay, native, x_f, t);
             }
         }
     }
@@ -6537,6 +6791,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        drain_early.remote = nullptr;
+        const bool exact = helper_started_early && mirror_submission.exact;
+        const auto reply = mirror_submission.resolve_reply(exact && !d.remote[0]->rows_lost());
+        for (int r = 0; r < d.remote_count; ++r)   // a helper lost mid-request: its picks are computed here, the engine goes on
+            if (d.remote[r]->rows_lost() && !redo_lost_rows_multi(d, x_f, ids, n_tok, k, out, r, arithmetic,
+                                                               exact ? &reply : nullptr)) return;
+        if (exact) {
+            auto& cfg = *d.plan->mirror_dispatch;
+            const bool mixed = !mirror_submission.mirror_rows.empty();
+            if (mixed && reply.use_weighted_reply) ++cfg.accepted;
+            if (!reply.native_replay_rows.empty()) {
+                ++cfg.lost;
+                *d.plan->mirror_replay = replay;
+            }
+            if (d.remote[0]->hot_mirror_fault_exercised()) {
+                ++cfg.fault_exercised;
+                d.plan->mirror_replay->capture = 1;
+            }
+        }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

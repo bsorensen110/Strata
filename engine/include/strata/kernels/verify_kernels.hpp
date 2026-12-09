@@ -111,6 +111,10 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+void wait_copy_plan_or_abort(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n, void* stream);
+void wait_pcie_or_abort(const uint32_t* flag, uint32_t value, int32_t* counts, const int32_t* start2, void* stream);
+#endif
 /// Copy `T * 4` step words from `m_step` (mapped host memory) to `step` and broadcast each token's `step[t*4 + 0]`
 /// position to `pos` (`[T][NH]`), `pos + MT * NH` (`[T][NKV]`), and `pos + MT * (NH + NKV)` (`[T][IQ]`) in one launch.
 void copy_step_pos_from_mapped(int32_t* step, int32_t* pos, const int32_t* m_step, int T, int MT, int NH, int NKV,

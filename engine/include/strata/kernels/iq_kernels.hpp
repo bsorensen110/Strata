@@ -76,6 +76,39 @@ constexpr int kXmxGroupMax = 16;
 void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, const int32_t* cnt, int n,
                     const uint16_t* X, float* Y, int N, int K, void* stream);
 
+/// Pure host-testable dispatch predicate for `native_down_lds_kernel` (CUDA/HIP).
+/// Keep in sync with `native_expert_grouped_impl`'s down-projection switch.
+enum class NativeDownLdsRoute : uint8_t {
+    Fallback = 0,
+    Lds = 1,
+};
+
+struct NativeDownDispatchSpec {
+    int d_type = -1;
+    int64_t n_ff = 0;
+    int em0d = 0;
+    bool has_token_sum = false;
+    bool is_hip = false;
+    bool is_gfx1151 = false;
+    bool q6k_experts_built = false;
+};
+
+inline constexpr bool lds_down_type_ok(const NativeDownDispatchSpec& s) noexcept {
+    const bool lds_down_upstream = s.n_ff <= 4096 &&
+                                   (s.d_type == 8 || s.d_type == 12 || s.d_type == 13 ||
+                                    (s.q6k_experts_built && s.d_type == 14) ||
+                                    s.d_type == 18 || s.d_type == 21 || s.d_type == 23);
+    const bool lds_down_fork = s.d_type == 42 || s.d_type == 40 || (s.d_type == 20 && !s.is_gfx1151);
+    const bool lds_down_cuda_q51 = !s.is_hip && s.n_ff > 0 && s.n_ff <= 4096 && s.d_type == 7;
+    return lds_down_upstream || lds_down_fork || lds_down_cuda_q51;
+}
+
+inline constexpr NativeDownLdsRoute native_down_lds_route(const NativeDownDispatchSpec& s) noexcept {
+    if (!s.has_token_sum && (s.em0d == 7 || s.em0d == 8) && lds_down_type_ok(s))
+        return NativeDownLdsRoute::Lds;
+    return NativeDownLdsRoute::Fallback;
+}
+
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
 /// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.
@@ -86,6 +119,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// CUDA remote-decode path: when the selected down kernel supports it, write each expert result directly into the
+/// zeroed token sum using its per-entry router weight. `fused` reports whether the down kernel used this epilogue.
+void native_expert_grouped_fused_reduce(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                        const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                        const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                        const void* x_q8_1, void* scratch, float* out, void* stream,
+                                        int64_t grid_groups, const float* entry_weights, float* token_sum, bool* fused);
 /// OWN-I8 (research, off by default): the same call as `native_expert_grouped` on our own int8 dot-product kernels - a tile of
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no

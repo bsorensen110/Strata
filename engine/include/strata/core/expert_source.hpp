@@ -396,6 +396,8 @@ private:
     static constexpr int kVoteN = 16;
 };
 
+namespace seabraid_hot_mirror { struct Dispatch; struct Replay; }
+
 /// Plan v0.3 P6: what the GPU computes in a verify window's layer, written by the pool (mapped host memory) right
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
 /// blob is a VRAM slot or a pinned host blob read over PCIe.
@@ -431,6 +433,10 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    seabraid_hot_mirror::Dispatch* mirror_dispatch = nullptr;
+    seabraid_hot_mirror::Replay* mirror_replay = nullptr;   ///< this batch graph site's payload, released by the final CPU flag
+    int mirror_token_begin = 0;     ///< group's offset in the batch's draft/anchor tags
+    const char* mirror_pool_error = nullptr;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -790,6 +796,17 @@ public:
     void set_extra_drop_files(std::vector<std::string> paths) { extra_drop_files_ = std::move(paths); }
     /// Whether the experts are read from the GGUF shards in place (no experts.bin).
     bool gguf_mode() const { return !role_ptr_.empty(); }
+    /// seabraid file moves: the files this source reads, in the order `file_extents` indexes them (experts.bin alone, or the
+    /// GGUF shards native_experts.txt names, in the order they were first mapped).  Empty before `open`.
+    const std::vector<std::string>& file_paths() const { return paths_; }
+    /// One piece of an expert's blob: `length` bytes at `offset` of `file_paths()[file]`.  Integers only, the layout of the
+    /// helper wire's FileExtent (adapters/strata/wire/strata/seabraid/channel_layout.hpp), so a caller copies it across.
+    struct FileExtent { uint32_t file; uint32_t length; uint64_t offset; };
+    /// Where blob (layer, expert) lives in the files, in blob order: one extent for experts.bin, three (gate, up, down) for the
+    /// GGUF in place.  False (n = 0) for a cell outside the model, after drop_mapping, or for a piece over 4 GiB.
+    /// WHY here: the addressing has ONE owner.  The extents come from spans(), the function copy_from_files and the page-cache
+    /// probes already read, so a reader that preads them cannot disagree with the bytes this source assembles.
+    bool file_extents(int64_t layer, int64_t expert, FileExtent out[3], int& n) const;
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open
     /// as a fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -934,6 +951,10 @@ public:
     /// STRATA_RAM_ADAPT: the same move as replace_resident, but `in` is copied out of the finished stage buffer
     /// a demand read left it in (no file read).  False, nothing changed, when `in` is not staged or still filling.
     bool replace_resident_staged(int64_t layer, int64_t in, int64_t out);
+    /// Pyramid (the fallback rung): the same move, with `in`'s bytes supplied by the caller (`bytes`, blob_bytes(layer) of
+    /// them: a verified copy the placement round staged), so no file read.  Same preconditions; false, nothing changed, when
+    /// any fails.  The public face of install_resident.
+    bool replace_resident_from(int64_t layer, int64_t in, int64_t out, const uint8_t* bytes) { return install_resident(layer, in, out, bytes); }
     int64_t ram_adapts() const { return ram_adapts_; }
     int64_t ram_staged() const { return ram_staged_; }   ///< of ram_adapts(): copied out of a stage buffer
     // ---- 149-prefetch (STRATA_RAM_ADAPT2): the same promotion, staged.  `ram_stage` queues the read of `in` on an I/O thread
@@ -1319,8 +1340,9 @@ private:
     mutable std::atomic<uint64_t> io_cached_{0}, io_uncached_{0}, io_pread_bytes_{0}, io_pread_us_{0}, io_pread_n_{0};
     std::atomic<uint64_t> io_pf_jobs_{0}, io_pf_demand_{0}, io_pf_blobs_{0}, io_pf_skips_{0}, io_pf_dropped_{0}, io_pf_used_{0}, io_pf_unused_{0},
         io_crit_us_{0}, io_crit_n_{0};
-    struct Span { const uint8_t* p; uint64_t n; int fd; uint64_t off; uint64_t at; };
-    /// The (up to 3) file ranges of a blob: pointer in the mapping, size, descriptor and file offset, offset in the blob.
+    struct Span { const uint8_t* p; uint64_t n; int fd; uint64_t off; uint64_t at; size_t file; };
+    /// The (up to 3) file ranges of a blob: pointer in the mapping, size, descriptor and file offset, offset in the blob, index of the
+    /// file in paths_.
     int spans(int64_t layer, int64_t expert, Span* out) const;
     /// Bytes of the blob's pages in the page cache (mincore); `total` the blob's bytes.
     /// `exact` false: four sampled pages (a blob is cached when they are; a handful of syscalls, not hundreds of pages' walk).

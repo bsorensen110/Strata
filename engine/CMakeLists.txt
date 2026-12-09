@@ -11,6 +11,19 @@
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.72 LANGUAGES CXX)
+# seabraid: the helper wire (strata/seabraid/channel.hpp, channel_layout.hpp, expert_spec.hpp) is owned by Seabraid's
+# Strata adapter (adapters/strata/wire) and included from there, never copied into this tree: the engine's remote tier,
+# the helper and the adapter then compile one definition of the bytes they share.  Set before any target is defined.
+set(SEABRAID_WIRE_INCLUDE "" CACHE PATH "Seabraid adapters/strata/wire (empty: derived from SEABRAID_STRATA_SOURCE_DIR)")
+set(_seabraid_wire "${SEABRAID_WIRE_INCLUDE}")
+if(NOT _seabraid_wire AND SEABRAID_STRATA_SOURCE_DIR)
+  get_filename_component(_seabraid_wire "${SEABRAID_STRATA_SOURCE_DIR}/../../adapters/strata/wire" ABSOLUTE)
+endif()
+if(NOT EXISTS "${_seabraid_wire}/strata/seabraid/channel.hpp")
+  message(FATAL_ERROR "The seabraid channel header lives in Seabraid: set SEABRAID_STRATA_SOURCE_DIR (<seabraid>/compat/strata) "
+                      "or SEABRAID_WIRE_INCLUDE (<seabraid>/adapters/strata/wire)")
+endif()
+include_directories("${_seabraid_wire}")
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -120,8 +133,9 @@ if(STRATA_HIP_GFX906)
   set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
-# llama.cpp's MMQ prompt kernels are no longer in the tree (0.2.16): every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
-# and the FP16 path.  MMQ comparison builds come from the v0.2.15 tag.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_mmq.cmake)
+# By default CUDA and HIP build Strata's own prompt kernels and the FP16 path;
+# STRATA_RESTORE_MMQ opts into the experimental historical HIP MMQ path.
 # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
 # switch STRATA_AMD_COMMUNITY_TUNING: OFF compiles the portable signed-byte dot for gfx1010 again (the SDWA sequence of #4855).
 # The rocBLAS tables are switched at run time (STRATA_AMD_COMMUNITY_TUNING=0).
@@ -200,6 +214,10 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 # token gates identical).  arm64 was OFF until the gate/up loop's store-forwarding stall was fixed (OWN-2N2); the Spark pool decode then measured
 # 0.992 of ggml's over 18 interleaved pairs.  -DSTRATA_OWN_CPU_QUANT=OFF builds the ggml-cpu pool.
 option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quant) instead of ggml-cpu's type traits" ON)
+if(STRATA_RESTORE_MMQ AND STRATA_ENABLE_HIP AND
+   (NOT STRATA_NATIVE_EXPERTS OR STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT))
+  message(FATAL_ERROR "STRATA_RESTORE_MMQ on HIP requires STRATA_NATIVE_EXPERTS=ON, STRATA_BUILD_TESTS=OFF and STRATA_OWN_CPU_QUANT=ON; it cannot mix its pinned GGML with another GGML build")
+endif()
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
@@ -301,6 +319,21 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(accept_hist_test PRIVATE include)
   target_compile_features(accept_hist_test PRIVATE cxx_std_17)
   add_test(NAME accept_hist_test COMMAND accept_hist_test)
+
+  add_executable(cpu_reduce_miss_policy_test tests/core/cpu_reduce_miss_policy_test.cpp)
+  target_include_directories(cpu_reduce_miss_policy_test PRIVATE include)
+  target_compile_features(cpu_reduce_miss_policy_test PRIVATE cxx_std_17)
+  add_test(NAME cpu_reduce_miss_policy_test COMMAND cpu_reduce_miss_policy_test)
+
+  add_executable(private_decode_policy_test tests/core/private_decode_policy_test.cpp)
+  target_include_directories(private_decode_policy_test PRIVATE include)
+  target_compile_features(private_decode_policy_test PRIVATE cxx_std_17)
+  add_test(NAME private_decode_policy_test COMMAND private_decode_policy_test)
+
+  add_executable(decode_shared_helper_test tests/core/decode_shared_helper_test.cpp)
+  target_include_directories(decode_shared_helper_test PRIVATE include)
+  target_compile_features(decode_shared_helper_test PRIVATE cxx_std_20)
+  add_test(NAME decode_shared_helper_test COMMAND decode_shared_helper_test)
 
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
   target_include_directories(batch_telemetry_test PRIVATE include)
@@ -468,6 +501,17 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  add_executable(batch_concurrent_read_policy_test tests/program/batch_concurrent_read_policy_test.cpp)
+  target_include_directories(batch_concurrent_read_policy_test PRIVATE include)
+  add_test(NAME batch_concurrent_read_policy_test COMMAND batch_concurrent_read_policy_test)
+  add_executable(placement_concurrent_read_gate_test tests/core/placement_concurrent_read_gate_test.cpp)
+  target_include_directories(placement_concurrent_read_gate_test PRIVATE include)
+  add_test(NAME placement_concurrent_read_gate_test COMMAND placement_concurrent_read_gate_test)
+  add_executable(remote_experts_concurrency_test tests/core/remote_experts_concurrency_test.cpp)
+  target_include_directories(remote_experts_concurrency_test PRIVATE include)
+  target_link_libraries(remote_experts_concurrency_test PRIVATE strata_engine)
+  add_test(NAME remote_experts_concurrency_test COMMAND remote_experts_concurrency_test)
+  set_tests_properties(remote_experts_concurrency_test PROPERTIES TIMEOUT 20)
   # the model's geometry from its metadata, and the check against the kernels' compiled shape (synthetic)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
@@ -511,6 +555,31 @@ if(STRATA_BUILD_TESTS)
   add_executable(stage_reserve_test tests/program/stage_reserve_test.cpp)
   target_include_directories(stage_reserve_test PRIVATE include)
   add_test(NAME stage_reserve_test COMMAND stage_reserve_test)
+
+  # The helper-written text fields (msg, helper_name, err, tier_err, pf_err) are read only through seabraid::bounded_text: a helper
+  # that omits the NUL must not make the engine over-read, and its text must not carry terminal escapes.  Header-only, no GPU.
+  add_executable(seabraid_bounded_text_test tests/core/seabraid_bounded_text_test.cpp)
+  target_include_directories(seabraid_bounded_text_test PRIVATE include)
+  add_test(NAME seabraid_bounded_text_test COMMAND seabraid_bounded_text_test)
+
+  # SEABRAID_STRATA_HOT_SHARE: the f-paced interleave of the expert ranking between the primary and the helper (header-only;
+  # re-enacts the primary's sized-slot loop and seabraid_open's walk, checks them disjoint and on plan)
+  add_executable(seabraid_hot_share_test tests/program/seabraid_hot_share_test.cpp)
+  target_include_directories(seabraid_hot_share_test PRIVATE include)
+  add_test(NAME seabraid_hot_share_test COMMAND seabraid_hot_share_test)
+  add_executable(decode_shared_tc_host_test tests/kernels/decode_shared_tc_host_test.cpp)
+  add_test(NAME decode_shared_tc_host_test COMMAND decode_shared_tc_host_test)
+  add_executable(decode_shared_fuse_host_test tests/kernels/decode_shared_fuse_host_test.cpp)
+  add_test(NAME decode_shared_fuse_host_test COMMAND decode_shared_fuse_host_test)
+
+  add_executable(seabraid_hot_mirror_test tests/program/seabraid_hot_mirror_test.cpp)
+  target_include_directories(seabraid_hot_mirror_test PRIVATE include)
+  add_test(NAME seabraid_hot_mirror_test COMMAND seabraid_hot_mirror_test)
+
+  # N-card ladder M3: the expert ownership map and its prepare/commit/abort transition on fake cards (host only, no GPU)
+  add_executable(ownership_map_test tests/core/ownership_map_test.cpp src/core/ownership_map.cpp)
+  target_include_directories(ownership_map_test PRIVATE include)
+  add_test(NAME ownership_map_test COMMAND ownership_map_test)
 
   # the layer split's spill walk (header-only arithmetic: who is short, which step comes next)
   add_executable(split_walk_test tests/program/split_walk_test.cpp)
@@ -820,7 +889,11 @@ if(STRATA_NATIVE_EXPERTS)
     strata_ggml_configure_root()
   else()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # (what strata_ggml_configure_root sets for the whole project)
-    message(STATUS "Strata: no ggml in this build (own CPU pool, no MMQ, tests off)")
+    if(STRATA_RESTORE_MMQ AND STRATA_ENABLE_HIP)
+      message(STATUS "Strata: own CPU pool; restored MMQ uses a separate pinned GGML base")
+    else()
+      message(STATUS "Strata: no ggml in this build (own CPU pool, no MMQ, tests off)")
+    endif()
   endif()
   strata_cpu_native_experts()
   strata_quant_layer()
@@ -1141,4 +1214,71 @@ if(STRATA_BUILD_TESTS)
   message(STATUS "strata tests: ON - ${_strata_test_kinds}")
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
+endif()
+
+# External expert helpers (seabraid): an out-of-process helper serves the remote expert tier over a
+# shared-memory channel (include/strata/seabraid/channel.hpp), so a GPU of another vendor can hold experts.  The helper's own
+# sources live in the seabraid checkout; empty = not built.
+option(STRATA_SEABRAID_BUILD_HELPERS "Build Seabraid out-of-process helper and sums tools" ON)
+set(SEABRAID_STRATA_SOURCE_DIR "" CACHE PATH "seabraid checkout that provides the external expert helper (empty: none)")
+if(STRATA_SEABRAID_SOURCE_DIR)
+  if(NOT EXISTS "${STRATA_SEABRAID_SOURCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "STRATA_SEABRAID_SOURCE_DIR must name the Seabraid checkout root")
+  endif()
+  set(SEABRAID_EMBED_STRATA_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}")
+  set(SEABRAID_EMBED_STRATA_GEOMETRY "${_strata_geo_out}")
+  set(SEABRAID_EMBED_STRATA_TESTING "${STRATA_BUILD_TESTS}")
+  set(SEABRAID_EMBED_STRATA_WINDOW "${_strata_window_max_t}")
+  set(SEABRAID_BUILD_STRATA_ADAPTER ON)
+  add_subdirectory("${STRATA_SEABRAID_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/seabraid")
+  if(NOT TARGET seabraid_strata_runtime)
+    message(FATAL_ERROR "STRATA_SEABRAID_SOURCE_DIR did not provide the Seabraid Qwen runtime target")
+  endif()
+  target_link_libraries(strata_engine PUBLIC seabraid_strata_runtime)
+  target_compile_definitions(strata_engine PUBLIC STRATA_HAVE_SEABRAID=1)
+  if(STRATA_BUILD_TESTS AND NOT WIN32)
+    add_executable(private_decode_replay_test tests/core/private_decode_replay_test.cpp)
+    target_link_libraries(private_decode_replay_test PRIVATE strata_engine)
+    add_test(NAME private_decode_replay_test COMMAND private_decode_replay_test)
+    set_tests_properties(private_decode_replay_test PROPERTIES TIMEOUT 60)
+    add_executable(router_lookahead_test tests/core/router_lookahead_test.cpp)
+    target_link_libraries(router_lookahead_test PRIVATE strata_engine)
+    add_test(NAME router_lookahead_test COMMAND router_lookahead_test)
+    set_tests_properties(router_lookahead_test PROPERTIES TIMEOUT 10)
+  endif()
+endif()
+if(STRATA_SEABRAID_BUILD_HELPERS AND SEABRAID_STRATA_SOURCE_DIR AND TARGET strata)
+  add_subdirectory("${SEABRAID_STRATA_SOURCE_DIR}/strata-ext" "${CMAKE_BINARY_DIR}/seabraid-strata-ext")
+  set(_seabraid_xv "${SEABRAID_STRATA_SOURCE_DIR}/strata-ext")
+  add_executable(seabraid-helper-xvendor
+    "${_seabraid_xv}/src/helper.cpp"
+    "${_seabraid_xv}/src/card_bench.cpp"
+    "${_seabraid_xv}/src/card_bench_run.cpp"
+    src/seabraid/helper_serve_xvendor.cpp)
+  target_include_directories(seabraid-helper-xvendor PRIVATE
+    "${_seabraid_xv}/include" "${_seabraid_xv}/src"
+    "${SEABRAID_STRATA_WIRE_INCLUDE}" ${_strata_gpu_include_directories})
+  target_link_libraries(seabraid-helper-xvendor PRIVATE
+    seabraid_file_fetch strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  seabraid_harden(seabraid-helper-xvendor EXE)
+  # D7 re-tiering call site (seabraid_retier target, strata-ext).  Linked and defined here, in the directory that owns `strata`,
+  # so a build without SEABRAID_STRATA_SOURCE_DIR (or with an older checkout) compiles none of the --retier code.
+  if(TARGET seabraid_strata_placement_driver)
+    target_link_libraries(strata PRIVATE seabraid_strata_placement_driver)
+    if(STRATA_BUILD_TESTS AND NOT WIN32)
+      add_executable(placement_stop_policy_test tests/core/placement_stop_policy_test.cpp)
+      target_include_directories(placement_stop_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+      target_link_libraries(placement_stop_policy_test PRIVATE seabraid_strata_placement_driver)
+      add_test(NAME placement_stop_policy_test COMMAND placement_stop_policy_test)
+      add_executable(placement_driver_fault_test tests/core/placement_driver_fault_test.cpp)
+      target_include_directories(placement_driver_fault_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+      target_link_libraries(placement_driver_fault_test PRIVATE seabraid_strata_placement_driver ${CMAKE_DL_LIBS})
+      add_test(NAME placement_driver_fault_test COMMAND placement_driver_fault_test)
+      set_tests_properties(placement_driver_fault_test PROPERTIES TIMEOUT 30)
+    endif()
+  endif()
+  if(TARGET seabraid_retier)
+    target_link_libraries(strata PRIVATE seabraid_retier)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_SEABRAID_RETIER=1)
+  endif()
 endif()

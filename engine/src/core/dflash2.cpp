@@ -206,9 +206,11 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
     if (ctx_batch_) return true;
     auto* cb = new CtxBatch();
     constexpr int B = CtxBatch::kB;
+    cudaError_t alloc_error = cudaSuccess;
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-        return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
+        alloc_error = cudaMalloc((void**) p, n * sizeof(T));
+        return alloc_error == cudaSuccess;
     };
     const size_t tap_n = std::max<size_t>(taps_.size(), 1) * (size_t) N_;
     bool ok = dev(&cb->pos, B) && dev(&cb->rt, (size_t) B * 128) &&
@@ -216,17 +218,21 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
               dev(&cb->fcy, (size_t) B * N_) && dev(&cb->kc, (size_t) B * NKV_ * HD_) &&
               dev(&cb->vc, (size_t) B * NKV_ * HD_);
     for (int i = 0; ok && i < 2; ++i) {
-        ok = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming) == cudaSuccess;
+        alloc_error = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming);
+        ok = alloc_error == cudaSuccess;
         if (ok && log_on_) {
-            ok = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault) == cudaSuccess &&
-                 cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+            alloc_error = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault);
+            ok = alloc_error == cudaSuccess;
+            if (ok) {
+                alloc_error = cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault);
+                ok = alloc_error == cudaSuccess;
+            }
         }
     }
     if (!ok) {
-        (void) cudaGetLastError();
+        err = std::string("dflash2: context batch scratch allocation: ") + cudaGetErrorString(alloc_error);
         ctx_batch_ = cb;
         free_ctx_batch();
-        (void) err;
         return false;
     }
     ctx_batch_ = cb;
@@ -342,6 +348,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err,
     if (tensors_.empty() || NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560 || L_ > 8 || window_ + 16 > kRing) {
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
+    }
+    // Drafts never change the output (the target verifies every token), so this trades acceptance for drafter time.
+    if (const char* w = std::getenv("STRATA_DF2_WINDOW"); w != nullptr && w[0] != '\0') {
+        const int v = std::atoi(w);
+        if (v >= 16 && v < window_) {
+            std::fprintf(stderr, "strata dflash2: STRATA_DF2_WINDOW=%d: the drafter attends the last %d context rows (pack: %d)\n", v, v, window_);
+            window_ = v;
+        }
     }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
@@ -1318,6 +1332,42 @@ bool Dflash2Drafter::prewarm_batch_slots(Dflash2Drafter* const* slots, int n_slo
         cudaGraphExec_t exec = nullptr;
         if (!capture_batch_full(&it, 1, kw, exec, err)) return false;
     }
+    for (int n_items = 2; n_items <= n1; ++n_items) {
+        BatchSlotItem items[kBatchMaxSlots] = {};
+        int total_rows = 0;
+        int row_off = 0;
+        for (int idx = 0; idx < n_items; ++idx) {
+            Dflash2Drafter* slot = slots[idx];
+            if (slot == nullptr || !slot->bound_ || slot->device_ != device_) {
+                total_rows = 0;
+                break;
+            }
+            const int kw = std::max(1, std::min((int) kDrafts, slot->max_drafts()));
+            BatchSlotItem& it = items[idx];
+            it.slot = slot;
+            it.n_new = 1;
+            it.k_want = kw;
+            h_bmeta_[idx * 4 + 0] = row_off;
+            h_bmeta_[idx * 4 + 1] = kw;
+            h_bmeta_[idx * 4 + 2] = 0;
+            h_bmeta_[idx * 4 + 3] = 0;
+            h_meta_[kMetaAnchor + idx] = 1;
+            h_meta_[kMetaEpoch + idx] = slot->epoch_;
+            h_meta_[kMetaSlotInfo + idx * 4 + 0] = idx;
+            h_meta_[kMetaSlotInfo + idx * 4 + 1] = 0;
+            h_meta_[kMetaSlotInfo + idx * 4 + 2] = 1;
+            h_meta_[kMetaSlotInfo + idx * 4 + 3] = 1;
+            for (int i = 0; i < 8; ++i) {
+                h_meta_[kMetaBlkPos + idx * 8 + i] = 1 + i;
+                h_meta_[kMetaBlkTok + idx * 8 + i] = i == 0 ? 0 : slot->mask_token_;
+            }
+            row_off += kw;
+            total_rows += kw;
+        }
+        if (total_rows == 0) continue;
+        cudaGraphExec_t exec = nullptr;
+        if (!capture_batch_full(items, n_items, total_rows, exec, err)) return false;
+    }
     ms_capture += ms_since(t0);
     return true;
 }
@@ -1874,7 +1924,8 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         const char* e = std::getenv("STRATA_DF2_CTX_BATCH");
         return !(e && e[0] == '0');
     }();
-    if (batch_on && n > kRows && prof_ == nullptr && ensure_ctx_batch(err)) {
+    if (batch_on && n > kRows && prof_ == nullptr) {
+        if (!ensure_ctx_batch(err)) return false;
         auto* cb = ctx_batch_;
         constexpr int B = CtxBatch::kB;
         h_meta_[18] = epoch_;
@@ -2003,6 +2054,42 @@ bool Dflash2Drafter::context_wait(std::string& err) {
     const OnDevice on_device(device_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
+    return true;
+}
+
+bool Dflash2Drafter::prepare_context(std::string& err) {
+    err.clear();
+    if (!bound_) { err = "dflash2: context preparation requires a bound drafter"; return false; }
+    return ensure_ctx_batch(err);
+}
+
+bool Dflash2Drafter::drain_all(std::string& err) {
+    err.clear();
+    if (!context_wait(err)) return false;
+    const OnDevice on_device(device_);
+    if (cs_ != nullptr && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2: drain context stream: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (cs2_ != nullptr && cudaStreamSynchronize(cs2_) != cudaSuccess) {
+        err = std::string("dflash2: drain fork stream: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (precomp_pending_ && ev_pre_ != nullptr && cudaEventSynchronize(ev_pre_) != cudaSuccess) {
+        err = std::string("dflash2: drain precompute event: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (cs_pre_ != nullptr && cudaStreamSynchronize(cs_pre_) != cudaSuccess) {
+        err = std::string("dflash2: drain precompute stream: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (pend_n_ > 0) log_flush();
+    for (const PendingPrecompLog& pl : pend_precomp_logs_) {
+        if (pl.slot != nullptr) pl.slot->log_flush(pl.off, h_logq_, h_logd_);
+    }
+    pend_precomp_logs_.clear();
+    precomp_pending_ = false;
+    clear_precomputed_context();
     return true;
 }
 
@@ -2287,21 +2374,33 @@ void Dflash2Drafter::precompute_batch_context(const float* taps, int n_rows, con
         const bool want_log = log_on_ && h_logq_ != nullptr && h_logd_ != nullptr;
         bool launched_graph = false;
         if (df2_precomp_graph_on() && prof_ == nullptr && n_rows <= kPrecompGraphMax) {
-            if (precomp_exec_[n_rows] != nullptr &&
-                (precomp_exec_taps_[n_rows] != taps || precomp_exec_log_[n_rows] != want_log)) {
-                reset_precomp_graph(n_rows, pre_cs, false);
-            }
-            if (!precomp_graph_failed_[n_rows]) {
-                if (precomp_exec_[n_rows] == nullptr &&
-                    !capture_precompute_batch_context(taps, n_rows, want_log, pre_cs)) {
-                    precomp_graph_failed_[n_rows] = true;
-                }
-                if (precomp_exec_[n_rows] != nullptr) {
+            if (capture_blocked_) {
+                if (precomp_exec_[n_rows] != nullptr && precomp_exec_taps_[n_rows] == taps &&
+                    precomp_exec_log_[n_rows] == want_log) {
                     if (cudaGraphLaunch(precomp_exec_[n_rows], pre_cs) == cudaSuccess) {
                         launched_graph = true;
                     } else {
                         (void) cudaGetLastError();
                         reset_precomp_graph(n_rows, pre_cs, true);
+                    }
+                }
+            } else {
+                if (precomp_exec_[n_rows] != nullptr &&
+                    (precomp_exec_taps_[n_rows] != taps || precomp_exec_log_[n_rows] != want_log)) {
+                    reset_precomp_graph(n_rows, pre_cs, false);
+                }
+                if (!precomp_graph_failed_[n_rows]) {
+                    if (precomp_exec_[n_rows] == nullptr &&
+                        !capture_precompute_batch_context(taps, n_rows, want_log, pre_cs)) {
+                        precomp_graph_failed_[n_rows] = true;
+                    }
+                    if (precomp_exec_[n_rows] != nullptr) {
+                        if (cudaGraphLaunch(precomp_exec_[n_rows], pre_cs) == cudaSuccess) {
+                            launched_graph = true;
+                        } else {
+                            (void) cudaGetLastError();
+                            reset_precomp_graph(n_rows, pre_cs, true);
+                        }
                     }
                 }
             }
@@ -2719,11 +2818,11 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
             can_use_precomp = false;
         }
         if (!use_batch_body) {
-            if (sl.graph_taps_ != nullptr && sl.graph_taps_ != it.taps) {
+            if (!capture_blocked_ && sl.graph_taps_ != nullptr && sl.graph_taps_ != it.taps) {
                 err = "dflash2: the taps buffer moved after capture";
                 return false;
             }
-            if (!prof_ && !sl.body_exec_[it.n_new]) {
+            if (!capture_blocked_ && !prof_ && !sl.body_exec_[it.n_new]) {
                 for (int i = 0; i < 8; ++i) sl.h_meta_[i] = (int32_t) (it.pos0 + i);
                 if (!sl.capture_body(it.n_new, it.taps, err)) return false;
                 sl.graph_taps_ = it.taps;
@@ -2780,14 +2879,38 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
         if (can_use_precomp) {
             if (!prof_) {
                 cudaGraphExec_t g_exec = nullptr;
-                if (!capture_batch_full(items, n_items, total_rows, g_exec, err)) { clear_precomputed_context(); return false; }
+                if (capture_blocked_) {
+                    BatchFullGraphKey key{};
+                    key.n_items = n_items;
+                    key.total_rows = total_rows;
+                    for (int idx = 0; idx < n_items; ++idx) key.slots[idx] = items[idx].slot;
+                    ++batch_graph_tick_;
+                    for (BatchFullGraphEntry& e : batch_full_graphs_) {
+                        if (e.key == key && e.exec != nullptr) {
+                            e.last_use = batch_graph_tick_;
+                            g_exec = e.exec;
+                            break;
+                        }
+                    }
+                } else if (!capture_batch_full(items, n_items, total_rows, g_exec, err)) {
+                    clear_precomputed_context();
+                    return false;
+                }
                 clear_precomputed_context();
-                if (cudaGraphLaunch(g_exec, cs_) != cudaSuccess) {
+                if (g_exec != nullptr && cudaGraphLaunch(g_exec, cs_) != cudaSuccess) {
                     err = std::string("dflash2 draft_batch_slots (batch_full): ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                head_recorded_in_graph = true;
-                (void) cudaStreamQuery(cs_);
+                if (g_exec != nullptr) {
+                    head_recorded_in_graph = true;
+                    (void) cudaStreamQuery(cs_);
+                } else {
+                    kernels::copy_i32_from_mapped(d_meta_ + kMetaBlkPos, m_meta_ + kMetaBlkPos,
+                                                  kMetaPrecompPos - kMetaBlkPos, cs_);
+                    if (!record_batch_body_precomp(items, n_items, cs_, err, total_rows) ||
+                        !record_batch_head(n_items, total_rows, cs_, err, !skip_part("head"))) return false;
+                    head_recorded_in_graph = true;
+                }
             } else {
                 clear_precomputed_context();
                 kernels::copy_i32_from_mapped(d_meta_ + kMetaBlkPos, m_meta_ + kMetaBlkPos, kMetaPrecompPos - kMetaBlkPos, cs_);
@@ -2796,10 +2919,32 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
         } else if (!prof_ && n_items >= 2) {
             clear_precomputed_context();
             cudaGraphExec_t g_exec = nullptr;
-            if (!capture_batch_body(items, n_items, g_exec, err)) return false;
-            if (cudaGraphLaunch(g_exec, cs_) != cudaSuccess) {
+            if (capture_blocked_) {
+                BatchBodyGraphKey key{};
+                key.n_items = n_items;
+                for (int idx = 0; idx < n_items; ++idx) {
+                    key.slots[idx] = items[idx].slot;
+                    key.taps[idx] = items[idx].taps;
+                    key.n_new[idx] = items[idx].n_new;
+                }
+                ++batch_graph_tick_;
+                for (BatchBodyGraphEntry& e : batch_body_graphs_) {
+                    if (e.key == key && e.exec != nullptr) {
+                        e.last_use = batch_graph_tick_;
+                        g_exec = e.exec;
+                        break;
+                    }
+                }
+            } else if (!capture_batch_body(items, n_items, g_exec, err)) {
+                return false;
+            }
+            if (g_exec != nullptr && cudaGraphLaunch(g_exec, cs_) != cudaSuccess) {
                 err = std::string("dflash2 draft_batch_slots (batch_body): ") + cudaGetErrorString(cudaGetLastError());
                 return false;
+            } else if (g_exec == nullptr) {
+                kernels::copy_i32_from_mapped(d_meta_ + kMetaCtx, m_meta_ + kMetaCtx,
+                                              kMetaSlotInfo - kMetaCtx, cs_);
+                if (!record_batch_body(items, n_items, cs_, err)) return false;
             }
         } else {
             clear_precomputed_context();
@@ -2838,9 +2983,16 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
             if (prof_) {
                 kernels::copy_i32_from_mapped(sl.d_meta_, sl.m_meta_, 32, sl.cs_);
                 if (!sl.record_context(it.taps, it.n_new, sl.cs_, err) || !sl.record_block_body(sl.cs_, err)) return false;
-            } else if (cudaGraphLaunch(sl.body_exec_[it.n_new], sl.cs_) != cudaSuccess) {
-                err = std::string("dflash2 draft_batch_slots: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            } else if (!capture_blocked_ ||
+                       (sl.body_exec_[it.n_new] != nullptr && sl.graph_taps_ == it.taps)) {
+                if (cudaGraphLaunch(sl.body_exec_[it.n_new], sl.cs_) != cudaSuccess) {
+                    err = std::string("dflash2 draft_batch_slots: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } else {
+                kernels::copy_i32_from_mapped(sl.d_meta_, sl.m_meta_, 32, sl.cs_);
+                if (!sl.record_context(it.taps, it.n_new, sl.cs_, err) ||
+                    !sl.record_block_body(sl.cs_, err)) return false;
             }
             try {
                 kernels::df2_pack_head_rows(sl.fn_ + N_, sl.hsel_, fn_batch_ + (size_t) row_off * N_,

@@ -48,12 +48,14 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/batch_admit_merge.hpp"
 #include "strata/core/batch_df2_budget.hpp"
+#include "strata/core/batch_concurrent_read.hpp"
 #include "strata/core/batch_route_affinity.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/private_decode_policy.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -76,12 +78,27 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
+#if defined(STRATA_HAVE_SEABRAID_RETIER)   // seabraid D7 live re-tiering: only when built with -DSEABRAID_STRATA_SOURCE_DIR
+#include "strata/seabraid/retier_loop.hpp"
+#include "strata/core/ownership_rungs.hpp"
+#endif
+#if defined(STRATA_HAVE_SEABRAID)
+#include "strata/seabraid/channel_names.hpp"
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+#include "placement_driver.hpp"
+#include "strata/core/placement_stop_policy.hpp"
+#include "private_helper_rung.hpp"
+#include "file_moves.hpp"
+#include "strata/seabraid/file_stamp.hpp"
+#endif
+#endif
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/route_hist.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
@@ -135,6 +152,8 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/core/seabraid_hot_mirror.hpp"
+#include "strata/program/seabraid_hot_share.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -241,6 +260,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <optional>
 #include <new>
 #include <charconv>
+#include <string_view>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -1054,6 +1074,7 @@ struct Options {
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    bool batch_explicit_zero = false;
     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -1116,6 +1137,9 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    seabraid::RetierConfig retier;   ///< --retier*: seabraid D7 live re-tiering (default off; strata-ext/include/strata/seabraid/retier_loop.hpp)
+#endif
     int adapt_swaps = 96;
     bool adapt_swaps_given = false;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
@@ -1565,6 +1589,9 @@ void usage() {
                  "                       default 0; quality gate required before production use\n"
 #endif
                  );
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    std::fputs(seabraid::retier_help(), stderr);
+#endif
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -1814,6 +1841,8 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
+    if (t->d.failed && t->d.plan && t->d.plan->mirror_dispatch)
+        t->d.plan->mirror_pool_error = t->d.fail ? t->d.fail : "hot mirror: batch expert dispatch failed";
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
@@ -3919,6 +3948,95 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+    namespace hot_mirror = strata::core::seabraid_hot_mirror;
+    const char* mirror_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR");
+    const std::string_view mirror_mode = mirror_env ? mirror_env : "off";
+    const bool mirror_dispatch = mirror_mode == "dispatch";
+    const bool mirror_static = mirror_mode == "static" || mirror_dispatch;
+    hot_mirror::PlacementCaps mirror_caps;
+    hot_mirror::Dispatch mirror_config;
+    auto mirror_read = [](std::string_view text, auto& value) {
+        if (text.empty()) return false;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value);
+        return result.ec == std::errc() && result.ptr == end;
+    };
+    if (mirror_static) {
+        const char* cap_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR_CAP");
+        const std::string_view cap = cap_env ? cap_env : "";
+        const size_t sep = cap.find(':');
+        uint64_t mib = 0;
+        if (sep != std::string_view::npos && mirror_read(cap.substr(0, sep), mirror_caps.slots) &&
+            mirror_read(cap.substr(sep + 1), mib) && mib <= hot_mirror::kMaxMiB)
+            mirror_caps.bytes = mib * hot_mirror::kMiB;
+        if (!mirror_caps.valid()) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR_CAP needs slots:MiB (1..%zu:1..%llu)\n",
+                         hot_mirror::kMaxSlots, (unsigned long long) hot_mirror::kMaxMiB);
+            return 2;
+        }
+    } else if (!mirror_mode.empty() && mirror_mode != "off") {
+        std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR needs off, static or dispatch\n");
+        return 2;
+    }
+    const char* mirror_diag = std::getenv("SEABRAID_STRATA_HOT_MIRROR_DIAGNOSTIC");
+    const char* mirror_fault_layer = std::getenv("SEABRAID_STRATA_HOT_MIRROR_FAULT_LAYER");
+    const char* mirror_fault_ordinal = std::getenv("SEABRAID_STRATA_HOT_MIRROR_FAULT_ORDINAL");
+    const char* mirror_output = std::getenv("SEABRAID_STRATA_HOT_MIRROR_OUTPUT");
+    if (mirror_diag) {
+        if (mirror_dispatch && std::strcmp(mirror_diag, "dry") == 0) mirror_config.mode = hot_mirror::Mode::Dry;
+        else if (mirror_dispatch && std::strcmp(mirror_diag, "reject") == 0) mirror_config.mode = hot_mirror::Mode::Reject;
+        else if (mirror_dispatch && std::strcmp(mirror_diag, "reference") == 0) mirror_config.mode = hot_mirror::Mode::Reference;
+        else {
+            std::fprintf(stderr, "strata generate: hot mirror diagnostic needs dispatch and dry, reject or reference\n");
+            return 2;
+        }
+    }
+    if ((mirror_config.fault_mode() && (!mirror_output || !*mirror_output)) ||
+        (!mirror_config.fault_mode() && (mirror_output || mirror_fault_layer || mirror_fault_ordinal)) ||
+        (mirror_fault_layer && (!mirror_read(mirror_fault_layer, mirror_config.fault_layer) || mirror_config.fault_layer < 0)) ||
+        (mirror_fault_ordinal && (!mirror_read(mirror_fault_ordinal, mirror_config.fault_ordinal) || mirror_config.fault_ordinal == 0))) {
+        std::fprintf(stderr, "strata generate: hot mirror reject/reference need OUTPUT and allow FAULT_LAYER >= 0, FAULT_ORDINAL >= 1\n");
+        return 2;
+    }
+    if (mirror_output) mirror_config.output = mirror_output;
+    if (mirror_dispatch) {
+        const char* cost_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR_COST_US");
+        std::string_view costs = cost_env ? cost_env : "";
+        auto& b = mirror_config.budget;
+        bool valid = true;
+        for (double* v : {&b.primary_pick_us, &b.primary_group_us, &b.helper_pick_us, &b.helper_group_us,
+                          &b.handoff_us, &b.local_us, &b.margin_us}) {
+            const size_t sep = costs.find(':');
+            if (sep == std::string_view::npos || !mirror_read(costs.substr(0, sep), *v) ||
+                !std::isfinite(*v) || *v > 1e6 || (*v <= 0 && !(v == &b.local_us && *v == 0))) {
+                valid = false;
+                break;
+            }
+            costs.remove_prefix(sep + 1);
+        }
+        if (!valid || !mirror_read(costs, b.max_groups) || b.max_groups != 1) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR_COST_US needs measured "
+                         "primary_pick:primary_chunk:helper_pick:helper_group:handoff:local:margin:1 "
+                         "(positive finite us up to 1e6; local may be zero)\n");
+            return 2;
+        }
+    }
+    const char* const private_qwen_helper = std::getenv("SEABRAID_QWEN_HELPER");
+    const bool private_qwen = private_qwen_helper != nullptr && private_qwen_helper[0] != '\0';
+    bool private_file_moves_flag = false;
+    if (private_qwen) {
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg(argv[i]);
+            if (arg == "--retier-file-moves" || arg.rfind("--retier-file-moves=", 0) == 0) {
+                private_file_moves_flag = true;
+                break;
+            }
+        }
+        if (private_file_moves_flag) {
+            std::fprintf(stderr, "strata generate: --retier-file-moves requires a named Seabraid helper\n");
+            return 2;
+        }
+    }
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -4105,12 +4223,28 @@ int main(int argc, char** argv) {
             // not readable here: the normal path below reports it
         }
 #if defined(STRATA_HAVE_QWEN35)
-        if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+        if (family == strata::ModelFamily::Qwen35Moe) {
+            if (private_qwen) {
+                std::fprintf(stderr, "strata: SEABRAID_QWEN_HELPER is supported only by the Flash-Next engine path\n");
+                return 2;
+            }
+            return strata::qwen35::run(argc, argv);
+        }
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
-        if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
+        if (family == strata::ModelFamily::Hy4Flash) {
+            if (private_qwen) {
+                std::fprintf(stderr, "strata: SEABRAID_QWEN_HELPER is supported only by the Flash-Next engine path\n");
+                return 2;
+            }
+            return strata::hy4_flash::run(argc, argv);
+        }
 #else
         if (family == strata::ModelFamily::Hy4Flash) {
+            if (private_qwen) {
+                std::fprintf(stderr, "strata: SEABRAID_QWEN_HELPER is supported only by the Flash-Next engine path\n");
+                return 2;
+            }
             std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
                                  "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
                                  "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
@@ -4141,6 +4275,9 @@ int main(int argc, char** argv) {
     bool have_tokens = false;
     bool have_logits_stride = false;
     bool ram_keep_by_flag = false;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    std::string retier_err;
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -4352,8 +4489,14 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--batch") {
+            o.batch = std::atoi(next("--batch"));
+            o.batch_explicit_zero = o.batch == 0;
+        }
+        else if (a == "--slots") {
+            o.batch = std::atoi(next("--slots"));   // the same as --batch
+            o.batch_explicit_zero = false;
+        }
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -4594,6 +4737,11 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        else if (const int rr = seabraid::retier_parse_flag(a, next, o.retier, retier_err); rr != 0) {
+            if (rr == 2) { std::fprintf(stderr, "strata generate: %s\n", retier_err.c_str()); return 2; }
+        }
+#endif
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -4613,6 +4761,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         i8::set_projection_modes(modes);
+    }
+#endif
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    // Disabled retiering has no runtime driver, so check the completed argv even when no helper will open.
+    if (!seabraid::retier_check_flags(o.retier, o.serve, retier_err)) {
+        std::fprintf(stderr, "strata generate: %s\n", retier_err.c_str());
+        return 2;
     }
 #endif
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
@@ -5316,6 +5471,22 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
+    // seabraid: with SEABRAID_STRATA_SHM set, the first helper tier (--expert-cache-device1) is a helper PROCESS of another GPU
+    // vendor reached over shared memory (src/seabraid/helper.cpp), not a GPU this process can see.
+    if ((std::getenv("SEABRAID_STRATA_SHM") != nullptr || private_qwen) && o.expert_cache_remote[0] > 0) {
+        remote_dev[0] = seabraid::kDeviceBase;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        if (o.retier.promote == seabraid::RetierPromote::kSeabraid &&
+            std::getenv("SEABRAID_STRATA_SHM") != nullptr) {
+            for (int r = 1; r < 3; ++r)
+                if (o.expert_cache_remote[(size_t) r] > 0) remote_dev[r] = seabraid::kDeviceBase + r;
+        }
+#endif
+        if (private_qwen)
+            std::fprintf(stderr, "strata generate: private Qwen helper tier 1 uses its dedicated helper process\n");
+        else
+            std::fprintf(stderr, "strata generate: seabraid: helper tier 1 is the process on %s\n", std::getenv("SEABRAID_STRATA_SHM"));
+    }
 #if defined(STRATA_USE_HIP)
     {
         // every GPU this run uses must be an architecture the binary has code for (a gfx1100 build on a gfx1201
@@ -5325,6 +5496,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < 3; ++r)
             if (o.expert_cache_remote[(size_t) r] > 0) used.push_back(remote_dev[r]);
         for (const int d : used) {
+            if (d >= seabraid::kDeviceBase) continue;   // seabraid helper process: not a GPU of this process
             if (const std::string why = strata::core::gpu_arch_problem(d); !why.empty()) {
                 std::fprintf(stderr, "strata generate: %s\n", why.c_str());
                 return 1;
@@ -5626,6 +5798,85 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
         return 2;
     }
+    if (mirror_static) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        const char* channel = std::getenv("SEABRAID_STRATA_SHM");
+        const char* hot_share = std::getenv("SEABRAID_STRATA_HOT_SHARE");
+        const char* kv_grow = std::getenv("STRATA_KV_GROW");
+        auto env_on = [](const char* name) { const char* v = std::getenv(name); return v && std::atoi(v) != 0; };
+        const char* why =
+            !o.serve || !o.remote_expert_opt ? "requires --serve --remote-expert-opt"
+            : private_qwen || !channel || !*channel || std::strchr(channel, ',') ||
+              remote_dev[0] != seabraid::kDeviceBase || o.expert_cache_remote[0] <= 0 ||
+              o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0
+                ? "requires exactly one named helper on SEABRAID_STRATA_SHM with --expert-cache-device1"
+            : multi_gpu || !o.layer_split.empty() || !o.split_device.empty() || o.peer_device >= 0
+                ? "not with a layer split or peer GPU"
+            : !o.adapt_every_given || o.adapt_every != 0 || !o.adapt_swaps_given || o.adapt_swaps != 0 || adapt_fetch() != 0
+                ? "requires --adapt-every 0 --adapt-swaps 0 and STRATA_ADAPT_FETCH=0"
+            : !o.no_prefill_borrow ? "requires --no-prefill-borrow"
+            : o.vram_elastic || o.kv_grow || (kv_grow && *kv_grow && *kv_grow != '0') || env_on("STRATA_FS_SLOTS")
+                ? "not with --vram-elastic, elastic KV or STRATA_FS_SLOTS"
+            : (hot_share && *hot_share) || !o.expert_profile_save.empty() ? "requires an unmodified, frozen expert profile"
+            : env_on("STRATA_PREFILL_REMOTE_COMPUTE") ? "requires D4 off (STRATA_PREFILL_REMOTE_COMPUTE=0 in every comparison arm)"
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+            : o.retier.mode != seabraid::RetierMode::kOff || o.retier.promote != seabraid::RetierPromote::kOff
+                ? "not with --retier or --retier-promote"
+#endif
+            : nullptr;
+#else
+        const char* why = "requires a Linux HIP lead";
+#endif
+        if (why) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_MIRROR=%s: %s\n", mirror_env, why);
+            return 2;
+        }
+    }
+    if (mirror_dispatch) {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_HYBRID)
+        if (g_deterministic || o.batch != 2 || o.batch_groups > 1 || o.pipeline_windows > 0 ||
+            o.draft != "dflash2" || o.draft_auto || o.draft_fallback == "mtp" || o.spec < 2 || o.mtp_max_t == 1 ||
+            o.pcie_mode == "direct") {
+            std::fprintf(stderr, "strata generate: hot mirror dispatch needs --batch 2 --batch-groups 1, "
+                         "--draft dflash2 --draft-fallback none --spec >=2, and no deterministic, pipelined or direct PCIe path\n");
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "strata generate: hot mirror dispatch needs a native Linux HIP build with DFlash2\n");
+        return 2;
+#endif
+    }
+    if (private_qwen) {
+        strata::core::private_decode::Startup gate;
+        gate.serve = o.serve;
+        gate.batch_zero = o.batch == 0 && o.batch_explicit_zero;
+        gate.split = !o.layer_split.empty() || !o.split_device.empty();
+        gate.peer = o.peer_device >= 0;
+        gate.pipelined = o.pipeline_windows > 0;
+        gate.remote_opt = o.remote_expert_opt;
+        gate.explicit_slots = o.expert_cache_remote[0] > 0 && !o.expert_cache_remote_auto[0];
+        gate.extra_helpers = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0 ||
+                             o.expert_cache_remote_auto[1] || o.expert_cache_remote_auto[2];
+        gate.named_helper = std::getenv("SEABRAID_STRATA_SHM") != nullptr;
+        const char* hot_share = std::getenv("SEABRAID_STRATA_HOT_SHARE");
+        gate.hot_share = hot_share != nullptr && hot_share[0] != '\0';
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        gate.retier = o.retier.mode != seabraid::RetierMode::kOff ||
+                      o.retier.promote == seabraid::RetierPromote::kSeabraid;
+        gate.placement = o.retier.promote == seabraid::RetierPromote::kSeabraid;
+#endif
+        gate.file_moves = private_file_moves_flag;
+#if defined(STRATA_HAVE_SEABRAID)
+        gate.adapter_available = true;
+#endif
+#if defined(STRATA_HYBRID)
+        gate.hybrid = true;
+#endif
+        if (const char* why = strata::core::private_decode::refusal(gate)) {
+            std::fprintf(stderr, "strata generate: %s\n", why);
+            return 2;
+        }
+    }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
     // part (and a second copy of the same experts) on it
     if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
@@ -5858,7 +6109,11 @@ int main(int argc, char** argv) {
     // and a new context then fails with cudaErrorMemoryAllocation (CUDA2: "cudaSetDevice(2) failed: out of memory").
     const char* early_env = std::getenv("STRATA_EARLY_REMOTE_CONTEXTS");
     const bool early_remote = early_env && early_env[0] == '1';
-    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote)) {
+    // SEABRAID_STRATA_HOT_SHARE: the helper's free figure as its preflight read it - the same header field seabraid_open sizes
+    // the helper's plan from later, so the primary's fill can be decided against the helper's real capacity first
+    double seabraid_helper_free_gib = -1.0;
+    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote) &&
+                                       !(private_qwen && r == 0)) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
         double free_gib = 0;
@@ -5866,6 +6121,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (r == 0 && remote_dev[0] >= seabraid::kDeviceBase) seabraid_helper_free_gib = free_gib;
         std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
@@ -8214,7 +8470,23 @@ int main(int argc, char** argv) {
         return stages.empty() || batch_groups_for(false).groups <= 1;
     }();
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
+    const bool batch_mtp_requested = o.batch_mtp ||
+        (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
+    static const bool concurrent_read_enabled = [] {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool concurrent_borrow_env = [] {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_BORROW");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool concurrent_borrow_enabled = concurrent_read_enabled && !o.no_prefill_borrow && concurrent_borrow_env;
+    static const uint64_t conc_loan_max_bytes = [] {
+        const char* v = std::getenv("STRATA_CONC_LOAN_MAX_MIB");
+        const int64_t mib = (v != nullptr && v[0] != '\0') ? std::max<int64_t>(0, std::atoll(v)) : int64_t{2304};
+        return (uint64_t) mib << 20;
+    }();
+    bool batch_mtp = batch_mtp_requested || batch_df2_wanted;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() && !batch_df2_wanted ? "it needs --mtp"
@@ -8304,6 +8576,7 @@ int main(int argc, char** argv) {
     strata::core::Dflash2Drafter df2;   // --draft dflash2
     bool use_df2 = false;
     std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> slot_df2;   // STRATA_BATCH_DF2: one drafter per batch slot (shared pack, own ring)
+    std::unique_ptr<strata::core::Dflash2Drafter> prompt_df2;
     bool batch_df2 = false;             // the slots draft with DFlash2 (set once the slot drafters are allocated)
 #else
     constexpr bool use_df2 = false;
@@ -8724,6 +8997,14 @@ int main(int argc, char** argv) {
                     }
                     slot_df2.push_back(std::move(d));
                 }
+                if (concurrent_read_enabled) {
+                    prompt_df2 = std::make_unique<strata::core::Dflash2Drafter>();
+                    if (!prompt_df2->clone_alloc(df2, e2)) {
+                        std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: prompt drafter: %s%s\n",
+                                     e2.c_str(), vram_free_note().c_str());
+                        return 1;
+                    }
+                }
                 batch_df2 = true;
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
@@ -8818,6 +9099,10 @@ int main(int argc, char** argv) {
         const bool same_dev = !multi_gpu || !df2_first;
         b.bind = (int64_t) df2.bind_bytes(head_ref.row_bytes(), n_vocab, df2_vocab_path(), df2_expect_share, same_dev);
         for (const auto& d : slot_df2) b.clones += (int64_t) d->clone_bind_bytes(n_vocab, df2_vocab_path(), same_dev);
+        if (prompt_df2) {
+            b.clones += (int64_t) prompt_df2->clone_bind_bytes(n_vocab, df2_vocab_path(), same_dev);
+            b.clones += 3ll << 20;
+        }
         if (o.serve) {
             b.prompt_taps = o.batch > 1 ? (112ll << 20)
                 : (int64_t) strata::prefill::Prefill::tap_bytes(df2.tap_layers(), 2048, g.n_embd);
@@ -9864,6 +10149,66 @@ int main(int argc, char** argv) {
     }();
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    // SEABRAID_STRATA_HOT_SHARE interleaves the hottest ranks between the primary and helper.
+    std::vector<std::pair<int32_t, int32_t>> hot_order;
+    int64_t hot_primary = -1, hot_helper = -1;
+    const char* hot_env = std::getenv("SEABRAID_STRATA_HOT_SHARE");
+    const bool hot_asked = hot_env != nullptr && hot_env[0] != '\0';
+    double hot_f = -1.0;
+    bool hot_auto = false;
+    if (hot_asked) {
+        std::string why;
+        if (!strata::program::hot_share_parse(hot_env, hot_f, hot_auto, why)) {
+            std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+            return 2;
+        }
+        const char* off = remote_dev[0] < seabraid::kDeviceBase || o.expert_cache_remote[0] <= 0
+                              ? "it needs a seabraid helper (SEABRAID_STRATA_SHM and --expert-cache-device1)"
+                          : seabraid_helper_free_gib <= 0.0 ? "the helper's free memory was not read at its preflight"
+                          : o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0
+                              ? "not with more than one helper tier"
+                          : multi_gpu || !stages.empty() ? "not with a layer split"
+                          : o.peer_device >= 1 ? "not with --peer-device"
+                          : o.expert_cache_per_layer ? "not with --expert-cache-per-layer"
+                          : o.expert_cache_quota_auto ? "not with --expert-cache-quota auto"
+                          : profile.empty() ? "it needs --expert-profile (the ranking)"
+                          : o.expert_cache <= 0 ? "it needs the CUDA0 expert cache"
+                          : nib::any_on() ? "not with STRATA_EXPERT_NIBBLE"
+                          : nullptr;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        if (off == nullptr && o.retier.mode != seabraid::RetierMode::kOff)
+            off = "not with --retier (D7 moves experts by its own policy)";
+#endif
+        if (off != nullptr) {
+            std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SHARE=%s: %s\n", hot_env, off);
+            return 2;
+        }
+    }
+    auto hot_share_plan = [&](auto primary_cost, uint64_t primary_cap, int64_t primary_slots) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const uint64_t hfree = (uint64_t) (seabraid_helper_free_gib * 1073741824.0);
+        const bool h_auto = o.expert_cache_remote_auto[0];
+        const uint64_t hcap = !h_auto ? UINT64_MAX : hfree > (512ull << 20) ? hfree - (512ull << 20) : 0;
+        auto helper_cost = [&](int32_t l) -> uint64_t {
+            return lay.native ? (lay.blob_bytes(l) + 255) / 256 * 256 : (uint64_t) lay.max_blob;
+        };
+        double f = hot_f;
+        if (hot_auto) {
+            const double hc = h_auto ? (double) hcap : (double) o.expert_cache_remote[0] * (double) lay.max_blob;
+            const double pc = (double) primary_cap;
+            f = hc + pc > 0.0 ? hc / (hc + pc) : 0.0;
+        }
+        const auto sp = strata::program::hot_share_split(profile, g.n_layers, g.n_expert, f, primary_cost,
+                                                         primary_cap, primary_slots, helper_cost, hcap,
+                                                         (int64_t) o.expert_cache_remote[0]);
+        hot_order = sp.order;
+        hot_primary = sp.n_primary;
+        hot_helper = sp.n_helper;
+        std::fprintf(stderr, "seabraid: hot-share %.3f%s: primary %lld experts (%.2f GiB), helper %lld (%.2f GiB)\n",
+                     f, hot_auto ? " (auto)" : "", (long long) hot_primary,
+                     (double) sp.primary_bytes / 1073741824.0, (long long) hot_helper,
+                     (double) sp.helper_bytes / 1073741824.0);
+    };
     if (!o.expert_profile_save.empty()) {
         const strata::core::ExpertHeatBootstrapResult boot = strata::core::bootstrap_expert_profile_heat(
             o.expert_profile_save, o.expert_profile, profile_loaded, g.n_layers, g.n_expert);
@@ -10006,9 +10351,14 @@ int main(int argc, char** argv) {
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
-        for (const auto& pr : profile) {
+        if (hot_asked)
+            hot_share_plan([&](int32_t l) -> uint64_t {
+                return (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
+            }, cap, INT64_MAX);
+        for (const auto& pr : hot_asked ? hot_order : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
+            if (hot_asked && (int64_t) sized_slots.size() >= hot_primary) break;
             used += b;
             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
         }
@@ -10054,6 +10404,10 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+    }
+    if (hot_asked && hot_primary < 0) {   // uniform slots (not a native pack): o.expert_cache slots of the largest blob
+        const uint64_t mb = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+        hot_share_plan([mb](int32_t) -> uint64_t { return mb; }, (uint64_t) o.expert_cache * mb, (int64_t) o.expert_cache);
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // LEND (kfd_quiet.hpp), integrated gfx11 under Linux: the prompt path keeps its own buffers instead of lending cache slots, the
@@ -10348,21 +10702,25 @@ int main(int argc, char** argv) {
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
-    if (!profile.empty() && srcp != nullptr) {
+    // SEABRAID_STRATA_HOT_SHARE: the primary's share of the interleave (its picks first, then the helper's, which it never
+    // reaches: its slots were sized to its picks).  Unset: the profile, as before.
+    const std::vector<std::pair<int32_t, int32_t>>& fill_order = hot_order.empty() ? profile : hot_order;
+    if (!fill_order.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
         const bool per_layer = xcache.per_layer_admission();
-        const int64_t want = per_layer ? (int64_t) profile.size()
-                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+        const int64_t want = per_layer ? (int64_t) fill_order.size()
+                                       : std::min<int64_t>(hot_primary >= 0 ? hot_primary : (int64_t) fill_order.size(),
+                                                           xcache.slots());   // (hot share: never into the helper's picks)
         // #286: an unbuffered file tier reads the pairs in batches of 64, the next batch while this one is copied
         std::future<void> ahead;
-        auto read_batch = [&](int64_t at) { src.prefetch_pairs(profile.data() + at, std::min<int64_t>(64, want - at)); };
+        auto read_batch = [&](int64_t at) { src.prefetch_pairs(fill_order.data() + at, std::min<int64_t>(64, want - at)); };
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
         if (!per_layer && srcp == &src && !src.unbuffered()) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : std::max(0, std::atoi(v));
-            if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
+            if (fill_ahead > 0 && !src.advise_pairs(fill_order.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
@@ -10370,7 +10728,7 @@ int main(int argc, char** argv) {
         uint64_t fill_bytes = 0;
         if (nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the converted layers' pairs go through the 4-bit fill instead
             int64_t conv = 0;
-            for (int64_t i = 0; i < want; ++i) conv += nib::layer(profile[(size_t) i].first).on ? 1 : 0;
+            for (int64_t i = 0; i < want; ++i) conv += nib::layer(fill_order[(size_t) i].first).on ? 1 : 0;
             if (conv > 0 && !nib_x.begin(xcache, conv, err)) {
                 std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: %s\n", err.c_str());
                 return 1;
@@ -10382,22 +10740,22 @@ int main(int argc, char** argv) {
                 else read_batch(i);
                 if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
             }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(fill_order.data() + i + fill_ahead, 1);
+            const int32_t slot = xcache.admit(fill_order[(size_t) i].first, fill_order[(size_t) i].second);
             if (slot == strata::core::kNotResident) {
                 if (per_layer) continue;
                 break;
             }
-            const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
-            const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
-            if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
+            const uint8_t* b = srcp->blob_stable(fill_order[(size_t) i].first, fill_order[(size_t) i].second);
+            const bool nib_pair = nib_x.active() && nib::layer(fill_order[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
+            if (b == nullptr || !(nib_pair ? nib_x.add(fill_order[(size_t) i].first, fill_order[(size_t) i].second, slot, b, err)
                                            : xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
+                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fill_order[(size_t) i].first)))) {
                 std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(fill_order[(size_t) i].first);
             ++prefilled;
         }
         if (nib_x.active() && !nib_x.finish(err)) {
@@ -10409,10 +10767,10 @@ int main(int argc, char** argv) {
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
         // (STRATA_EXPERT_NIBBLE: a converted slot holds 4-bit codes, not the blob's bytes - the 4-bit check below is its check)
-        if (prefilled > 0 && !nib::layer(profile[0].first).on &&
-            !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                srcp->blob_stable(profile[0].first, profile[0].second), err,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
+        if (prefilled > 0 && !nib::layer(fill_order[0].first).on &&
+            !xcache.verify_slot(xcache.slot_of(fill_order[0].first, fill_order[0].second),
+                                srcp->blob_stable(fill_order[0].first, fill_order[0].second), err,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fill_order[0].first))) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -10420,8 +10778,8 @@ int main(int argc, char** argv) {
             // STRATA_EXPERT_NIBBLE: the hottest converted pair read back (its hash, its down rows); every item and every
             // rebuilt GGUF block of every converted slot was already checked on the device
             size_t c = 0;
-            while (c < (size_t) want && !nib::layer(profile[c].first).on) ++c;
-            if (!nib_x.check(profile[c].first, profile[c].second, srcp->blob_stable(profile[c].first, profile[c].second),
+            while (c < (size_t) want && !nib::layer(fill_order[c].first).on) ++c;
+            if (!nib_x.check(fill_order[c].first, fill_order[c].second, srcp->blob_stable(fill_order[c].first, fill_order[c].second),
                              err)) {
                 std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
                 return 1;
@@ -10431,7 +10789,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %lld slots of %zu layers transcoded to 4-bit "
                                  "codes (%.2f s; every item round-tripped, every slot's GGUF blocks rebuilt and compared, "
                                  "slot hashes recorded); layer %d expert %d read back\n", (long long) nib_x.n, ls.size(),
-                         nib_x.seconds, (int) profile[c].first, (int) profile[c].second);
+                         nib_x.seconds, (int) fill_order[c].first, (int) fill_order[c].second);
         }
         mem_mark("the profile fill");
         std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
@@ -10718,6 +11076,39 @@ int main(int argc, char** argv) {
     if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
     if (o.expert_cache_remote[0] > 0) {
+        if (mirror_static && (!native_pack || K != 10 || nib::any_on() || xcache.segmented() || !stages.empty() ||
+                              pf_borrow || srcp == nullptr)) {
+            std::fprintf(stderr, "strata generate: hot mirror needs a raw native top-10 cache with no borrowed or elastic slots\n");
+            return 2;
+        }
+        if (mirror_dispatch) {
+            const char* dec = std::getenv("STRATA_DEC_BATCH");
+            const char* wmma = std::getenv("STRATA_VERIFY_WMMA_MOE");
+            const char* expdec = std::getenv("STRATA_EXPDEC");
+            const char* draft_max = std::getenv("STRATA_BATCH_DF2_MAXX");
+            const char* extra_max = std::getenv("STRATA_BATCH_DF2_BUDGET_MAX_EXTRA");
+            const char* dprob_budget = std::getenv("STRATA_BATCH_DF2_DPROB_BUDGET");
+            auto enabled = [](const char* name) { const char* v = std::getenv(name); return v && std::atoi(v) != 0; };
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const char* why = !batch_df2 || !use_df2 || o.batch != 2 || o.batch_groups != 1 || batch_max_t() <= 2
+                ? "the two-slot DFlash2 path did not start"
+                : (draft_max && *draft_max && std::atoi(draft_max) <= 0) ||
+                  ((!dprob_budget || dprob_budget[0] != '0') && extra_max && *extra_max && std::atoi(extra_max) <= 0)
+                    ? "DFlash2 slot settings leave no draft rows"
+                : dec && std::atoi(dec) == 0 ? "needs STRATA_DEC_BATCH=1"
+                : enabled("STRATA_VERIFY_DEVICE_PLAN") || enabled("STRATA_VERIFY_DEVICE_HITS") || enabled("STRATA_CPU_REDUCE_MISS")
+                    ? "needs host planning and per-pick local rows (disable device plan/hits and CPU miss reduction)"
+                : !expdec || std::strcmp(expdec, "0") != 0
+                    ? "requires STRATA_EXPDEC=0 (also pin in comparison arms; its kernel tiling depends on group capacity)"
+                : enabled("STRATA_HIP_MOE_IU8") || enabled("STRATA_HIP_GROUPED_WMMA_I8") ||
+                  (wmma && (!*wmma || std::atoi(wmma) != 0))
+                    ? "not with IU8, grouped WMMA or verify WMMA"
+                : std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) { return f.had_gu || f.had_d || f.tail_off; })
+                    ? "not with folded or scaled routed experts"
+                : mirror_config.fault_layer >= g.n_layers ? "fault layer is outside the model"
+                : nullptr;
+            if (why) { std::fprintf(stderr, "strata generate: hot mirror dispatch: %s\n", why); return 2; }
+        }
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
             std::fprintf(stderr, "strata generate: remote experts need --expert-profile, "
                                  "a CUDA0 expert cache and the expert pool\n");
@@ -10789,15 +11180,50 @@ int main(int argc, char** argv) {
                     claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
-            if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
-                     g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
-                     o.expert_cache_remote_auto[(size_t) r])) {
+            const bool opened = mirror_static
+                ? remote_experts[(size_t) r].open_seabraid_mirrors(o.expert_cache_remote[(size_t) r], g.n_layers, g.n_expert,
+                      by_device[(size_t) r], profile.size(), xcache, *srcp, claimed, err, o.expert_cache_remote_auto[(size_t) r], mirror_caps)
+                : private_qwen && r == 0
+                ? remote_experts[(size_t) r].open_seabraid(private_qwen_helper, o.pack, o.native_preset,
+                      o.expert_cache_remote[(size_t) r], g.n_layers, g.n_expert,
+                      by_device[(size_t) r], xcache, claimed, err)
+                : remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
+                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
+                      o.expert_cache_remote_auto[(size_t) r]);
+            if (!opened) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
-                                 "results return through pinned host rows\n", remote_dev[r],
-                         (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
+            if (private_qwen)
+                std::fprintf(stderr, "strata generate: private Qwen helper: %lld verified expert claims; no local helper GPU allocation\n",
+                             (long long) remote_experts[(size_t) r].resident());
+            else if (!mirror_static)
+                std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
+                                     "results return through pinned host rows\n", remote_dev[r],
+                             (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
+        }
+        if (hot_primary >= 0) {   // SEABRAID_STRATA_HOT_SHARE: what really landed, and the two caches checked disjoint
+            const strata::core::RemoteExperts& hre = remote_experts[0];
+            int64_t both = 0, p_all = 0, p_top = 0, h_top = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const bool in_p = xcache.slot_of(l, (int32_t) e) >= 0;
+                    p_all += in_p ? 1 : 0;
+                    both += (in_p && hre.holds(l, (int32_t) e)) ? 1 : 0;
+                }
+            const size_t top = std::min<size_t>(profile.size(), 2000);   // the hottest ranks: who holds them
+            for (size_t i = 0; i < top; ++i) {
+                p_top += xcache.slot_of(profile[i].first, profile[i].second) >= 0 ? 1 : 0;
+                h_top += hre.holds(profile[i].first, profile[i].second) ? 1 : 0;
+            }
+            std::fprintf(stderr, "seabraid: hot-share: primary holds %lld (planned %lld), helper %lld (planned %lld); "
+                                 "of the %zu hottest ranks the primary holds %lld, the helper %lld; %lld held by both\n",
+                         (long long) p_all, (long long) hot_primary, (long long) hre.resident(),
+                         (long long) hot_helper, top, (long long) p_top, (long long) h_top, (long long) both);
+            if (both != 0) {
+                std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SHARE: %lld experts are in both caches\n", (long long) both);
+                return 1;
+            }
         }
     }
 
@@ -10822,10 +11248,56 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+    std::unique_ptr<seabraid::RetierLoop> retier_loop;     // seabraid D7: stays null unless --retier is on and checked
+    strata::core::RemoteExperts* retier_re = nullptr;     // the helper tier the loop drives (legacy modes: the only one)
+    // Pyramid: every process tier in rung order (tier r = rung r + 1).  Legacy modes refuse more than one
+    // (retier_check_helpers); the placement driver takes all of them.
+    std::array<strata::core::RemoteExperts*, 3> retier_res{};
+    int retier_count = 0;
+    // --retier-promote (N-card ladder M3): ONE map of who executes each expert (card 1, card 2, fallback) and the two
+    // live rungs every promotion goes through.  Built at the first window boundary (it needs the serve loop's res_upload).
+    std::unique_ptr<strata::core::OwnershipMap> ladder_map;
+    std::unique_ptr<strata::core::PrimaryRung> ladder_card1;
+    std::unique_ptr<strata::core::RemoteRung> ladder_card2;
+    std::vector<int8_t> ladder_rungs;                     // the last snapshot handed to the planner
+    int64_t ladder_stale = 0, ladder_both = 0;
+    bool ladder_fatal = false, ladder_closed_said = false;
+#if defined(STRATA_HAVE_SEABRAID)
+    const char* exclude_helper_ram_env = std::getenv("SEABRAID_STRATA_EXCLUDE_HELPER_RAM");
+    const bool placement_ram_excludes_helpers =
+        exclude_helper_ram_env != nullptr && std::atoi(exclude_helper_ram_env) == 1;
+    seabraid::strata_adapter::ExecutorView placement_view;
+    std::unique_ptr<seabraid::strata_adapter::PlacementDriver> placement;
+    std::unique_ptr<strata::core::RungIO> placement_lead, placement_fallback;
+    std::vector<std::unique_ptr<strata::core::RungIO>> placement_helpers;
+    std::vector<strata::core::RemoteRung*> placement_remote_rungs;
+    strata::core::FallbackRung* placement_fallback_rung = nullptr;
+    std::shared_ptr<seabraid::strata_adapter::PackSums> placement_sums;
+    std::vector<std::unique_ptr<seabraid::strata_adapter::FileMoves>> placement_file_movers;
+#endif
+#if defined(STRATA_HAVE_SEABRAID)
+    const bool placement_requested = o.retier.promote == seabraid::RetierPromote::kSeabraid;
+#else
+    constexpr bool placement_requested = false;
+#endif
+#endif
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
-    const bool disjoint_adapt = [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
+    // SEABRAID_STRATA_HOT_SHARE forces it on: the helper then holds hot experts, which the adaptive tier would otherwise promote
+    // into the primary (a copy in both caches, and the split undone one swap at a time).
+    const bool placement_forces_disjoint =
+#if defined(STRATA_HAVE_SEABRAID_RETIER) && defined(STRATA_HAVE_SEABRAID)
+        placement_requested;
+#else
+        false;
+#endif
+    const bool disjoint_adapt = placement_forces_disjoint || hot_primary >= 0 ||
+        [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
+    if (hot_primary >= 0)
+        std::fprintf(stderr, "seabraid: hot-share: the adaptive tiers keep the helper's experts out of the primary "
+                             "(STRATA_DISJOINT_ADAPT on)\n");
     auto helper_holds = [&](int64_t l, int32_t e) -> bool {
         if (!disjoint_adapt) return false;
         for (int r = 0; r < drive.d.remote_count; ++r)
@@ -12530,7 +13002,6 @@ int main(int argc, char** argv) {
     }();
     const bool share_batch_enabled = strata::prefill::share_rules::batch_cpu_share_enabled_from(
         std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"), single_card_gfx12, o.batch > 0);
-    static const bool concurrent_read_enabled = [] { const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ"); return v != nullptr && std::atoi(v) != 0; }();
     const bool serve_share_pool = (o.batch <= 0 || (share_batch_enabled && !concurrent_read_enabled)) && !o.no_pool;
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
         (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
@@ -12603,8 +13074,13 @@ int main(int argc, char** argv) {
                     if (st->cache.slot_of(l, e) >= 0) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
         // A helper GPU's experts are left out of the RAM copy as a stage's are - the RAM
         // that duplication would take goes to colder experts instead.
+        // seabraid: a helper PROCESS cannot hand its blobs back to this engine's prompt path or PCIe share, so leaving
+        // them out of the RAM copy sends every such read to the drive (measured: 31.7 GB read in one 1.2K-token request,
+        // then a verify timeout).  Its experts stay in the RAM copy unless SEABRAID_STRATA_EXCLUDE_HELPER_RAM=1.
+        static const bool bl_exclude = [] { const char* v = std::getenv("SEABRAID_STRATA_EXCLUDE_HELPER_RAM"); return v && v[0] == '1'; }();
         for (int r = 0; r < 3; ++r) {
             if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+            if (remote_experts[(size_t) r].process_tier() && !bl_exclude) continue;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (remote_experts[(size_t) r].holds(l, (int32_t) e)) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
@@ -13006,6 +13482,54 @@ int main(int argc, char** argv) {
             prefill_src = prefill_helper_src.get();
             std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
+        }
+        // D4 (STRATA_PREFILL_REMOTE_COMPUTE=1: per-chunk model, =2: every eligible chunk): the seabraid expert process computes
+        // the experts it holds while a prompt is read (core/remote_prefill.cpp, prefill.cpp).  A hook only; unset: nothing
+        // here runs.  Open-time mismatch (no region, another width or format) stops the engine with both sides' values.
+        strata::core::RemoteExperts* d4_remote = nullptr;
+        if (const char* dv = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE"); dv != nullptr && std::atoi(dv) != 0) {
+            for (strata::core::RemoteExperts* r : prefill_helpers)
+                if (r->seabraid()) d4_remote = r;
+            int d4_processes = 0;
+            for (strata::core::RemoteExperts* r : prefill_helpers) d4_processes += r->process_tier() ? 1 : 0;
+            std::string d4err;
+            if (o.batch > 0) {
+                strata::core::batch_concurrent_read::Startup admission;
+                admission.batch = true;
+                admission.remote_compute = true;
+                admission.single_stage_lead = !multi_gpu && stages.empty();
+                admission.no_peer = drive.d.peer == nullptr;
+                admission.exactly_one_named_helper = d4_remote != nullptr && d4_processes == 1;
+                admission.no_private_helper = d4_processes == 1 && d4_remote != nullptr;
+                admission.expert_source = srcp != nullptr;
+                admission.concurrent_read_enabled = concurrent_read_enabled;
+                admission.concurrent_borrow = concurrent_borrow_enabled;
+                admission.no_prefill_borrow = o.no_prefill_borrow;
+                admission.elastic_kv_off = !kvg.on;
+                admission.batch_df2 = batch_df2;
+                admission.batch_mtp = batch_mtp && !batch_df2;
+                admission.mtp_selected = !o.mtp.empty();
+#if defined(STRATA_HAVE_DFLASH2)
+                admission.prompt_df2_ready = prompt_df2 != nullptr;
+#else
+                admission.prompt_df2_ready = false;
+#endif
+                (void) strata::core::batch_concurrent_read::startup_allowed(admission, d4err);
+            } else if (d4_remote == nullptr || srcp == nullptr || multi_gpu || !stages.empty() || drive.d.peer != nullptr)
+                d4err = "needs a Seabraid expert process, an expert source and a single-stage, single-GPU prompt path without a peer";
+            else if (d4_processes != 1)   // WHY refuse: computing on one of k helpers would be a hidden rule (D4 fan-out is N-card M5)
+                d4err = "computes on ONE expert process; SEABRAID_STRATA_SHM lists " + std::to_string(d4_processes) + " (unset it or run one helper)";
+            else
+                (void) d4_remote->prefill_open(K, d4err);
+            if (d4err.empty() && o.batch > 0) (void) d4_remote->prefill_open(K, d4err);
+            if (d4err.empty() && o.batch > 0 && concurrent_borrow_enabled) {
+                std::fprintf(stderr, "strata serve: STRATA_BATCH_CONCURRENT_BORROW=1: concurrent read with bounded prompt loan (max %llu MiB)\n",
+                             (unsigned long long) (conc_loan_max_bytes >> 20));
+            }
+            if (!d4err.empty()) {
+                std::fprintf(stderr, "strata serve: STRATA_PREFILL_REMOTE_COMPUTE: %s\n", d4err.c_str());
+                return 2;
+            }
         }
         strata::prefill::Prefill sp;
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
@@ -13711,6 +14235,7 @@ int main(int argc, char** argv) {
             }
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
             if (share_pool) sp.set_cpu_pool(&pool);
+            sp.set_remote_compute(d4_remote, srcp);
             int cur_dev = 0;
             if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void) cudaGetLastError(); cur_dev = 0; }   // the device this path is about to run on (dev -1: the current one)
             const bool room_here = mtp_room_slots > 0 && mtp.device() == cur_dev;
@@ -14114,6 +14639,7 @@ int main(int argc, char** argv) {
             split_drive.base = &drive;
             split_drive.n = n_stages;
             for (int st = 0; st < n_stages; ++st) {
+                stage_ver(st).set_remote_experts(drive.d.remote_count > 0);
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
@@ -14149,6 +14675,7 @@ int main(int argc, char** argv) {
                     vs.blob = thits.blob;
                     vs.slot_off = gs.cache.slot_offsets();
                     vs.n_slots = gs.cache.slots();
+                    gs.ver.set_remote_experts(drive.d.remote_count > 0);
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     gs.ver.set_pcie_mode(eff_pcie_mode);
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
@@ -14207,6 +14734,7 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+                gs.ver_b.set_remote_experts(drive.d.remote_count > 0);
                 gs.ver_b.set_pcie_mode(eff_pcie_mode);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
@@ -14228,6 +14756,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            ver_b.set_remote_experts(drive.d.remote_count > 0);
             ver_b.set_pcie_mode(eff_pcie_mode);
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
@@ -14239,7 +14768,11 @@ int main(int argc, char** argv) {
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
+        ver.set_remote_experts(drive.d.remote_count > 0);
         ver.set_remote_expert_opt(remote_opt.get());
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (mirror_dispatch) ver.set_hot_mirror_dispatch(&mirror_config);
+#endif
         ver.set_pcie_mode(eff_pcie_mode);
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(batch_df2 ? 128 : 64);   // --batch-mtp / batch_df2: keep all 1- and 2-slot window shapes in LRU cache
@@ -14342,6 +14875,7 @@ int main(int argc, char** argv) {
             for (auto& r : dland.reached) r = -1;
             for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
         };
+        strata::core::Dflash2Drafter* reader_df2 = &df2;
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
@@ -14367,7 +14901,10 @@ int main(int argc, char** argv) {
                 if (o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // the MTP drafts with its own window, not DFlash2's
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
-                else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
+                else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                    df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd);
+                    return reader_df2->context(taps, rows, pos0, e);
+                };
                 std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
@@ -14408,6 +14945,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
             batch_df2 = false;
             batch_mtp = false;
+        }
+        if (batch_df2 && use_df2 && prompt_df2) {
+            std::string e2;
+            if (!prompt_df2->clone_bind(df2, e2)) {
+                std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: prompt drafter: %s\n", e2.c_str());
+                return 1;
+            }
+            prompt_df2->set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+            if (!prompt_df2->prepare_context(e2) ||
+                !sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, e2)) {
+                std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: prompt preparation: %s\n", e2.c_str());
+                return 1;
+            }
         }
         if (use_df2 && stages.empty() && ver.tap_dev() != nullptr) {
             static const bool df2_tap_overlap_cfg = [] {
@@ -14478,6 +15028,15 @@ int main(int argc, char** argv) {
             }
         }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
+        if (mirror_dispatch) {
+            if (!batch_df2 || !use_df2 || !remote_opt || ver.n_slots() != 2 || ver.max_t() <= 2 || ver.plan_sink() == nullptr) {
+                std::fprintf(stderr, "strata serve: hot mirror dispatch: the two-slot host-planned DFlash2 verifier did not start\n");
+                return 2;
+            }
+            mirror_config.ready = true;
+            std::fprintf(stderr, "seabraid hot mirror: armed mode=%s%s; engagement requires mixed_accepted > 0\n",
+                         mirror_config.mode_name(), mirror_config.mode == hot_mirror::Mode::Dispatch ? "" : " (diagnostic; not for scoring)");
+        }
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         const strata::core::PoolMultiFn invariant_win_pool_fn = n_stages > 1 ? &drive_pool_split_invariant : &drive_pool_multi_invariant;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
@@ -15843,7 +16402,7 @@ int main(int argc, char** argv) {
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
                 for (int64_t t = 0; t < T; ++t) tk[(size_t) t] = (int32_t) cur[(size_t) (p0 + t)];
-                df2.note_rows(tk.data(), T, p0);
+                reader_df2->note_rows(tk.data(), T, p0);
             }
 #endif
             if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr)
@@ -16065,6 +16624,83 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_BATCH_PCIE_AUTO");
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+        if (o.retier.mode != seabraid::RetierMode::kOff) {
+            bool helper_open = false;
+            int active_helpers = 0;
+            for (int r = 0; r < 3; ++r) {
+                if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+                ++active_helpers;
+                auto& helper = remote_experts[(size_t) r];
+                if (helper.process_tier()) {
+                    if (placement_requested && helper.seabraid_closed() != 0) {
+                        std::fprintf(stderr, "strata serve: Seabraid placement requires every configured helper to be live at startup\n");
+                        return 2;
+                    }
+                    if (retier_re == nullptr) retier_re = &helper;
+                    helper_open = true;
+                    if (placement_requested) retier_res[(size_t) retier_count++] = &helper;
+                }
+            }
+#if defined(STRATA_HAVE_SEABRAID)
+            if (placement_requested) {
+                std::string channel_error;
+                const char* channel_list = std::getenv("SEABRAID_STRATA_SHM");
+                if (private_qwen) {
+                    if (active_helpers != 1 || retier_count != 1 || !remote_experts[0].seabraid_tier() ||
+                        (channel_list != nullptr && channel_list[0] != '\0')) {
+                        std::fprintf(stderr, "strata serve: private Seabraid placement requires exactly one private helper and no named channels\n");
+                        return 2;
+                    }
+                } else {
+                    std::vector<std::string> channels;
+                    if (!seabraid::parse_channel_list(channel_list, channels, channel_error)) {
+                        std::fprintf(stderr, "strata serve: Seabraid placement channel list: %s\n", channel_error.c_str());
+                        return 2;
+                    }
+                    if (channels.size() != (size_t) active_helpers || retier_count != active_helpers) {
+                        std::fprintf(stderr, "strata serve: Seabraid placement needs one --expert-cache-device slot for each named channel (got %zu channels, %d slots)\n",
+                                     channels.size(), active_helpers);
+                        return 2;
+                    }
+                    for (int r = 0; r < active_helpers; ++r)
+                        if (!remote_experts[(size_t) r].seabraid()) {
+                            std::fprintf(stderr, "strata serve: Seabraid placement cannot mix named helpers with in-process remote tiers\n");
+                            return 2;
+                        }
+                }
+#if defined(STRATA_HYBRID)
+                if (peer.valid()) {
+                    std::fprintf(stderr, "strata serve: Seabraid placement cannot use hybrid-pinned remote execution\n");
+                    return 2;
+                }
+#endif
+            }
+#endif
+            std::string rerr;
+            if (!seabraid::retier_check(o.retier, o.adapt_every, o.adapt_swaps, drive.d.usage.size(),
+                                        g.n_layers * g.n_expert, helper_open, rerr)) {
+                std::fprintf(stderr, "strata serve: %s\n", rerr.c_str());
+                return 2;
+            }
+            if (!seabraid::retier_check_helpers(o.retier, active_helpers, rerr)) {
+                std::fprintf(stderr, "strata serve: %s\n", rerr.c_str());
+                return 2;
+            }
+            // --retier-promote writes card 1's slots between windows: a layer split (another card's copy of the residency
+            // table) or the peer tier (its own adapt copies) would need writes this first build does not make.  Refuse.
+            if (o.retier.promote != seabraid::RetierPromote::kOff && (!stages.empty() || peer.valid())) {
+                std::fprintf(stderr, "strata serve: --retier-promote: not with a layer split or --peer-device (card 1's slots only)\n");
+                return 2;
+            }
+            if (!placement_requested)
+                retier_loop = std::make_unique<seabraid::RetierLoop>(o.retier, g.n_layers, g.n_expert);
+            std::fprintf(stderr, "strata serve: seabraid re-tiering %s: a round every %d windows, %d moves, margin %.2f, cooldown %d rounds, layer ceiling %.3f\n",
+                         o.retier.mode == seabraid::RetierMode::kZeroOp ? "ZERO-OP (no ops are sent)" : "ON", o.retier.every_windows,
+                         o.retier.policy.max_moves_per_round, o.retier.policy.promote_margin, o.retier.policy.cooldown_rounds,
+                         o.retier.policy.max_helper_layer_share);
+        }
+#endif
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && (o.batch == 0 || batch_pcie_auto) && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
@@ -16258,6 +16894,250 @@ int main(int argc, char** argv) {
             }
             return r;
         };
+#if defined(STRATA_HAVE_SEABRAID_RETIER) && defined(STRATA_HAVE_SEABRAID)
+        struct EngineFileBackend final : seabraid::strata_adapter::FileBackend {
+            strata::core::RemoteExperts& helper;
+            strata::core::FileExpertSource& source;
+            EngineFileBackend(strata::core::RemoteExperts& h, strata::core::FileExpertSource& s) : helper(h), source(s) {}
+            HelperFacts helper_facts() noexcept override {
+                const auto f = helper.seabraid_file_facts();
+                return {f.io, f.count, f.table_id, f.direct_bytes, f.buffered_bytes, f.reads};
+            }
+            bool extents(int32_t layer, int32_t expert, seabraid::FileExtent out[3], int& count) override {
+                strata::core::FileExpertSource::FileExtent extents[3]{};
+                if (!source.file_extents(layer, expert, extents, count)) return false;
+                for (int i = 0; i < count; ++i)
+                    out[i] = {extents[i].file, extents[i].length, extents[i].offset};
+                return true;
+            }
+            bool in_ram(int32_t layer, int32_t expert) override { return source.has_resident(layer, expert); }
+            bool send(int32_t layer, int32_t old_expert, int32_t new_expert, const seabraid::FileRef& ref,
+                      const uint64_t* file_sizes, int32_t file_count, uint8_t& result, std::string& error) override {
+                seabraid::TierWireOp op{};
+                op.kind = seabraid::kTierSwap;
+                op.layer_old = layer; op.expert_old = old_expert;
+                op.layer_new = layer; op.expert_new = new_expert;
+                return helper.seabraid_retier_file(op, ref, file_sizes, file_count, result, error);
+            }
+            int closed() noexcept override { return helper.seabraid_closed(); }
+        };
+        struct EngineHost final : seabraid::strata_adapter::PlacementHost {
+            const std::array<strata::core::RemoteExperts*, 3>& helpers;
+            int helper_count;
+            strata::core::FileExpertSource& source;
+            const std::vector<int32_t>& lead_residency;
+            int64_t experts;
+            bool exclude_helper_ram;
+            const std::vector<std::unique_ptr<seabraid::strata_adapter::FileMoves>>& file_movers;
+            const std::vector<strata::core::RemoteRung*>& remote_rungs;
+            strata::core::FallbackRung*& fallback;
+            bool warned_ram = false;
+
+            EngineHost(const std::array<strata::core::RemoteExperts*, 3>& h, int n,
+                       strata::core::FileExpertSource& s, const std::vector<int32_t>& r, int64_t e, bool exclude,
+                       const std::vector<std::unique_ptr<seabraid::strata_adapter::FileMoves>>& movers,
+                       const std::vector<strata::core::RemoteRung*>& rungs, strata::core::FallbackRung*& fb)
+                : helpers(h), helper_count(n), source(s), lead_residency(r), experts(e), exclude_helper_ram(exclude),
+                  file_movers(movers), remote_rungs(rungs), fallback(fb) {}
+
+            bool drain(std::string& error) noexcept override {
+                const cudaError_t device = cudaDeviceSynchronize();
+                if (device != cudaSuccess) { error = cudaGetErrorString(device); return false; }
+                for (int i = 0; i < helper_count; ++i)
+                    if (helpers[(size_t) i] == nullptr || !helpers[(size_t) i]->drain_for_placement(error)) return false;
+                return true;
+            }
+            void lead_cells(std::vector<uint8_t>& is_lead) noexcept override {
+                std::fill(is_lead.begin(), is_lead.end(), 0);
+                for (size_t i = 0; i < lead_residency.size() && i < is_lead.size(); ++i)
+                    is_lead[i] = lead_residency[i] >= 0;
+            }
+            bool helper_cells(uint8_t rung, std::vector<uint8_t>& held) noexcept override {
+                if (rung == 0 || rung > (uint8_t) helper_count) return false;
+                auto* helper = helpers[(size_t) rung - 1];
+                if (helper == nullptr || helper->seabraid_closed() != 0 ||
+                    (helper->seabraid_ptr() != nullptr && helper->seabraid_ptr()->retired())) return false;
+                for (size_t i = 0; i < held.size(); ++i)
+                    held[i] = helper->physically_holds((int64_t) (i / (size_t) experts), (int32_t) (i % (size_t) experts));
+                return true;
+            }
+            bool helper_alive(uint8_t rung) noexcept override {
+                if (rung == 0 || rung > (uint8_t) helper_count) return false;
+                auto* helper = helpers[(size_t) rung - 1];
+                return helper != nullptr && helper->seabraid_closed() == 0 &&
+                       (helper->seabraid_ptr() == nullptr || !helper->seabraid_ptr()->retired());
+            }
+            void after_commit(const seabraid_placement_outcome_v1& outcome) noexcept override {
+                if (exclude_helper_ram || !seabraid::strata_adapter::ram_follows(outcome) ||
+                    !source.complement_ready() || !source.has_resident(outcome.layer, outcome.promote) ||
+                    source.has_resident(outcome.layer, outcome.displace)) return;
+                if (source.replace_resident(outcome.layer, outcome.displace, outcome.promote) || warned_ram) return;
+                warned_ram = true;
+                std::fprintf(stderr, "strata serve: WARN placement: the RAM copy could not follow a lead/helper move "
+                                     "(layer %u); the pack remains available\n", outcome.layer);
+            }
+            void after_round() noexcept override {
+                seabraid::strata_adapter::log_file_io([&] {
+                    std::vector<const seabraid::strata_adapter::FileMoves*> rows;
+                    rows.reserve(file_movers.size());
+                    for (const auto& mover : file_movers) rows.push_back(mover.get());
+                    return rows;
+                }());
+                for (size_t i = 0; i < file_movers.size() && i < remote_rungs.size(); ++i) {
+                    const auto facts = helpers[i]->seabraid_file_facts();
+                    const auto& mover = *file_movers[i];
+                    std::fprintf(stderr, "strata serve: placement file helper rung=%zu reads=%llu direct_bytes=%llu "
+                                         "buffered_bytes=%llu bad_sums=%llu reference_asks=%lld reference_acks=%llu "
+                                         "byte_fallback=%lld\n",
+                                 i + 1, (unsigned long long) facts.reads, (unsigned long long) facts.direct_bytes,
+                                 (unsigned long long) facts.buffered_bytes, (unsigned long long) mover.bad_sums(),
+                                 (long long) remote_rungs[i]->file_reference_asks(), (unsigned long long) mover.applied(),
+                                 (long long) remote_rungs[i]->file_byte_fallbacks());
+                }
+                if (fallback != nullptr)
+                    std::fprintf(stderr, "strata serve: placement RAM install misses=%lld\n",
+                                 (long long) fallback->ram_install_misses());
+            }
+        } placement_host(retier_res, retier_count, src, host_res, (int64_t) g.n_expert,
+                        placement_ram_excludes_helpers, placement_file_movers, placement_remote_rungs,
+                        placement_fallback_rung);
+
+        if (placement_requested) {
+            const size_t cells = (size_t) (g.n_layers * g.n_expert);
+            if (retier_count < 1 || retier_count > 3 || host_res.size() != cells || drive.d.usage.size() != cells ||
+                xcache.slots() <= 0 || o.pipeline_windows > 0 || o.adapt_async ||
+                !stages.empty() || peer.valid() || multi_gpu) {
+                std::fprintf(stderr, "strata serve: Seabraid placement requires a primary cache, heat, non-pipelined windows, and no split or peer tier\n");
+                return 2;
+            }
+            std::vector<size_t> slot_bytes;
+            slot_bytes.reserve((size_t) g.n_layers);
+            for (int64_t layer = 0; layer < g.n_layers; ++layer) {
+                if (strata::core::nibble::layer(layer).on) {
+                    std::fprintf(stderr, "strata serve: Seabraid placement does not support nibble-packed expert slots (layer %lld)\n",
+                                 (long long) layer);
+                    return 2;
+                }
+                const int64_t bytes = strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                if (bytes <= 0) {
+                    std::fprintf(stderr, "strata serve: Seabraid placement has invalid blob geometry at layer %lld\n",
+                                 (long long) layer);
+                    return 2;
+                }
+                slot_bytes.push_back((size_t) bytes);
+            }
+
+            seabraid::strata_adapter::PlacementDriverConfig config;
+            config.every_windows = (uint32_t) o.retier.every_windows;
+            config.policy = seabraid_placement_policy_v2{};
+            config.policy.abi_version = SEABRAID_PLACEMENT_POLICY_V2_VERSION;
+            config.policy.struct_size = sizeof config.policy;
+            config.policy.max_moves_per_round = (uint16_t) o.retier.policy.max_moves_per_round;
+            config.policy.ladder_boundaries = 0;
+            config.policy.fallback_boundary = (uint8_t) o.retier.fallback_boundary;
+            config.policy.max_hops_per_round = (uint8_t) o.retier.max_hops;
+            config.policy.cooldown_rounds = (uint64_t) o.retier.policy.cooldown_rounds;
+            config.policy.promote_margin = o.retier.policy.promote_margin;
+            config.policy.max_helper_layer_share = o.retier.policy.max_helper_layer_share;
+            if (const char* q = std::getenv("SEABRAID_PLACEMENT_QUAL"); q != nullptr && *q != '\0')
+                config.qual_heat_path = q;
+            if (o.retier.file_moves != 0) {
+                seabraid::strata_adapter::PackSums::Facts facts;
+                facts.layers = g.n_layers;
+                facts.experts = g.n_expert;
+                for (const size_t bytes : slot_bytes) facts.blob_bytes.push_back((uint32_t) bytes);
+                std::string stamp_error;
+                if (seabraid::sums::stamp_files(src.file_paths(), facts.files, stamp_error))
+                    placement_sums = seabraid::strata_adapter::PackSums::load(
+                        seabraid::strata_adapter::PackSums::pack_file(o.pack), facts);
+                else
+                    std::fprintf(stderr, "strata serve: WARN file moves OFF: %s\n", stamp_error.c_str());
+            }
+
+            std::vector<uint8_t> owners(cells, (uint8_t) (retier_count + 1));
+            for (size_t i = 0; i < cells; ++i) {
+                const int64_t layer = (int64_t) (i / (size_t) g.n_expert);
+                const int32_t expert = (int32_t) (i % (size_t) g.n_expert);
+                const int32_t slot = xcache.slot_of(layer, expert);
+                if ((host_res[i] >= 0) != (slot >= 0) || host_res[i] != slot) {
+                    std::fprintf(stderr, "strata serve: placement primary residency disagrees at layer %lld expert %d\n",
+                                 (long long) layer, expert);
+                    return 1;
+                }
+                if (slot >= 0 && xcache.slot_room(slot) < (int64_t) slot_bytes[(size_t) layer]) {
+                    std::fprintf(stderr, "strata serve: placement primary slot is too small at layer %lld expert %d\n",
+                                 (long long) layer, expert);
+                    return 1;
+                }
+                if (slot >= 0) { owners[i] = 0; continue; }
+                for (int r = 0; r < retier_count; ++r)
+                    if (retier_res[(size_t) r]->physically_holds(layer, expert)) {
+                        owners[i] = (uint8_t) (r + 1);
+                        break;
+                    }
+            }
+
+            placement_lead = std::make_unique<strata::core::PrimaryRung>(xcache, host_res, g.n_expert,
+                [&](std::string& error) {
+                    const cudaError_t result = res_upload();
+                    if (result != cudaSuccess) error = cudaGetErrorString(result);
+                    return result == cudaSuccess;
+                });
+            placement_helpers.reserve((size_t) retier_count);
+            for (int r = 0; r < retier_count; ++r) {
+                auto* helper = retier_res[(size_t) r];
+                if (auto* tier = helper->seabraid_ptr()) {
+                    tier->set_blob_bytes(slot_bytes);
+                    std::string error;
+                    auto rung = seabraid::strata_adapter::PrivateHelperRung::open(
+                        *tier, [&src](int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) {
+                            return bytes == (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer) &&
+                                   src.copy_blob(layer, expert, dst);
+                        }, (size_t) g.n_layers, slot_bytes, config.helper_op_timeout_ms, error);
+                    if (!rung) {
+                        std::fprintf(stderr, "strata serve: placement private helper: %s\n", error.c_str());
+                        return 1;
+                    }
+                    placement_helpers.push_back(std::move(rung));
+                } else {
+                    auto rung = std::make_unique<strata::core::RemoteRung>(*helper, src, config.verify_writes);
+                    if (o.retier.file_moves != 0 && placement_sums) {
+                        auto mover = std::make_unique<seabraid::strata_adapter::FileMoves>(
+                            placement_sums, std::make_unique<EngineFileBackend>(*helper, src), (unsigned) (r + 1));
+                        rung->set_file_moves(mover.get(), placement_sums.get());
+                        placement_file_movers.push_back(std::move(mover));
+                    }
+                    placement_remote_rungs.push_back(rung.get());
+                    placement_helpers.push_back(std::move(rung));
+                }
+            }
+
+            auto fallback = std::make_unique<strata::core::FallbackRung>(src, placement_ram_excludes_helpers);
+            if (placement_sums) fallback->set_read_check(placement_sums.get());
+            placement_fallback_rung = fallback.get();
+            config.fallback_counters = [fb = placement_fallback_rung](int64_t& ram, int64_t& file) {
+                ram = fb->ram_hits(); file = fb->file_reads();
+            };
+            std::vector<strata::core::RungIO*> cards;
+            cards.reserve((size_t) retier_count + 1);
+            cards.push_back(placement_lead.get());
+            for (const auto& rung : placement_helpers) cards.push_back(rung.get());
+            for (int r = 0; r < retier_count; ++r)
+                retier_res[(size_t) r]->attach_view(&placement_view, (uint8_t) (r + 1));
+            std::string placement_error;
+            placement = seabraid::strata_adapter::PlacementDriver::open(
+                (uint32_t) g.n_layers, (uint32_t) g.n_expert, std::move(owners), std::move(cards),
+                placement_fallback_rung, std::move(slot_bytes), config, placement_view, placement_error);
+            if (!placement) {
+                std::fprintf(stderr, "strata serve: placement open failed: %s\n", placement_error.c_str());
+                return 1;
+            }
+            placement_fallback = std::move(fallback);
+            std::fprintf(stderr, "strata serve: Seabraid placement published epoch %llu, %d helper rung(s), fallback %s\n",
+                         (unsigned long long) placement_view.epoch(), retier_count,
+                         o.retier.fallback_boundary ? "enabled" : "disabled");
+        }
+#endif
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) {
@@ -17277,8 +18157,8 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&free_b, &total_b);
             // "Experts in VRAM" is every tier, not one card's.  This used to report `xcache` alone, so a layer split
             // showed CUDA0's cache as if it were the whole GPU's: a 4-GPU 256K run read 3327 experts when the four
-            // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  The tiers are
-            // disjoint by construction (remote_experts.cpp skips any pair a stage already claimed), so they add.
+            // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  Count unique
+            // experts (mirrors already count on the primary), but include both copies in allocated MiB.
             const int64_t slots_primary = (int64_t) xcache.slots();
             const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
             int64_t slots_all = slots_primary, mib_all = mib_primary;
@@ -17288,8 +18168,9 @@ int main(int argc, char** argv) {
             }
             for (int r = 0; r < 3; ++r)
                 if (o.expert_cache_remote[(size_t) r] > 0) {
-                    slots_all += remote_experts[(size_t) r].resident();
-                    mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
+                    const auto& remote = remote_experts[(size_t) r];
+                    slots_all += mirror_static ? remote.resident_without_mirrors() : remote.resident();
+                    mib_all += (int64_t) (remote.gib() * 1024.0);
                 }
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
@@ -17923,6 +18804,8 @@ int main(int argc, char** argv) {
         int64_t ba_window = 0, bt_adapt_rounds = 0, bt_adapt_swaps = 0;
         double bt_adapt_wait = 0;
         bool in_prompt_read = false;   // batch_step runs between a prompt's chunks: the adaptive tier stands still then
+        bool conc_read = false;        // reader thread shares the cache with batch decode
+        bool conc_loan_degrade = false;
         double serve_adapt_drain_ms = 0.0;   // 149: the request's wait for the adaptive round in flight
         int64_t bt_a_rounds0 = 0, bt_a_swapped0 = 0;   // the asynchronous tier's counters when the timed windows began
         Clock::time_point bt_start = Clock::now();
@@ -18253,6 +19136,92 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        auto tick_retier = [&]() -> bool {
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+            // seabraid D7: the one window-boundary hook.  Engine thread; this window's adapt thread was joined at the end of the
+            // last one and the next is not started yet, so nothing else touches usage or the helper's residency here.  tick()
+            // applies a finished plan through seabraid_retier (which drains and fences) and snapshots heat for the next round.
+#if defined(STRATA_HAVE_SEABRAID)
+            if (placement) {
+                const bool quiet = strata::core::batch_concurrent_read::quiet_boundary(
+                    o.batch > 0, in_prompt_read, conc_read,
+                    !ajob && pending.empty() && !aflipped && !agate.active.load(std::memory_order_acquire));
+                const bool tick_ok = placement->tick(drive.d.usage.data(), drive.d.usage.size(), quiet, placement_host);
+                if (strata::core::placement_driver_should_stop(tick_ok, placement->state())) {
+                    std::printf("ERR Seabraid placement lost the primary rung or driver; stopping before another window\n");
+                    return false;
+                }
+            }
+#endif
+            if (retier_loop && o.retier.promote == seabraid::RetierPromote::kOff)
+                retier_loop->tick(drive.d.usage.data(), drive.d.usage.size(), retier_re->seabraid_held(), retier_re->seabraid_free_slots(),
+                                  strata::core::batch_concurrent_read::quiet_boundary(o.batch > 0, in_prompt_read, conc_read, !ajob),
+                                  [&](const seabraid::TierWireOp* ops, int32_t n, uint8_t* res, std::string& e) { return retier_re->seabraid_retier(ops, n, res, nullptr, e); });
+            // N-card ladder, the first live move (--retier-promote): card 2's hot experts up to card 1, card 1's coldest of
+            // the same layer down to card 2, each pair through the ownership map's prepare/commit.  Quiet = no adapt job AND
+            // no adapt copy in flight: a promotion writes card 1's own slots, which those copies also write.
+            if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() != 0 && !ladder_closed_said) {
+                ladder_closed_said = true;   // fail closed: no further rounds; the card's experts come from RAM / the drive
+                std::fprintf(stderr, "strata serve: retier promote: card 2 is CLOSED; no further rounds this session\n");
+            }
+            if (retier_loop && o.retier.promote == seabraid::RetierPromote::kLegacy && retier_re->seabraid_closed() == 0) {
+                const bool quiet = strata::core::batch_concurrent_read::quiet_boundary(
+                    o.batch > 0, in_prompt_read, conc_read, !ajob && pending.empty());
+                if (!ladder_map) {
+                    ladder_card1 = std::make_unique<strata::core::PrimaryRung>(xcache, host_res, g.n_expert, [&](std::string& e) {
+                        const cudaError_t r = res_upload();
+                        if (r != cudaSuccess) e = cudaGetErrorString(r);
+                        return r == cudaSuccess;
+                    });
+                    ladder_card2 = std::make_unique<strata::core::RemoteRung>(*retier_re, src, false);
+                    ladder_map = std::make_unique<strata::core::OwnershipMap>();
+                    std::string e;
+                    if (!ladder_map->init(g.n_layers, g.n_expert, 3, strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e)) {
+                        std::printf("ERR retier promote: %s\n", e.c_str());
+                        return false;
+                    }
+                    ladder_rungs = ladder_map->snapshot().rung_of;
+                }
+                // Adopt what moved by routes the map does not own (card 1 <-> RAM: Strata's own adapt) before planning and
+                // before applying.  Card 2's residency changes ONLY through these transitions here, so any change on rung 1
+                // is STALE: counted, printed, and the A/B's finish line is that it stays zero.
+                auto adopt = [&]() {
+                    std::string e;
+                    std::vector<int64_t> by;
+                    if (ladder_map->adopt(strata::core::derive_rungs(host_res, *retier_re, g.n_layers, g.n_expert, &ladder_both), e, &by) > 0)
+                        ladder_stale += by[1];
+                    ladder_rungs = ladder_map->snapshot().rung_of;
+                };
+                if (quiet && retier_loop->snapshot_due()) adopt();
+                const std::vector<int64_t> rung_free{0, retier_re->seabraid_free_slots(), 0};   // card 1 never grows: pairs only
+                retier_loop->tick_ladder(drive.d.usage.data(), drive.d.usage.size(), ladder_rungs, rung_free, quiet,
+                    [&](const std::vector<seabraid::LadderPair>& pairs, std::vector<uint8_t>& ok, std::string& note) -> bool {
+                        adopt();
+                        strata::core::RungIO* io[3] = {ladder_card1.get(), ladder_card2.get(), nullptr};
+                        int committed = 0;
+                        for (size_t k = 0; k < pairs.size(); ++k) {
+                            const strata::core::Promotion m{pairs[k].layer, pairs[k].up, pairs[k].down, pairs[k].hi};
+                            strata::core::Prepared p = ladder_map->prepare(m, ladder_map->epoch(), io);
+                            if (p.state == strata::core::MoveState::kPrepared) ladder_map->commit(p, io);
+                            ok[k] = p.state == strata::core::MoveState::kCommitted;
+                            committed += ok[k];
+                            if (!ok[k] && note.size() < 600)
+                                note += "L" + std::to_string(m.layer) + "/E" + std::to_string(m.up) + " " + strata::core::move_state_name(p.state) + " (" + p.why + "); ";
+                            if (ladder_map->closed(0)) { ladder_fatal = true; break; }   // card 1 could not be restored: stop the engine
+                            if (ladder_map->closed(1)) break;                            // card 2 closed: the rest is moot
+                        }
+                        note += "ownership epoch " + std::to_string(ladder_map->epoch()) + ", STALE " + std::to_string(ladder_stale) +
+                                ", held by both cards " + std::to_string(ladder_both) + ", card 2 " + (ladder_map->closed(1) ? "CLOSED" : "open");
+                        return committed == (int) pairs.size();
+                    });
+                if (ladder_fatal) {
+                    std::printf("ERR retier promote: a card-1 slot could not be restored after a failed promotion\n");
+                    return false;
+                }
+            }
+#endif
+            return true;
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -18527,7 +19496,12 @@ int main(int argc, char** argv) {
             drive.d.row_is_draft = row_is_draft;
             drive.d.row_rank_in_slot = row_rank_in_slot;
             drive.d.row_route_sig = route_affinity_on ? row_route_sig : nullptr;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            const bool ver_ok = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err,
+                                                  mirror_dispatch && batch_df2 && use_df2 && A == 2 && S > A && !in_prompt_read);
+#else
             const bool ver_ok = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
+#endif
             drive.d.row_is_draft = nullptr;
             drive.d.row_rank_in_slot = nullptr;
             drive.d.row_route_sig = nullptr;
@@ -19027,6 +20001,22 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             bt_emit += std::max(0.0, msd(w2, Clock::now()) - win_adapt_ms);
             if (!batch_on() && aflipped) apply_pending(true);
+#if defined(STRATA_HAVE_SEABRAID_RETIER)
+            if (retier_loop
+#if defined(STRATA_HAVE_SEABRAID)
+                 || placement
+#endif
+                ) {
+                if (!strata::core::batch_concurrent_read::tick_at_batch_boundary(
+                        in_prompt_read, conc_read,
+                        !ajob && pending.empty() && !aflipped && !agate.active.load(std::memory_order_acquire),
+                        [&] {
+                            if (ver.wait_commit(err)) return true;
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }, tick_retier)) return false;
+            }
+#endif
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
@@ -20705,8 +21695,12 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HYBRID)
             std::array<int64_t, 3> pinned_before{};
 #endif
+            std::array<uint64_t, 3> svc_n_before{};
+            std::array<double, 3> svc_ms_before{}, svc_begin_before{};
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             {
+                remote_experts[(size_t) r].helper_service(svc_n_before[(size_t) r], svc_ms_before[(size_t) r],
+                                                          svc_begin_before[(size_t) r]);
                 remote_before[(size_t) r] = remote_experts[(size_t) r].computed();
                 launches_before[(size_t) r] = remote_experts[(size_t) r].launched_layers();
                 compact_before[(size_t) r] = remote_experts[(size_t) r].returned_bytes();
@@ -20719,6 +21713,7 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
+            strata::core::RouteHist::get().begin(g.n_layers, g.n_expert);
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
@@ -22479,13 +23474,19 @@ int main(int argc, char** argv) {
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                      !o.prefill_head_alias && o.batch <= 1;
+                const bool conc_borrow_cap_on = concurrent_borrow_enabled && !conc_loan_degrade && o.batch > 0 &&
+                                                stages.empty() && !piped && batch_on() && req_imgs.empty() &&
+                                                co_set.empty() && !kvg.on && conc_loan_max_bytes > 0;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        const bool cap_reuse_ok = !conc_borrow_cap_on ||
+                                                  part_bytes(p, p.first_now) <= conc_loan_max_bytes;
+                        if (cap_reuse_ok &&
+                            (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                          : want <= p.lent_chunk)) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -22548,6 +23549,29 @@ int main(int argc, char** argv) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
+                        }
+                        if (conc_borrow_cap_on) {
+                            while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots() ||
+                                    part_bytes(p, (int32_t) (p.cache->slots() - need_p)) > conc_loan_max_bytes) &&
+                                   want_p > 256) {
+                                want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                tail_p = tail_for(want_p);
+                                need_p = part_slots(p, want_p, tail_p);
+                            }
+                            if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots() ||
+                                part_bytes(p, (int32_t) (p.cache->slots() - need_p)) > conc_loan_max_bytes) {
+                                conc_loan_degrade = true;
+                                std::fprintf(stderr, "strata batch: concurrent borrow degrading to serial (loan cap %llu MiB cannot be honoured)\n",
+                                             (unsigned long long) (conc_loan_max_bytes >> 20));
+                                want_p = want;
+                                tail_p = tail_for(want_p);
+                                need_p = part_slots(p, want_p, tail_p);
+                                while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
+                                    want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                    tail_p = tail_for(want_p);
+                                    need_p = part_slots(p, want_p, tail_p);
+                                }
+                            }
                         }
                         if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
@@ -22671,7 +23695,6 @@ int main(int argc, char** argv) {
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
 
-            bool conc_read = false;   // run_conc / pr_conc sets this while a reader thread shares the pool with decode
             // STRATA_PREFILL_CPU_SHARE_BATCH: only opt the CPU pool into serial batch prefill. The concurrent-reader path
             // shares that pool with decode and must keep the prompt-side share disabled for the whole reader interval.
             auto share_gate = [&]() {
@@ -22811,11 +23834,12 @@ int main(int argc, char** argv) {
                     for (const auto& x : bs) n_act += x.active ? 1 : 0;
                     return n_act;
                 };
-                auto run = [&](int64_t q, int64_t r) -> bool {
+                int reader_active_slots = 0;
+                auto run = [&](int64_t q, int64_t r, std::string& run_err) -> bool {
                     if (planned) {
                         sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     } else if (o.batch > 0 && stages.empty()) {
-                        const int n_act = active_slot_count();
+                        const int n_act = conc_read ? reader_active_slots : active_slot_count();
                         const int64_t eff_c = strata::program::batch_prefill_chunk(sp.chunk(), n_act, batch_chunk_env);
                         sp.force_chunk(eff_c, b0 - a0 <= eff_c, eff_c < std::min(b0 - a0, sp.chunk()));
                     }
@@ -22845,9 +23869,9 @@ int main(int argc, char** argv) {
                     bool run_ok;
                     if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
                         co_tried = true;
-                        run_ok = co_run(q, r, e);
+                        run_ok = co_run(q, r, run_err);
                     } else {
-                        run_ok = sp.run(ids.data() + q, r - q, q, e);
+                        run_ok = sp.run(ids.data() + q, r - q, q, run_err);
                     }
                     sp.set_layer_yield(nullptr, 0);
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
@@ -22861,28 +23885,104 @@ int main(int argc, char** argv) {
                 // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
                 // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
                 // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
-                static const bool conc1 = [] {
-                    const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
-                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
-                        return run(q, r);
+                    const bool borrow_conc_ok = o.no_prefill_borrow || (concurrent_borrow_enabled && !conc_loan_degrade);
+                    if (!concurrent_read_enabled || piped || !stages.empty() || o.batch <= 0 || !borrow_conc_ok || !batch_on() ||
+                        !req_imgs.empty() || !co_set.empty() || kvg.on)
+                        return run(q, r, e);
+                    if (!sp.reserve_uploads(r - q)) {
+                        e = "the concurrent prompt reader could not reserve pinned upload buffers";
+                        return false;
+                    }
+                    if (d4_remote != nullptr && !sp.warm_remote_compute(r - q, e)) {
+                        if (e.empty()) e = "the concurrent prompt reader could not warm Seabraid prefill buffers";
+                        return false;
+                    }
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (batch_df2 && !prompt_df2) {
+                        e = "Path 2 + batch_df2 requires a prepared prompt DFlash2 clone";
+                        return false;
+                    }
+                    if (batch_df2) {
+                        std::string handoff_err;
+                        const bool parent_drained = df2.drain_all(handoff_err);
+                        std::string prompt_drain_err;
+                        const bool prompt_drained = prompt_df2->drain_all(prompt_drain_err);
+                        std::string slot_drain_err;
+                        bool slots_drained = true;
+                        for (const auto& slot : slot_df2) {
+                            std::string slot_err;
+                            if (!slot->drain_all(slot_err)) {
+                                slots_drained = false;
+                                if (slot_drain_err.empty()) slot_drain_err = std::move(slot_err);
+                            }
+                        }
+                        if (!parent_drained || !prompt_drained || !slots_drained) {
+                            if (handoff_err.empty()) handoff_err = std::move(prompt_drain_err);
+                            if (handoff_err.empty()) handoff_err = std::move(slot_drain_err);
+                            e = handoff_err.empty() ? "could not drain the DFlash2 drafters" : std::move(handoff_err);
+                            return false;
+                        }
+                        if (!prompt_df2->copy_state_from(df2, handoff_err)) {
+                            e = handoff_err.empty() ? "could not seed the prompt DFlash2 clone" : std::move(handoff_err);
+                            return false;
+                        }
+                    }
+                    struct Df2CaptureBlockGuard {
+                        strata::core::Dflash2Drafter& parent;
+                        std::vector<std::unique_ptr<strata::core::Dflash2Drafter>>& slots;
+                        strata::core::Dflash2Drafter*& reader;
+                        strata::core::Dflash2Drafter* prompt;
+                        bool active;
+                        Df2CaptureBlockGuard(strata::core::Dflash2Drafter& p,
+                                             std::vector<std::unique_ptr<strata::core::Dflash2Drafter>>& s,
+                                             strata::core::Dflash2Drafter*& r,
+                                             strata::core::Dflash2Drafter* d, bool on)
+                            : parent(p), slots(s), reader(r), prompt(d), active(on) {
+                            if (!active) return;
+                            parent.set_capture_blocked(true);
+                            for (const auto& slot : slots) slot->set_capture_blocked(true);
+                            reader = prompt;
+                        }
+                        void restore() {
+                            if (!active) return;
+                            reader = &parent;
+                            parent.set_capture_blocked(false);
+                            for (const auto& slot : slots) slot->set_capture_blocked(false);
+                            active = false;
+                        }
+                        ~Df2CaptureBlockGuard() { restore(); }
+                    } df2_capture_guard(df2, slot_df2, reader_df2, prompt_df2.get(), batch_df2);
+#endif
                     std::atomic<bool> done{false};
                     bool read_ok = false;
-                    in_prompt_read = true;
-                    conc_read = true;
-                    strata::prefill::Prefill::set_share_blocked(true);
+                    std::string reader_err;
+                    reader_active_slots = active_slot_count();
+                    struct ReaderStateGuard {
+                        bool& prompt;
+                        bool& active;
+                        ReaderStateGuard(bool& p, bool& a) : prompt(p), active(a) {
+                            prompt = true;
+                            active = true;
+                        }
+                        ~ReaderStateGuard() {
+                            prompt = false;
+                            active = false;
+                        }
+                    } reader_state(in_prompt_read, conc_read);
+                    struct ShareBlockGuard {
+                        ShareBlockGuard() { strata::prefill::Prefill::set_share_blocked(true); }
+                        ~ShareBlockGuard() { strata::prefill::Prefill::set_share_blocked(false); }
+                    } share_block_guard;
                     std::thread reader([&] {
                         try {   // (an exception leaving a std::thread ends the process: a failed read instead)
-                            read_ok = run(q, r);
+                            read_ok = run(q, r, reader_err);
                         } catch (const std::exception& x) {
                             read_ok = false;
-                            e = std::string("the prompt read failed: ") + x.what();
+                            reader_err = std::string("the prompt read failed: ") + x.what();
                         } catch (...) {
                             read_ok = false;
-                            e = "the prompt read failed";
+                            reader_err = "the prompt read failed";
                         }
                         done.store(true, std::memory_order_release);
                         { std::lock_guard<std::mutex> lk(in_mu); }
@@ -22911,8 +24011,35 @@ int main(int argc, char** argv) {
                         }
                     }
                     reader.join();
-                    in_prompt_read = false;
-                    conc_read = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (batch_df2) {
+                        std::string drain_err;
+                        const bool parent_drained = df2.drain_all(drain_err);
+                        std::string prompt_drain_err;
+                        const bool prompt_drained = prompt_df2->drain_all(prompt_drain_err);
+                        std::string slot_drain_err;
+                        bool slots_drained = true;
+                        for (const auto& slot : slot_df2) {
+                            std::string slot_err;
+                            if (!slot->drain_all(slot_err)) {
+                                slots_drained = false;
+                                if (slot_drain_err.empty()) slot_drain_err = std::move(slot_err);
+                            }
+                        }
+                        if (!parent_drained || !prompt_drained || !slots_drained) {
+                            read_ok = false;
+                            reader_err = !drain_err.empty() ? std::move(drain_err) : std::move(prompt_drain_err);
+                            if (reader_err.empty()) reader_err = std::move(slot_drain_err);
+                        } else if (read_ok && !df2.copy_state_from(*prompt_df2, drain_err)) {
+                            read_ok = false;
+                            reader_err = drain_err.empty() ? "could not publish the prompt DFlash2 state" : std::move(drain_err);
+                        }
+                        if (!read_ok) prompt_df2->reset();
+                        df2_capture_guard.restore();
+                    }
+#endif
+                    if (!read_ok && reader_err.empty()) reader_err = "the prompt read failed";
+                    if (!reader_err.empty()) e = std::move(reader_err);
                     std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
                                  (long long) (r - q), std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
                                  (long long) (bt_windows - windows0));
@@ -23315,7 +24442,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 int64_t piece = piece_now();
-                if (piece <= 0) return run(a0, b0);
+                if (piece <= 0) return run(a0, b0, e);
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
                     const double il_before = il_ms;
@@ -23554,6 +24681,7 @@ int main(int argc, char** argv) {
                                           : std::min<int64_t>(S, mt);
                 return strata::core::admit_merge_from(a0, to, n, mt, all_ar, single_stage_hybrid, win_w);
             };
+            conc_loan_degrade = false;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -23566,10 +24694,22 @@ int main(int argc, char** argv) {
                     // Admission can already have active slots; set independent CPU-share and co-ring policies before
                     // the lender sizes ring-backed buffers.
                     share_gate();
+                    if (concurrent_borrow_enabled && !conc_loan_degrade) {
+                        std::string werr;
+                        if (!ver.wait_commit(werr)) {
+                            conc_loan_degrade = true;
+                            std::fprintf(stderr, "strata batch: concurrent borrow degrading to serial (window boundary wait failed: %s)\n",
+                                         werr.c_str());
+                        }
+                    }
                     if (!lend(to - at, err, plan_lend)) {
                         std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                         return 1;
                     }
+                }
+                if (win && concurrent_borrow_enabled && !ver.wait_commit(err)) {
+                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    return 1;
                 }
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
@@ -23632,6 +24772,10 @@ int main(int argc, char** argv) {
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
+            }
+            if (concurrent_borrow_enabled && !ver.wait_commit(err)) {
+                std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                return 1;
             }
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
@@ -23826,6 +24970,8 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+            // the prompt/decode split of STRATA_ROUTE_HIST is this instant: what routes from here on belongs to the answer
+            strata::core::RouteHist::get().set_phase(strata::core::RouteHist::kDecode);
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -23838,6 +24984,14 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
+            std::array<double, 3> rh_own0{}, rh_wait0{};   // STRATA_ROUTE_HIST: cards 2-4 own-work and wait clocks at decode start
+            std::array<int64_t, 3> rh_n0{};
+            if (strata::core::RouteHist::get().on())
+                for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
+                    rh_own0[(size_t) r] = remote_experts[(size_t) r].ms_own();
+                    rh_wait0[(size_t) r] = remote_experts[(size_t) r].ms_wait();
+                    rh_n0[(size_t) r] = remote_experts[(size_t) r].launched_layers();
+                }
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
@@ -24982,6 +26136,18 @@ int main(int argc, char** argv) {
                     const char* e = std::getenv("STRATA_RAM_ADAPT");
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
+                // Pyramid: with SEABRAID_STRATA_EXCLUDE_HELPER_RAM=1 a cell a helper executes is never a RAM candidate (in or out) and
+                // an install never lands on one; before, only the lead's cells were skipped (r[e] >= 0).
+                std::vector<int32_t> ram_res;   // host_res with every helper-executed cell marked taken (empty: host_res as is)
+                auto helper_cell = [&](int64_t l, int64_t e) {
+#if defined(STRATA_HAVE_SEABRAID_RETIER) && defined(STRATA_HAVE_SEABRAID)
+                    if (placement && placement_ram_excludes_helpers)
+                        for (int r = 0; r < retier_count; ++r)
+                            if (placement_view.routes_to(l, e, (uint8_t) (r + 1))) return true;
+#endif
+                    (void) l; (void) e;
+                    return false;
+                };
                 if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
@@ -24991,7 +26157,12 @@ int main(int argc, char** argv) {
                     // a drive read, one in the page cache STRATA_RAM_ADAPT_CACHED_W of that), against what the evicted
                     // one is expected to cost; up to STRATA_RAM_ADAPT_PER_LAYER pairs a layer.  The reads run on the
                     // source's I/O thread, not here.
-                    ram_adapt2.installed += src.ram_install(host_res.data(), g.n_expert);
+                    for (int64_t i = 0; i < g.n_layers * g.n_expert; ++i)
+                        if (helper_cell(i / g.n_expert, i % g.n_expert)) {
+                            if (ram_res.empty()) ram_res = host_res;
+                            ram_res[(size_t) i] = 0;
+                        }
+                    ram_adapt2.installed += src.ram_install(ram_res.empty() ? host_res.data() : ram_res.data(), g.n_expert);
                     for (float& x : ram_adapt2.seed) x *= 0.95f;
                     struct Cand { float score; int32_t e; };
                     struct RamSwap2 { float gain; int32_t layer, in, out; };
@@ -25004,7 +26175,7 @@ int main(int argc, char** argv) {
                         ins.clear();
                         outs.clear();
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                            if (r[e] >= 0) continue;   // in VRAM
+                            if (r[e] >= 0 || helper_cell(l, e)) continue;   // in VRAM (the lead's or a helper's)
                             const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
                             if (src.has_resident(l, e)) outs.push_back({ue, e});
                             else if (ue >= 2.0f) ins.push_back({ue, e});
@@ -25071,7 +26242,7 @@ int main(int argc, char** argv) {
                         ins.clear();
                         outs.clear();
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                            if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
+                            if (r[e] >= 0 || helper_cell(l, e)) continue;   // in VRAM (the lead's or a helper's): the RAM copy does not hold it
                             if (src.has_resident(l, e)) outs.push_back(e);
                             else if (u[e] >= kRamAdaptRouted) ins.push_back(e);
                         }
@@ -25093,6 +26264,7 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
+                if (!tick_retier()) return 1;
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -25662,8 +26834,22 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (strata::core::RouteHist::get().on()) {   // write this request histogram; the holder is each expert tier as the request ended
+                strata::core::RouteHist::get().dump(n, produced_n, [&](int64_t l, int64_t e) -> char {
+                    if (drive.d.host_res != nullptr && drive.d.host_res[(size_t) (l * g.n_expert + e)] >= 0) return '1';
+                    for (int r = 0; r < drive.d.remote_count; ++r) if (drive.d.remote[r]->holds(l, (int32_t) e)) return '2';
+                    if (drive.d.peer != nullptr && drive.d.peer->has(l, e)) return 'p';
+                    return '0';
+                });
+            }
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
+                std::string rh_sfx;   // STRATA_ROUTE_HIST: card 1 own work vs the wait past it, per layer request; empty when unset
+                if (strata::core::RouteHist::get().on())
+                    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
+                        rh_sfx += strata::core::route_hist_card_split(true, r + 2, remote_experts[(size_t) r].launched_layers() - rh_n0[(size_t) r],
+                                                                      remote_experts[(size_t) r].ms_own() - rh_own0[(size_t) r],
+                                                                      remote_experts[(size_t) r].ms_wait() - rh_wait0[(size_t) r]);
                 const double w = (double) dec_windows, L = (double) g.n_layers;
                 if (!pl_ran) {
                     const double dt_other = decode_ms - dt_adapt_wait - dt_run - dt_commit - dt_draft - dt_adapt_join;
@@ -25672,25 +26858,25 @@ int main(int argc, char** argv) {
                                  "adapt wait %.2f + verify %.2f (GPU-reach wait %.2f + per-layer host %.2f "
                                  "[plan %.2f actq %.2f jobs %.2f CPU %.2f] + stage %.2f) + commit/emit %.2f + "
                                  "draft %.2f + adapt join %.2f + other %.2f; per layer-window: CPU experts "
-                                 "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; %.1f swaps/window\n",
+                                 "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; %.1f swaps/window%s\n",
                                  (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_adapt_wait / w,
                                  dt_run / w, (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w,
                                  (d1.plan - ds0.plan) / w, (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w,
                                  (d1.run - ds0.run) / w, (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w,
                                  dt_adapt_join / w, dt_other / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L),
-                                 (d1.pcie - ds0.pcie) / (w * L), (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                                 (d1.pcie - ds0.pcie) / (w * L), (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w, rh_sfx.c_str());
                 } else {   // Keep the pipeline's existing timing format.
                     std::fprintf(stderr, "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                          "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                                          "CPU %.2f] + stage %.2f) + commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
-                                         "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; adapt wait %.2f join %.2f, %.1f swaps/window\n",
+                                         "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; adapt wait %.2f join %.2f, %.1f swaps/window%s\n",
                                  (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_run / w,
                                  (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w, (d1.plan - ds0.plan) / w,
                                  (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                                  (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
-                                 dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                                 dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w, rh_sfx.c_str());
                 }
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
@@ -26305,16 +27491,27 @@ int main(int argc, char** argv) {
                                      "of %lld windows\n", (long long) t2_rej[0], (long long) t2_hit[0], (long long) t2_rej[1],
                              (long long) t2_hit[1], (long long) t2_rej[2], (long long) t2_hit[2], (long long) t2_rej[3],
                              (long long) t2_hit[3], (long long) dec_windows);
-            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-                std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
-                                     "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
-                                     "waiting for it in this request\n", r + 1,
-                             (long long) (remote_experts[(size_t) r].computed() - remote_before[(size_t) r]),
-                             (long long) (remote_experts[(size_t) r].launched_layers() - launches_before[(size_t) r]),
-                             (double) (remote_experts[(size_t) r].returned_bytes() - compact_before[(size_t) r]) / 1048576.0,
-                             (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
-                             remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
-                             remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
+            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
+                const auto& remote = remote_experts[(size_t) r];
+                if (remote.seabraid_tier()) {
+                    std::fprintf(stderr, "strata serve: private Qwen helper: %lld submitted expert entries, %lld active layer launches, "
+                                         "%.1f MiB with full rows; wire bytes unavailable; host %.0f ms staging+launching, "
+                                         "%.0f ms waiting in this request\n",
+                                 (long long) (remote.computed() - remote_before[(size_t) r]),
+                                 (long long) (remote.launched_layers() - launches_before[(size_t) r]),
+                                 (double) (remote.full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
+                                 remote.ms_begin() - begin_before[(size_t) r], remote.ms_wait() - wait_before[(size_t) r]);
+                } else {
+                    std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
+                                         "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
+                                         "waiting for it in this request\n", r + 1,
+                                 (long long) (remote.computed() - remote_before[(size_t) r]),
+                                 (long long) (remote.launched_layers() - launches_before[(size_t) r]),
+                                 (double) (remote.returned_bytes() - compact_before[(size_t) r]) / 1048576.0,
+                                 (double) (remote.full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
+                                 remote.ms_begin() - begin_before[(size_t) r], remote.ms_wait() - wait_before[(size_t) r]);
+                }
+            }
 #if defined(STRATA_HYBRID)
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
                 const int64_t pin_rows = remote_experts[(size_t) r].pinned_rows() - pinned_before[(size_t) r];
@@ -26323,6 +27520,17 @@ int main(int argc, char** argv) {
                                  remote_dev[r], (long long) pin_rows);
             }
 #endif
+            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].seabraid()) {
+                uint64_t sn = 0; double sms = 0, sbeg = 0;
+                remote_experts[(size_t) r].helper_service(sn, sms, sbeg);
+                const uint64_t dn = sn - svc_n_before[(size_t) r];
+                if (dn > 0)
+                    std::fprintf(stderr, "strata serve: seabraid helper: %llu layer requests, %.1f us each on average in the "
+                                         "helper (%.1f us staging+launching, %.1f us waiting for its GPU)\n",
+                                 (unsigned long long) dn, 1000.0 * (sms - svc_ms_before[(size_t) r]) / (double) dn,
+                                 1000.0 * (sbeg - svc_begin_before[(size_t) r]) / (double) dn,
+                                 1000.0 * ((sms - svc_ms_before[(size_t) r]) - (sbeg - svc_begin_before[(size_t) r])) / (double) dn);
+            }
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
@@ -26343,6 +27551,10 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
         std::_Exit(0);
 #endif
+        if (mirror_config.fault_mode() && !mirror_config.fault_output_written) {
+            std::fprintf(stderr, "strata serve: hot mirror diagnostic ended without capturing the requested fault output\n");
+            return 2;
+        }
         return 0;
     }
 

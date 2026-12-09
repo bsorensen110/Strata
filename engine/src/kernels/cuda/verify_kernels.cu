@@ -2248,13 +2248,23 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
+template<bool Abortable>
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
+    __shared__ bool aborted;
     if (threadIdx.x == 0) {
-        while (*flag < value) strata_spin_pause();
+        uint32_t seen;
+        while ((seen = *flag) < value) strata_spin_pause();
         __threadfence_system();
+        if constexpr (Abortable) aborted = seen == UINT32_MAX;
     }
     __syncthreads();
+    if constexpr (Abortable) {
+        if (aborted) {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = 0;
+            return;
+        }
+    }
     if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0) {
         int4* dst4 = reinterpret_cast<int4*>(dst);
         const int4* src4 = reinterpret_cast<const int4*>(const_cast<const int32_t*>(src));
@@ -2266,12 +2276,37 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
         for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
     }
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+__global__ void wait_pcie_or_abort_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* counts,
+                                           const int32_t* start2) {
+    uint32_t seen;
+    while ((seen = *flag) < value) strata_spin_pause();
+    __threadfence_system();
+    if (seen == UINT32_MAX) {
+        counts[1] = start2[0];  // keep just the ready VRAM entries for the hit add
+        counts[2] = 0;
+    }
+}
+#endif
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
-    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    wait_copy_i32_kernel<false><<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
     check("wait_copy_i32_from_mapped");
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+void wait_copy_plan_or_abort(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n, void* stream) {
+    wait_copy_i32_kernel<true><<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    check("wait_copy_plan_or_abort");
+}
+
+void wait_pcie_or_abort(const uint32_t* flag, uint32_t value, int32_t* counts, const int32_t* start2, void* stream) {
+    wait_pcie_or_abort_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, counts, start2);
+    check("wait_pcie_or_abort");
+}
+#endif
 
 namespace {
 __global__ void copy_step_pos_from_mapped_kernel(int32_t* __restrict__ step, int32_t* __restrict__ pos,

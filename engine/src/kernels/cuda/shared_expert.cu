@@ -27,6 +27,10 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(__HIPCC__)
+#include "decode_shared_options.hpp"
+#include "strata/kernels/pdl.hpp"
+#endif
 #include "strata/kernels/verify_kernels.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -214,6 +218,11 @@ bool fused_swiglu_q81_enabled() {
     }();
     return on;
 }
+
+bool batch_gate_enabled() {
+    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    return batch;
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
@@ -248,9 +257,31 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #endif
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
+#if !defined(__HIPCC__)
+    static const bool fuse = decode_shared::enabled(std::getenv("STRATA_DECODE_SHARED_FUSE"));
+    auto down_path = decode_shared::DownPath::baseline;
+    if (fuse && native_bf16 && !gate_deferred && !gate_precomputed && !x_q8_1 &&
+        !gate_il && !up_il && !down_il && !pdl_scope() &&
+        nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 &&
+        n_embd == 2560 && n_ff == 640 && out && (n_tok == 1 || batch_gate_enabled())) {
+        static const bool mmvf_check = [] {
+            const char* v = std::getenv("STRATA_MMVF_CHECK");
+            return v && v[0] == '1';
+        }();
+        if (!mmvf_check) down_path = decode_shared_down_path(nw.down_data, n_tok);
+    }
+#endif
     if (!x_q8_1) {
-        if (!use_shared_wmma_q80 && (gate_il || up_il)) native_quantize_q8_1_il(x, nw.q8_1, nw.q8_il, (int) n_embd, n_tok, stream);
-        else native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+#if !defined(__HIPCC__)
+        if (down_path != decode_shared::DownPath::baseline)
+            decode_shared_quantize_gate(x, nw.q8_1, gate_inp_bf16, g, n_tok, stream);
+        else
+#endif
+        {
+            if (!use_shared_wmma_q80 && (gate_il || up_il))
+                native_quantize_q8_1_il(x, nw.q8_1, nw.q8_il, (int) n_embd, n_tok, stream);
+            else native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+        }
         x_q8_1 = nw.q8_1;
     } else if (!use_shared_wmma_q80 && (gate_il || up_il) && !q8_il_ready) {
         native_q8_1_interleave(x_q8_1, nw.q8_il, (int) n_embd, n_tok, stream);
@@ -290,6 +321,16 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                 else native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
             }
         }
+#if !defined(__HIPCC__)
+        if (down_path == decode_shared::DownPath::tc) {
+            decode_shared_down_tc(nw.down_data, nw.q8_1, out, g, n_tok, stream);
+            return;
+        }
+        if (down_path == decode_shared::DownPath::simt) {
+            decode_shared_down_simt(nw.down_data, nw.q8_1, out, g, n_tok, stream);
+            return;
+        }
+#endif
         if (down_il) native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
         else native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     }
@@ -298,7 +339,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool batch = batch_gate_enabled();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (!gate_precomputed)
             bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);

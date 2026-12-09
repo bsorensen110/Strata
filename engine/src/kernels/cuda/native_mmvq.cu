@@ -26,6 +26,10 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_wmma_gfx12.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "decode_shared_options.hpp"
+#if !defined(__HIPCC__)
+#include "decode_shared_scale.cuh"
+#endif
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -164,12 +168,7 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
-__launch_bounds__(QUANT_THREADS, 1)
-__global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) {
-    const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    Q81Block* STRATA_PDL_RESTRICT y = y_;
-    pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
-    pdl_wait();
+__device__ __forceinline__ void quantize_q8_1_cta(const float* STRATA_PDL_RESTRICT x, Q81Block* STRATA_PDL_RESTRICT y, int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
@@ -180,6 +179,60 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
+
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_kernel(const float* x, Q81Block* y, int n_in) {
+    pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
+    pdl_wait();
+    quantize_q8_1_cta(x, y, n_in);
+}
+
+#if !defined(__HIPCC__)
+template <int NT>
+__launch_bounds__(256, 1)
+__global__ void decode_shared_quantize_gate_kernel(const float* x, Q81Block* y, const uint16_t* w, float* g, int n_tok) {
+    constexpr int n_in = 2560;
+    if (blockIdx.x != gridDim.x - 1) {
+        quantize_q8_1_cta(x, y, n_in * n_tok);
+        return;
+    }
+
+    // Match the 256-thread native BF16 GEMV: pair-order FMA, then two full XOR reductions.
+    static_assert(QUANT_THREADS == 256 && WARP == 32);
+    const int tid = threadIdx.x;
+    float acc[NT] = {};
+#pragma unroll
+    for (int q = 0; q < 5; ++q) {
+        const int pair = tid + q * 256;
+        const uint32_t wb = __ldg(reinterpret_cast<const uint32_t*>(w) + pair);
+        const float w0 = __uint_as_float(wb << 16), w1 = __uint_as_float(wb & 0xffff0000u);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n_tok) continue;
+            const float2 v = __ldg(reinterpret_cast<const float2*>(x + t * n_in) + pair);
+            acc[t] = __fmaf_rn(w0, v.x, acc[t]);
+            acc[t] = __fmaf_rn(w1, v.y, acc[t]);
+        }
+    }
+    __shared__ float partial[NT][32];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t >= n_tok) continue;
+        const float sum = warp_sum(acc[t]);
+        if ((tid & 31) == 0) partial[t][tid / 32] = sum;
+        if (tid >= 8 && tid < 32) partial[t][tid] = 0.0f;
+    }
+    __syncthreads();
+    if (tid < 32) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n_tok) continue;
+            const float sum = warp_sum(partial[t][tid]);
+            if (tid == 0) g[t] = sum;
+        }
+    }
+}
+#endif
 
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
@@ -870,11 +923,11 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
-template<typename Weight, int Qi, bool SmallK>
+template<typename Weight, int Qi, bool SmallK, bool SCALE = false>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) {
+                                         float* __restrict__ y, int n_in, int n_out, const float* g = nullptr) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -904,7 +957,12 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+        if (threadIdx.x == i && row0 + i < n_out) {
+#if !defined(__HIPCC__)
+            if constexpr (SCALE) tmp[i] = decode_shared::sigmoid_scale(tmp[i], g[0]);
+#endif
+            y[row0 + i] = tmp[i];
+        }
     }
 }
 
@@ -1497,9 +1555,9 @@ __device__ __forceinline__ void mmvq_multi_accum_range(
     }
 }
 
-template<int NCOLS, int NW, int ROWS, bool TS>
+template<int NCOLS, int NW, int ROWS, bool TS, bool SCALE = false>
 __device__ __forceinline__ void mmvq_multi_reduce_store(
-    float (&tmp)[NCOLS][ROWS], float* STRATA_PDL_RESTRICT y, int row0, int n_out) {
+    float (&tmp)[NCOLS][ROWS], float* STRATA_PDL_RESTRICT y, int row0, int n_out, const float* g = nullptr) {
     __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
@@ -1535,7 +1593,12 @@ __device__ __forceinline__ void mmvq_multi_reduce_store(
 #pragma unroll
             for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
             tmp[j][i] = warp_sum(tmp[j][i]);
-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+            if (threadIdx.x == i && row0 + i < n_out) {
+#if !defined(__HIPCC__)
+                if constexpr (SCALE) tmp[j][i] = decode_shared::sigmoid_scale(tmp[j][i], g[j]);
+#endif
+                y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+            }
         }
     }
 }
@@ -1563,7 +1626,8 @@ __global__ void native_mmvq_segs_kernel(MmvqSegArray<typename F::Block> segs, co
     mmvq_multi_reduce_store<NCOLS, NW, ROWS, TS>(tmp, y, row0, n_out);
 }
 
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool INDEXED = false, bool SWIGLU_PAIR = false>
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool INDEXED = false,
+         bool SWIGLU_PAIR = false, bool SCALE = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
@@ -1574,8 +1638,12 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     if constexpr (NCOLS == 1) {
-        const unsigned pad_blocks = (unsigned(n_out) + ROWS - 1) / ROWS;
-        if (blockIdx.x >= pad_blocks * (PAIR ? 2u : 1u)) return;   // grid_pad's empty blocks
+        if constexpr (SWIGLU_PAIR) {
+            if (blockIdx.x >= unsigned(n_out)) return;   // grid_pad's empty blocks
+        } else {
+            const unsigned pad_blocks = (unsigned(n_out) + ROWS - 1) / ROWS;
+            if (blockIdx.x >= pad_blocks * (PAIR ? 2u : 1u)) return;   // grid_pad's empty blocks
+        }
     }
 
     int bxi = int(blockIdx.x);
@@ -1681,7 +1749,8 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
     mmvq_multi_accum_range<F, NCOLS, NW, ROWS, INDEXED>(
         w, x, kbx, blocks_per_row, x_stride, F::kqs(tid), row0, n_out, row_ids, tmp);
-    mmvq_multi_reduce_store<NCOLS, NW, ROWS, TS>(tmp, y, row0, n_out);
+    static_assert(!SCALE || (!TS && !PAIR));
+    mmvq_multi_reduce_store<NCOLS, NW, ROWS, TS, SCALE>(tmp, y, row0, n_out, SCALE ? y2 : nullptr);
 }
 
 
@@ -3729,6 +3798,22 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     launch_check();
 }
 
+#if !defined(__HIPCC__)
+void decode_shared_quantize_gate(const float* x, void* xq, const uint16_t* w, float* g, int n_tok, void* stream) {
+    validate_pointer(x);
+    validate_pointer(xq);
+    validate_pointer(w);
+    validate_pointer(g);
+    const unsigned blocks = 10 * n_tok + 1;
+    const auto s = static_cast<cudaStream_t>(stream);
+    auto* y = static_cast<Q81Block*>(xq);
+    if (n_tok == 1) decode_shared_quantize_gate_kernel<1><<<blocks, 256, 0, s>>>(x, y, w, g, n_tok);
+    else if (n_tok <= 8) decode_shared_quantize_gate_kernel<8><<<blocks, 256, 0, s>>>(x, y, w, g, n_tok);
+    else decode_shared_quantize_gate_kernel<16><<<blocks, 256, 0, s>>>(x, y, w, g, n_tok);
+    launch_check();
+}
+#endif
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
@@ -4165,7 +4250,7 @@ void q8_0_pair_swiglu_launch(const Q80Block* w1, const Q80Block* w2, const Q81Bl
                              int n_in, int n_out, cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
-    const dim3 grid = NCOLS == 1 ? dim3(grid_pad((unsigned(n_out) + 1) / 2, WARP * WARPS, 1)) : dim3(unsigned(n_out));
+    const dim3 grid = NCOLS == 1 ? dim3(grid_pad(unsigned(n_out), WARP * WARPS, 1)) : dim3(unsigned(n_out));
     native_mmvq_multi_kernel<F, NCOLS, WARPS, 2, false, true, false, true><<<grid, threads, 0, s>>>(
         w1, x, y_swiglu, n_in, n_out, w2, nullptr);
 }
@@ -4182,6 +4267,12 @@ bool native_mmvq_pair_swiglu(int ggml_type, const void* w_gate, const void* w_up
         return false;
     const auto& reg = q8_packed_registry();
     if (reg.count(w_gate) || reg.count(w_up)) return false;
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 8
+    static const bool tc9_16 = decode_shared::enabled(std::getenv("STRATA_DECODE_SHARED_TC9_16"));
+    if (tc9_16 && ncols >= 9 && ncols <= 16 && n_in == 2560 && n_out == 640 &&
+        dense_i8_tc_pair_swiglu(w_gate, w_up, x_q8_1, y_swiglu, n_in, n_out, ncols, stream))
+        return true;
+#endif
     const auto* a = static_cast<const Q80Block*>(w_gate);
     const auto* b = static_cast<const Q80Block*>(w_up);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -4290,6 +4381,43 @@ static int dense_i8_tc_min_t() {
     }();
     return v;
 }
+
+#if !defined(__HIPCC__)
+decode_shared::DownPath decode_shared_down_path(const void* weights, int n_tok) {
+    if (q8_packed_registry().count(weights)) return decode_shared::DownPath::baseline;
+    const bool tc = n_tok >= dense_i8_tc_min_t() && dense_i8_tc_decode_enabled();
+    // Explicit alternate MMVQ modes keep the unfused route. Wide SIMT uses multiple launches.
+    const bool simt = n_tok == 1 || (g_multi_exact && !s26_tsum_on() && b6_rows_mode() <= 0);
+    return decode_shared::down_path(true, tc, simt, n_tok);
+}
+
+void decode_shared_down_simt(const void* weights, const void* xq, float* y, float* g, int n_tok, void* stream) {
+    constexpr int n_in = 640, n_out = 2560;
+    const auto* w = static_cast<const Q80Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(xq);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, WARPS);
+    using F = SmallTraits<Q80Block, 8>;
+    const auto launch = [&](auto cols) {
+        native_mmvq_multi_kernel<F, decltype(cols)::value, WARPS, 2, false, false, false, false, true>
+            <<<n_out / 2, threads, 0, s>>>(w, x, y, n_in, n_out, nullptr, g);
+    };
+    switch (n_tok) {
+    case 1: native_small_mmvq_kernel<Q80Block, 8, true, true>
+                <<<n_out / WARPS, threads, 0, s>>>(w, x, y, n_in, n_out, g); break;
+    case 2: launch(std::integral_constant<int, 2>{}); break;
+    case 3: launch(std::integral_constant<int, 3>{}); break;
+    case 4: launch(std::integral_constant<int, 4>{}); break;
+    case 5: launch(std::integral_constant<int, 5>{}); break;
+    case 6: launch(std::integral_constant<int, 6>{}); break;
+    case 7: launch(std::integral_constant<int, 7>{}); break;
+    case 8: launch(std::integral_constant<int, 8>{}); break;
+    default: throw std::invalid_argument("decode_shared_down_simt requires 1..8 tokens");
+    }
+    strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n_out, n_tok);
+    launch_check();
+}
+#endif
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {

@@ -142,6 +142,14 @@ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk,
 /// moe_combine_peer with the peer's sums in FP16 (`peer16`, may be mapped host memory)
 void moe_combine_peer16(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg,
                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream);
+/// D4 diagnostic (STRATA_D4_CHECK): out[t, :] = sum over k of w[t,k] * D[slot[t,k], :] for the rows slot >= from (f32, combine order)
+void d4_ref_sum(const float* D, const int32_t* slot, const float* w, int64_t from, float* out, int64_t T, void* stream);
+/// D4 on a fused layer: slot[i] = sentinel where ids_local[i] < 0 (a pick the expert card computes), so the combine skips its Dm row
+void d4_mark_remote(int32_t* slot, const int32_t* ids_local, int64_t n, int32_t sentinel, void* stream);
+/// D4 failure path on a fused layer: slot[i] = rslot[i] where rslot[i] >= 0 (the pick card 1 computed into that Dm row)
+void d4_apply_remote(int32_t* slot, const int32_t* rslot, int64_t n, void* stream);
+/// D4 diagnostic: out[i] = the combine's fp16 decode of p[i] (p may be mapped host memory)
+void d4_decode_f16(const uint16_t* p, float* out, int64_t n, void* stream);
 /// y = FP16 bits of x, saturated at +-65504 (the peer's sums on their way back; eddoursul/Strata 2acfac4)
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 /// dst[0, n) = FP32 of the FP16 src[0, n) (n a multiple of 8, 16-byte aligned; src may be mapped host memory)

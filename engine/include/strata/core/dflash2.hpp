@@ -168,6 +168,10 @@ public:
     /// waits first) finds them done.  The taps must stay as they are until then.  --draft auto keeps the idle drafter current this way, overlapped with the other's draft.
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
+    bool prepare_context(std::string& err);
+    bool drain_all(std::string& err);
+    void set_capture_blocked(bool blocked) noexcept { capture_blocked_ = blocked; }
+    bool capture_blocked() const noexcept { return capture_blocked_; }
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The opt-in sample walk copies the captured selector table after completion,
@@ -392,6 +396,7 @@ private:
     bool precomp_exec_log_[kPrecompGraphMax + 1] = {};
     bool precomp_graph_failed_[kPrecompGraphMax + 1] = {};
     bool precomp_pending_ = false;
+    bool capture_blocked_ = false;
     const float* precomp_taps_ = nullptr;
     int precomp_rows_ = 0;
     int32_t precomp_pos_[kBatchMaxSlots * kRows] = {};
