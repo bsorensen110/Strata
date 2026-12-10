@@ -136,6 +136,12 @@ struct CrossPassMixerStepDev {
     std::vector<float*> dk_eff;  // per extra pass [hc_dim]
 };
 
+struct DflashBridgeDev {
+    float* norm = nullptr;
+    float* a = nullptr;
+    float* b = nullptr;
+};
+
 struct LoopAdapterStore {
     bool ready = false;
     int device = -1;
@@ -143,6 +149,7 @@ struct LoopAdapterStore {
     std::vector<void*> dev_allocs;
     WorkspaceEntryDev we;
     std::vector<CrossPassMixerStepDev> mixers;  // [core_len]
+    DflashBridgeDev bridges[3];
 
     // Core LoRAs: [extra_passes][core_len][kCount]
     std::vector<LoopLoraPair> core_loras;
@@ -197,6 +204,7 @@ struct LoopAdapterStore {
         dev_allocs.clear();
         we = WorkspaceEntryDev{};
         mixers.clear();
+        for (auto& bridge : bridges) bridge = DflashBridgeDev{};
         core_loras.clear();
         coda_loras.clear();
         d_lora_tmp = nullptr;
@@ -1007,6 +1015,39 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             logged_sites = true;
             std::fprintf(stderr, "loop_adapter: vhead selfcheck reordered %d LoRA sites (passes=%d)\n",
                          reordered_tensors, num_passes);
+        }
+    }
+
+    {
+        std::set<std::string> names;
+        for (const auto& [name, _] : tensors) names.insert(name);
+        const auto missing = detail::missing_dflash_bridges(names);
+        bool valid = missing.empty() && cfg.n_embd == 2560;
+        if (valid) {
+            for (int layer : {25, 35, 45}) {
+                const std::string p = "dflash_bridges.layer_" + std::to_string(layer) + ".";
+                valid = valid && tensors.at(p + "norm.weight").shape == std::vector<int64_t>{2560} &&
+                        tensors.at(p + "proj_a").shape == std::vector<int64_t>({64, 2560}) &&
+                        tensors.at(p + "proj_b").shape == std::vector<int64_t>({2560, 64});
+            }
+        }
+        if (!valid) {
+            if (warn_unread) {
+                std::fprintf(stderr, "loop_adapter: WARN DFlash bridges disabled: incomplete inventory or incompatible shapes");
+                for (const auto& name : missing) std::fprintf(stderr, " %s", name.c_str());
+                std::fprintf(stderr, "\n");
+            }
+        } else {
+            const int layers[] = {25, 35, 45};
+            for (int i = 0; i < 3; ++i) {
+                const std::string p = "dflash_bridges.layer_" + std::to_string(layers[i]) + ".";
+                auto& bridge = st.bridges[i];
+                bridge.norm = st.upload_f32(tensors.at(p + "norm.weight").data, err);
+                bridge.a = st.upload_f32(tensors.at(p + "proj_a").data, err);
+                bridge.b = st.upload_f32(tensors.at(p + "proj_b").data, err);
+                if (!bridge.norm || !bridge.a || !bridge.b) { st.reset(); return false; }
+            }
+            for (const auto& name : detail::dflash_bridge_names()) consumed.insert(name);
         }
     }
 
