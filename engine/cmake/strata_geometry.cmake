@@ -33,13 +33,16 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
-# The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
-# every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
-set(STRATA_WITH_LOOP_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+# The looped-core adapter (--loop-adapter, community #7673) is compiled into q4_lite automatically, and opt-in for
+# flash_next via -DSTRATA_WITH_LOOP_BUILD=ON (OFF by default so default flash_next compiles byte-identical text to
+# builds without STRATA_WITH_LOOP; Qwen3.6, Ling, Hy4, Inkling, SYCL ... keep STRATA_WITH_LOOP undefined).
+option(STRATA_WITH_LOOP_BUILD "Compile the opt-in --loop-adapter recurrent core for flash_next (always ON for q4_lite)" OFF)
+if(NOT STRATA_GEOMETRY_FILE AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR (STRATA_WITH_LOOP_BUILD AND STRATA_GEOMETRY STREQUAL "flash_next")))
   set(STRATA_WITH_LOOP_BUILD ON)
   add_compile_definitions(STRATA_WITH_LOOP=1)
   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
+else()
+  set(STRATA_WITH_LOOP_BUILD OFF)
 endif()
 
 # The Qwen4-35B-A3B decode / prefill speed-ups (include/strata/core/q4_opt.hpp, ported from alesha-pro/Strata qwen4-opt): the q4_lite shape only,
