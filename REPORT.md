@@ -97,14 +97,15 @@ interaction was performed.
 - `4bc9cb08b` test(loop): cover bridge inventory and reference math
 - `1a629a9a9` feat(loop): adapt block-input DFlash taps
 - `47fe7850b` feat(loop): skip bridge warm-up when disabled
-- This report is the following commit; its own ID is available from `git log`.
+- `80d5266b6` docs(loop): report DFlash bridge implementation
+- The final report update is HEAD; its ID is available from `git log`.
 
 ## Diff statistics
 
 `git diff --stat 178629489d42d44a603e8e5ca4e0afa7637104d4..HEAD`:
 
 ```text
- REPORT.md                                          | 128 +++++++++++++++++++++
+ REPORT.md                                          | 129 +++++++++++++++++++++
  docs/DFLASH_BRIDGES.md                             |  58 ++++++++++
  engine/include/strata/core/verify.hpp              |   5 +-
  engine/include/strata/kernels/loop_adapter.hpp     |   3 +
@@ -114,7 +115,7 @@ interaction was performed.
  engine/src/kernels/loop_adapter_stub.cpp           |   4 +
  engine/src/kernels/loop_adapter_test.cpp           |  74 +++++++++---
  engine/src/prefill/prefill.cpp                     |  14 +++
- 10 files changed, 400 insertions(+), 19 deletions(-)
+ 10 files changed, 401 insertions(+), 19 deletions(-)
 ```
 
 ## Open decisions
