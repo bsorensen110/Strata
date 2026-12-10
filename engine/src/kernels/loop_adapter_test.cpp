@@ -5,6 +5,7 @@
 #include "strata/core/conversation_spill.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/loop_adapter_detail.hpp"
+#include "strata/program/loop_batch_budget.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -146,14 +148,43 @@ void test_loop_cache_keys() {
     CHECK(k_t2_0_off != k_t3_0);
 }
 
-void test_cache_and_spill_isolation() {
+void test_loop_batch_mode_and_budget() {
+    using strata::kernels::loop_batch_active;
+    CHECK(!loop_batch_active(false, 2));
+    CHECK(!loop_batch_active(true, 1));   // T=1 must select the stock batch bank even with an adapter loaded.
+    CHECK(loop_batch_active(true, 2));
+
+    using strata::program::loop_batch_layout_fits;
+    CHECK(loop_batch_layout_fits(140, 40, 50, 2));
+    CHECK(!loop_batch_layout_fits(139, 40, 50, 2));
+    CHECK(!loop_batch_layout_fits(39, 40, 50, 0));   // late reserve can fail after the slots have already been carved
+    CHECK(loop_batch_layout_fits(40, 40, 50, 0));
+    CHECK(!loop_batch_layout_fits(std::numeric_limits<uint64_t>::max(), 0, (uint64_t{1} << 63), 2));
+}
+
+void test_loop_batch_think_prefixes() {
+    using namespace strata::kernels;
+    constexpr int32_t ts = 248068, te = 248069;
+    const int32_t rows[] = {41, te, ts, 42};
+    float omega[4] = {};
+    CHECK(!loop_cd_fill_omega(rows, 2, 0.5f, true, ts, te, true, omega));
+    CHECK(loop_cd_fill_omega(rows + 2, 2, 1.5f, true, ts, te, false, omega + 2));
+    CHECK(omega[0] == 0.5f && omega[1] == 0.0f && omega[2] == 1.5f && omega[3] == 1.5f);
+    // The first slot rejected its end marker; the second accepted its start marker.
+    CHECK(loop_think_state_after(rows, 1, ts, te, true));
+    CHECK(loop_think_state_after(rows + 2, 1, ts, te, false));
+}
+
+void test_cache_and_spill_isolation(bool batch) {
     using namespace strata::core;
     using namespace strata::kernels;
 
-    const uint64_t k1 = loop_cache_key_for(true, 1, 0.0f, false, 248068, 248069);
-    const uint64_t k2 = loop_cache_key_for(true, 2, 0.5f, true, 248068, 248069);
-    CHECK(k1 == 1);
-    CHECK(k2 >= 2);
+    const uint64_t stock = loop_cache_key_for(true, 1, 0.0f, false, 248068, 248069);
+    const uint64_t loop = loop_cache_key_for(true, 2, 0.5f, true, 248068, 248069);
+    const uint64_t k1 = batch ? loop_slot_cache_key(stock, 0) : stock;
+    const uint64_t k2 = batch ? loop_slot_cache_key(loop, 0) : loop;
+    const uint64_t other_slot = loop_slot_cache_key(loop, kLoopBatchSlotLimit - 1);
+    const uint64_t main_slot = loop_slot_cache_key(loop, -1);
 
     const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80};
     std::vector<int32_t> extended = prompt;
@@ -173,6 +204,10 @@ void test_cache_and_spill_isolation() {
     CHECK(m2.tokens == (int64_t) prompt.size());
     CHECK(m1.serial != m2.serial);
     CHECK(m0.tokens == 0);
+    if (batch) {
+        CHECK(cache.best(extended64, {}, true, other_slot).tokens == 0);
+        CHECK(cache.best(extended64, {}, true, main_slot).tokens == 0);
+    }
 
     // Dropping superseded entries for k1 must NOT drop k2.
     CHECK(cache.drop_superseded(extended, {}, {}, true, nullptr, k1) == 1);
@@ -195,7 +230,7 @@ void test_cache_and_spill_isolation() {
     cache.retain(make_kvs(), (int64_t) prompt.size(), {}, prompt, k1);
     CHECK(!cache.take_reuse_for(prompt, k1).kv.empty());
 
-    // 2. Session file round-trip (legacy loop_key=0 vs LOOPKEY1 tail for loop_key!=0).
+    // 2. Session file round-trip, including an additional pass's opaque GDN and QSA data.
     const std::filesystem::path tmp_root =
         std::filesystem::temp_directory_path() / ("strata_loop_adapter_test_" + std::to_string((long long) std::rand()));
     std::error_code ec;
@@ -211,6 +246,13 @@ void test_cache_and_spill_isolation() {
     for (uint64_t lk : {uint64_t(0), k1, k2}) {
         const std::filesystem::path p = tmp_root / ("sess_" + std::to_string(lk) + ".strata");
         SavedConversation out = make_saved(prompt, lk);
+        if (batch && lk == k2) {
+            out.live.gdn.insert(out.live.gdn.end(), 16, 0xe7);
+            auto extra = out.kv.front();
+            extra.k.assign(64, 0x53);
+            extra.v.assign(64, 0xa6);
+            out.kv.push_back(std::move(extra));
+        }
         std::string err;
         size_t nbytes = 0;
         CHECK(session_file_write(p.string(), out, id, nbytes, err));
@@ -219,6 +261,12 @@ void test_cache_and_spill_isolation() {
         CHECK(session_file_read(p.string(), id, in, rbytes, err, lim));
         CHECK(in.loop_key == lk);
         CHECK(in.live.ids == prompt);
+        CHECK(in.live.gdn == out.live.gdn);
+        CHECK(in.kv.size() == out.kv.size());
+        if (batch && lk == k2 && in.kv.size() == out.kv.size()) {
+            CHECK(in.kv.back().k == out.kv.back().k);
+            CHECK(in.kv.back().v == out.kv.back().v);
+        }
     }
 
     // 3. ConversationSpill SSD tier isolation + persistence reopen.
@@ -249,6 +297,10 @@ void test_cache_and_spill_isolation() {
         CHECK(spill.best(extended64, {}, true, k1).tokens == (int64_t) prompt.size());
         CHECK(spill.best(extended64, {}, true, k2).tokens == (int64_t) prompt.size());
         CHECK(spill.best(extended64, {}, true, 0).tokens == 0);
+        if (batch) {
+            CHECK(spill.best(extended64, {}, true, other_slot).tokens == 0);
+            CHECK(spill.best(extended64, {}, true, main_slot).tokens == 0);
+        }
         // Supersede k1 only; k2 must remain on SSD.
         CHECK(spill.drop_superseded(extended, {}, true, k1).size() == 1);
         CHECK(spill.best(extended64, {}, true, k1).tokens == 0);
@@ -495,7 +547,10 @@ void test_dflash_bridges_unread() {
 int main() {
     test_think_mask_semantics();
     test_loop_cache_keys();
-    test_cache_and_spill_isolation();
+    test_loop_batch_mode_and_budget();
+    test_loop_batch_think_prefixes();
+    test_cache_and_spill_isolation(false);
+    test_cache_and_spill_isolation(true);
     test_sidecar_parser();
     test_vhead_reorder();
     test_dflash_bridges_unread();
