@@ -232,6 +232,11 @@ int current_dev() {
 
 LoopAdapterStore& current_store() { return g_stores[current_dev()]; }
 
+bool dflash_bridges_on() {
+    static const bool enabled = detail::dflash_bridges_enabled(std::getenv("STRATA_DFLASH_BRIDGES"));
+    return enabled;
+}
+
 // ================================ CUDA KERNELS ================================
 
 __global__ void dflash_bridge_kernel(float* taps, int64_t stride, const float* norm, const float* a, const float* b) {
@@ -737,7 +742,7 @@ bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int m
         st.reset();
         return false;
     }
-    if (st.bridges[0].norm != nullptr) {
+    if (st.bridges[0].norm != nullptr && dflash_bridges_on()) {
         // Lazy fatbin loading during stream capture can fail on HIP. Warm this kernel
         // on each device while loading the adapter, before any graph is captured.
         cudaError_t e = cudaMemset(st.d_ws_ns, 0, 2560 * sizeof(float));
@@ -1109,8 +1114,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 void loop_dflash_bridge(float* taps, int64_t stride, int n_rows, int layer, void* stream) {
-    static const bool enabled = detail::dflash_bridges_enabled(std::getenv("STRATA_DFLASH_BRIDGES"));
-    if (!enabled) return;
+    if (!dflash_bridges_on()) return;
     const int index = layer == 25 ? 0 : layer == 35 ? 1 : layer == 45 ? 2 : -1;
     if (index < 0 || n_rows <= 0) return;
     const auto& bridge = current_store().bridges[index];
