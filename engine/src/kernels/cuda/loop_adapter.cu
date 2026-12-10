@@ -1113,6 +1113,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 void loop_dflash_bridge(float* taps, int64_t stride, int n_rows, int layer, void* stream) {
+    static const bool enabled = detail::dflash_bridges_enabled(std::getenv("STRATA_DFLASH_BRIDGES"));
+    if (!enabled) return;
     const int index = layer == 25 ? 0 : layer == 35 ? 1 : layer == 45 ? 2 : -1;
     if (index < 0 || n_rows <= 0) return;
     const auto& bridge = current_store().bridges[index];

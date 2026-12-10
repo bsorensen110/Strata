@@ -401,6 +401,10 @@ inline std::vector<std::string> dflash_bridge_names() {
     return names;
 }
 
+inline bool dflash_bridges_enabled(const char* value) {
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 inline std::vector<std::string> missing_dflash_bridges(const std::set<std::string>& names) {
     std::vector<std::string> missing;
     for (const auto& name : dflash_bridge_names())
