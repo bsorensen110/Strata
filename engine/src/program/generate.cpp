@@ -9012,6 +9012,9 @@ int main(int argc, char** argv) try {
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     const bool batch_mtp_requested = o.batch_mtp ||
         (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
+    const char* concurrent_read_env = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+    const bool concurrent_read_wanted =
+        concurrent_read_env != nullptr && std::atoi(concurrent_read_env) != 0;
 #ifdef STRATA_WITH_LOOP
     const bool loop_batch = strata::kernels::loop_adapter().loaded() && o.serve && o.batch >= 2;
     if (loop_batch) {
@@ -9020,21 +9023,13 @@ int main(int argc, char** argv) try {
         if (!stages.empty() || split_same)
             throw LoopBatchStartupError("--loop-adapter with --batch requires a single-device verifier (no layer split)");
         std::string why;
-        if (!strata::kernels::loop_adapter_prepare_batch(why) || !strata::kernels::gdn_prepare_loop_replay(why) ||
+        if (!strata::kernels::loop_adapter_prepare_batch(why, concurrent_read_wanted) ||
+            !strata::kernels::gdn_prepare_loop_replay(why) ||
             !strata::kernels::native_qsa_indexer_prepare_loop_replay(why))
-            throw LoopBatchStartupError(why);
+            throw LoopBatchStartupError(why.empty() ? "loop-batch startup preparation failed" : why);
     }
 #endif
-    const bool concurrent_read_enabled = [&] {
-        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-#ifdef STRATA_WITH_LOOP
-        if (loop_batch && v != nullptr && std::atoi(v) != 0) {
-            std::fprintf(stderr, "strata generate: concurrent prompt read is off with loop batch (shared adapter scratch)\n");
-            return false;
-        }
-#endif
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    const bool concurrent_read_enabled = concurrent_read_wanted;
     static const bool concurrent_borrow_env = [] {
         const char* v = std::getenv("STRATA_BATCH_CONCURRENT_BORROW");
         return v != nullptr && std::atoi(v) != 0;
@@ -9241,6 +9236,7 @@ int main(int argc, char** argv) try {
 #ifdef STRATA_WITH_LOOP
     constexpr const char* loop_fit_hint =
         "lower --kv-resident, --max-context or --batch; keep --vram-reserve-mib headroom for graphs";
+    // Requested LoopAdapter role contexts are already allocated; do not reserve their bytes a second time.
     auto loop_reserve_bytes = [&] { return (uint64_t) std::max(o.vram_reserve_mib, 0) << 20; };
     auto assert_loop_layout = [&](uint64_t available, uint64_t reserve, int count, bool carved) {
         const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K);
@@ -14291,7 +14287,9 @@ int main(int argc, char** argv) try {
         // the experts it holds while a prompt is read (core/remote_prefill.cpp, prefill.cpp).  A hook only; unset: nothing
         // here runs.  Open-time mismatch (no region, another width or format) stops the engine with both sides' values.
         strata::core::RemoteExperts* d4_remote = nullptr;
-        if (const char* dv = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE"); dv != nullptr && std::atoi(dv) != 0) {
+        const char* d4_env = std::getenv("STRATA_PREFILL_REMOTE_COMPUTE");
+        const auto d4_mode = strata::core::d4_pf_mode_from_env(d4_env != nullptr ? std::atoi(d4_env) : 0);
+        if (strata::core::d4_path2_admission_required(d4_mode)) {
             for (strata::core::RemoteExperts* r : prefill_helpers)
                 if (r->seabraid()) d4_remote = r;
             int d4_processes = 0;
@@ -14300,7 +14298,13 @@ int main(int argc, char** argv) try {
             if (o.batch > 0) {
                 strata::core::batch_concurrent_read::Startup admission;
                 admission.batch = true;
-                admission.remote_compute = true;
+                admission.remote_compute = strata::core::d4_path2_admission_required(d4_mode);
+                admission.d4_mode = static_cast<int>(d4_mode);
+#ifdef STRATA_WITH_LOOP
+                admission.loop_batch = loop_batch;
+                admission.loop_contexts_ready =
+                    !loop_batch || strata::kernels::loop_adapter_concurrent_contexts_ready();
+#endif
                 admission.single_stage_lead = !multi_gpu && stages.empty();
                 admission.no_peer = drive.d.peer == nullptr;
                 admission.exactly_one_named_helper = d4_remote != nullptr && d4_processes == 1;
@@ -25520,11 +25524,18 @@ int main(int argc, char** argv) try {
                         // co_run mutates follower slot sessions and may synchronize the device; do it before
                         // starting a reader alongside batch windows (which may also pad those idle slots).
                         return run(q, r, e);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_batch && !strata::kernels::loop_adapter_concurrent_contexts_ready()) {
+                        e = "loop-batch concurrent prompt read requires distinct, eagerly allocated LoopAdapter contexts";
+                        return false;
+                    }
+#endif
                     if (!sp.reserve_uploads(r - q)) {
                         e = "the concurrent prompt reader could not reserve pinned upload buffers";
                         return false;
                     }
-                    if (d4_remote != nullptr && !sp.warm_remote_compute(r - q, e)) {
+                    if (d4_remote != nullptr && strata::core::d4_prompt_compute_enabled(d4_mode) &&
+                        !sp.warm_remote_compute(r - q, e)) {
                         if (e.empty()) e = "the concurrent prompt reader could not warm Seabraid prefill buffers";
                         return false;
                     }
@@ -25583,6 +25594,21 @@ int main(int argc, char** argv) try {
                         }
                         ~Df2CaptureBlockGuard() { restore(); }
                     } df2_capture_guard(df2, slot_df2, reader_df2, prompt_df2.get(), batch_df2);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_batch) {
+                        if (batch_df2 && reader_df2 == nullptr) {
+                            e = "loop-batch Path 2 has no isolated prompt DFlash2 drafter";
+                            return false;
+                        }
+                        for (size_t b = 0; b < slot_df2.size(); ++b) {
+                            if (slot_df2[b] && reader_df2 == slot_df2[b].get()) {
+                                e = "loop-batch Path 2 prompt DFlash2 drafter aliases decode slot " +
+                                    std::to_string(b);
+                                return false;
+                            }
+                        }
+                    }
+#endif
 #endif
                     std::atomic<bool> done{false};
                     bool read_ok = false;
