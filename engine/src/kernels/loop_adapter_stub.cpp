@@ -22,6 +22,8 @@ bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t
 bool loop_adapter_replicate(std::string&) { return true; }
 
 void loop_adapter_free() {}
+bool loop_adapter_prepare_batch(std::string&) { return true; }
+void loop_adapter_batch_capture(bool) {}
 
 int64_t loop_extra_gdn_slots(int64_t, int64_t, int64_t) { return 0; }
 

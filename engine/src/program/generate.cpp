@@ -6804,10 +6804,6 @@ int main(int argc, char** argv) {
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
     if (!o.loop_adapter.empty()) {
-        if (o.batch > 0) {
-            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
-            return 2;
-        }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         std::string loop_sum, loop_err;
         strata::kernels::loop_adapter_set_coda(o.loop_coda);
@@ -9002,8 +8998,24 @@ int main(int argc, char** argv) {
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     const bool batch_mtp_requested = o.batch_mtp ||
         (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
-    static const bool concurrent_read_enabled = [] {
+#ifdef STRATA_WITH_LOOP
+    const bool loop_batch = strata::kernels::loop_adapter().loaded() && o.serve && o.batch >= 2;
+    if (loop_batch) {
+        if (!stages.empty() || split_same)
+            throw std::runtime_error("strata generate: --loop-adapter with --batch requires a single-device verifier (no layer split)");
+        std::string why;
+        if (!strata::kernels::loop_adapter_prepare_batch(why) || !strata::kernels::gdn_prepare_loop_replay(why))
+            throw std::runtime_error(why);
+    }
+#endif
+    const bool concurrent_read_enabled = [&] {
         const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+#ifdef STRATA_WITH_LOOP
+        if (loop_batch && v != nullptr && std::atoi(v) != 0) {
+            std::fprintf(stderr, "strata generate: concurrent prompt read is off with loop batch (shared adapter scratch)\n");
+            return false;
+        }
+#endif
         return v != nullptr && std::atoi(v) != 0;
     }();
     static const bool concurrent_borrow_env = [] {
@@ -19637,6 +19649,11 @@ int main(int argc, char** argv) {
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
             bool cvec = true;              ///< the control vector setting `ids` were read with
+#ifdef STRATA_WITH_LOOP
+            bool loop_decode = false;
+            bool loop_cd_thinking = false, in_thinking = false;
+            float loop_cd_omega = 0.0f;
+#endif
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -20267,6 +20284,21 @@ int main(int argc, char** argv) {
             int act_ids[64] = {}, nact = 0;
             for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                 if (bs[b].active) act_ids[nact++] = (int) b;
+#ifdef STRATA_WITH_LOOP
+            bool loop_window = false, mixed_loop_modes = false;
+            if (loop_batch && nact > 0) {
+                // Same-mode windows preserve the stock T=1 graph; rotate the starting slot when both modes are live.
+                for (size_t i = 0; i < bs.size(); ++i) {
+                    const BSlot& sl = bs[(next_slot + i) % bs.size()];
+                    if (sl.active) { loop_window = sl.loop_decode; break; }
+                }
+                const int all = nact;
+                nact = (int) (std::remove_if(act_ids, act_ids + nact, [&](int b) {
+                    return bs[(size_t) b].loop_decode != loop_window;
+                }) - act_ids);
+                mixed_loop_modes = nact != all;
+            }
+#endif
             const int nact_all = nact;
             const int base_win_cap = batch_df2
                 ? std::min({ver.max_t(), df2_win_max_t, batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t()})
@@ -20404,6 +20436,9 @@ int main(int argc, char** argv) {
             visit_order.reserve(bs.size());
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
+#ifdef STRATA_WITH_LOOP
+                if (loop_batch && bs[(size_t) b].loop_decode != loop_window) continue;
+#endif
                 if (bs[(size_t) b].active) visit_order.push_back(b);
             }
             if (route_affinity_on && !visit_order.empty()) {
@@ -20440,12 +20475,22 @@ int main(int argc, char** argv) {
             if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) {
                 next_slot = (batch_df2 && A >= nact_all) ? 0 : ((size_t) active[A - 1] + 1) % bs.size();
             }
+#ifdef STRATA_WITH_LOOP
+            if (mixed_loop_modes && A > 0) {
+                // Route affinity can reorder the rows; advance past the mode chooser, not the last routed row.
+                while (!bs[next_slot].active || bs[next_slot].loop_decode == loop_window)
+                    next_slot = (next_slot + 1) % bs.size();
+            }
+#endif
             if (S == 0) {
                 if (aflipped) apply_pending(true);
                 return true;
             }
             bool fixed = fixed_graph && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
+#ifdef STRATA_WITH_LOOP
+            fixed = fixed && !mixed_loop_modes;
+#endif
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
@@ -20522,6 +20567,23 @@ int main(int argc, char** argv) {
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
+#ifdef STRATA_WITH_LOOP
+            if (loop_batch) {
+                float omega[strata::kernels::kVerifyMaxT] = {};
+                if (loop_window) {
+                    const auto& la = strata::kernels::loop_adapter();
+                    for (int t = 0; t < S;) {
+                        const int first = t++;
+                        while (t < S && rows[t] == rows[first]) ++t;
+                        const BSlot& sl = bs[(size_t) rows[first]];
+                        if (sl.active)
+                            strata::kernels::loop_cd_fill_omega(tok + first, t - first, sl.loop_cd_omega,
+                                sl.loop_cd_thinking, la.think_start_id, la.think_end_id, sl.in_thinking, omega + first);
+                    }
+                }
+                ver.set_batch_loop(loop_window, omega, S);
+            }
+#endif
             const Clock::time_point w0 = Clock::now();
 #if defined(STRATA_HAVE_DFLASH2)
             static const bool df2_tap_overlap = [] {
@@ -20740,6 +20802,13 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
+#ifdef STRATA_WITH_LOOP
+                    if (sl.loop_decode && sl.loop_cd_thinking) {
+                        const auto& la = strata::kernels::loop_adapter();
+                        sl.in_thinking = strata::kernels::loop_think_step(sl.in_thinking, sl.ids.back(),
+                                                                        la.think_start_id, la.think_end_id);
+                    }
+#endif
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
@@ -28611,6 +28680,13 @@ int main(int argc, char** argv) {
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
+#ifdef STRATA_WITH_LOOP
+                    sl.loop_decode = strata::kernels::loop_batch_active(req_la.loaded(), req_loop_passes);
+                    sl.loop_cd_omega = req_loop_cd_omega;
+                    sl.loop_cd_thinking = req_loop_cd_thinking && req_loop_cd_omega != 0.0f;
+                    sl.in_thinking = sl.loop_cd_thinking && strata::kernels::loop_think_state_after(
+                        sl.ids.data(), (int64_t) sl.ids.size(), req_la.think_start_id, req_la.think_end_id);
+#endif
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;

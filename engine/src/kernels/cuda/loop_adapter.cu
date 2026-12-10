@@ -29,6 +29,7 @@ constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 8;
+thread_local bool g_batch_capture = false;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -1053,6 +1054,38 @@ void loop_adapter_free() {
     g_pub = LoopAdapter{};
 }
 
+bool loop_adapter_prepare_batch(std::string& err) {
+    auto resolve = [&](auto fn, const char* name) {
+#if defined(STRATA_USE_HIP)
+        hipFuncAttributes attrs{};
+        const auto e = hipFuncGetAttributes(&attrs, reinterpret_cast<const void*>(fn));
+#else
+        cudaFuncAttributes attrs{};
+        const auto e = cudaFuncGetAttributes(&attrs, fn);
+#endif
+        if (e == cudaSuccess) return true;
+        err = std::string("loop_adapter: warm-load ") + name + ": " + cudaGetErrorString(e);
+        return false;
+    };
+#define STRATA_LOOP_RESOLVE(fn) resolve(fn, #fn)
+    return STRATA_LOOP_RESOLVE(grouped_rmsnorm_kernel) &&
+           STRATA_LOOP_RESOLVE(lora_proj_a_f32_kernel) &&
+           STRATA_LOOP_RESOLVE(workspace_proj_a_kernel) &&
+           STRATA_LOOP_RESOLVE(lora_proj_b_add_kernel) &&
+           STRATA_LOOP_RESOLVE(workspace_combine_kernel) &&
+           STRATA_LOOP_RESOLVE(mixer_combine_kernel) &&
+           STRATA_LOOP_RESOLVE(workspace_combine_delta_kernel) &&
+           STRATA_LOOP_RESOLVE(mixer_combine_delta_kernel) &&
+           STRATA_LOOP_RESOLVE(gdn_ab_epilogue_kernel) &&
+           STRATA_LOOP_RESOLVE(loop_cd_hidden_per_tok_kernel) &&
+           STRATA_LOOP_RESOLVE(dual_mix_norm_kernel) &&
+           STRATA_LOOP_RESOLVE(silu_inplace_kernel) &&
+           STRATA_LOOP_RESOLVE(scale_rows_flag_kernel);
+#undef STRATA_LOOP_RESOLVE
+}
+
+void loop_adapter_batch_capture(bool active) { g_batch_capture = active; }
+
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking,
                        int32_t think_start_id, int32_t think_end_id) {
@@ -1432,7 +1465,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
     const int rank = la.entry_rank;
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
@@ -1480,7 +1513,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
     const int rank = la.mixer_rank;
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
@@ -1547,7 +1580,7 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
     // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
@@ -1620,7 +1653,7 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
     LoopAdapterStore& st = current_store();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     float* tmp = st.d_lora_tmp;
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
