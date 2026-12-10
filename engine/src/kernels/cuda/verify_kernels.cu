@@ -2034,29 +2034,6 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
-#ifdef STRATA_WITH_LOOP
-bool gdn_prepare_loop_replay(std::string& err) {
-    auto resolve = [&](auto fn) {
-#if defined(STRATA_USE_HIP)
-        hipFuncAttributes attrs{};
-        const auto e = hipFuncGetAttributes(&attrs, reinterpret_cast<const void*>(fn));
-#else
-        cudaFuncAttributes attrs{};
-        const auto e = cudaFuncGetAttributes(&attrs, fn);
-#endif
-        if (e == cudaSuccess) return true;
-        err = std::string("verify: warm-load loop GDN replay: ") + cudaGetErrorString(e);
-        return false;
-    };
-    constexpr int replay_wide = kVerifyMaxT > 16 ? 16 : kVerifyMaxT;
-    return resolve(gdn_conv_commit_kernel) && resolve(gdn_step_commit_kernel<false>) &&
-           resolve(gdn_step_commit_kernel<true>) && resolve(gdn_step_norm_multi_kernel<false, false>) &&
-           resolve(gdn_step_split_kernel<true>) && resolve(gdn_out_norm_kernel<false>) &&
-           resolve(gdn_step_split_groups_kernel<false, true>) &&
-           resolve(gdn_state_replay_kernel<kVerifyNarrowT>) && resolve(gdn_state_replay_kernel<replay_wide>);
-}
-#endif
-
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {

@@ -26,8 +26,6 @@ void loop_dflash_bridge(float*, int64_t, int, int, void*) {
 }
 
 void loop_adapter_free() {}
-bool loop_adapter_prepare_batch(std::string&) { return true; }
-void loop_adapter_batch_capture(bool) {}
 
 int64_t loop_extra_gdn_slots(int64_t, int64_t, int64_t) { return 0; }
 

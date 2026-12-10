@@ -140,12 +140,6 @@ bool loop_adapter_replicate(std::string& err);
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
-// Resolve the loop module before the expert cache fills VRAM; batch capture uses its preloaded custom kernels.
-bool loop_adapter_prepare_batch(std::string& err);
-void loop_adapter_batch_capture(bool active);
-
-inline bool loop_batch_active(bool loaded, int passes) { return loaded && passes > 1; }
-
 /// Advance thinking-span state by one token (vllm_looped_qwen38 `compute_thinking_token_mask` semantics with
 /// `default_thinking=False, include_end_token=False`): entering `<think>` turns gating on (inclusive of `<think>`),
 /// seeing `</think>` turns gating off immediately (exclusive of `</think>`).

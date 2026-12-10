@@ -2137,14 +2137,6 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
     if (next_ != nullptr) next_->set_loop_cd_in_thinking(in_thinking);
 }
 
-void Verifier::set_batch_loop(bool active, const float* omega, int rows) {
-    batch_loop_ = active;
-    if (active && h_cd_omega_ != nullptr) {
-        std::copy_n(omega, rows, h_cd_omega_);
-        std::fill(h_cd_omega_ + rows, h_cd_omega_ + ((rows + 3) & ~3), 0.0f);
-    }
-}
-
 #endif
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
@@ -2202,9 +2194,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
     };
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
 #ifdef STRATA_WITH_LOOP
-    // Batch geometry is independent of the request currently in the main session.
-    const bool bypass = batch_rec_ ? !batch_loop_ : bypass_loaded_;
-    const bool loop_on = loop_adapter().loaded() && !bypass;
+    const bool loop_on = loop_adapter().loaded() && !bypass_loaded_;
     const int side_mixer_mode = loop_on ? 0 : g_side_mixer();
 #else
     const int side_mixer_mode = g_side_mixer();
@@ -2347,7 +2337,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
         cudaEventRecord(df_join_[i], df_side_[i]);
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
-    const int64_t nQall = batch_qsa_stride();
+    const int64_t nQall = g.n_qsa_layers();
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
@@ -2428,7 +2418,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 
 #ifdef STRATA_WITH_LOOP
     // execution schedule (0..n_layers-1 when loop adapter is off or bypassed; expands core passes when on)
-    const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass);
+    const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
 #else
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
@@ -4798,7 +4788,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
         // loop_cd_omega changes work without recapturing CUDA graphs (omega == 0.0f is an immediate bit-exact no-op).
         const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1;
         const bool tap_here = tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                              loop_tap_pass(stp, loop_adapter(), bypass);
+                              loop_tap_pass(stp, loop_adapter(), bypass_loaded_);
         auto tap_materialized = [&] {   // the mean of the streams of rows already written (no pending FFN write)
             const int64_t nt = (int64_t) tap_layers_.size();
 #if defined(STRATA_HAVE_DFLASH2)
@@ -7036,16 +7026,10 @@ bool Verifier::wait_commit(std::string& err) {
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
-int64_t Verifier::batch_qsa_stride() const {
-    const auto& g = *g_;
-    int64_t n = g.n_qsa_layers();
 #ifdef STRATA_WITH_LOOP
-    if (batch_loop_) n += strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
-#endif
-    return n;
-}
-
-#ifdef STRATA_WITH_LOOP
+// 2026-12-10 revert-fix: keep e42d34783's pure sizing helper. The revert removes the batch_loop_ replay state,
+// but generate.cpp:10457 (c2f7fc287, later in range) still references it; runtime-dead at --batch 0, yet the
+// linker needs the definition. No behavioral coupling to the reverted replay path.
 uint64_t Verifier::batch_slot_arena_bytes(const ModelGeometry& g, int max_t, size_t slots) {
     const int64_t nQ = g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
     const uint64_t commit = ((uint64_t) slots * (2 + max_t) * sizeof(int32_t) + 255) & ~255ull;
@@ -7105,15 +7089,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                                  "STRATA_BATCH_SELF_COMMIT=1 for the one-row fast path\n");
     }
 #endif
-    const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-#ifdef STRATA_WITH_LOOP
-    const uint64_t bytes = batch_slot_arena_bytes(*g_, max_t_, slots.size());
-#else
     const strata::kernels::QsaShapes s = shapes_of(*g_);
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
-    const uint64_t bytes = a + (uint64_t) S * std::max<int64_t>(g_->n_qsa_layers(), 1) * TS * 4;
-#endif
+    const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
+    const uint64_t bytes = a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4;
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -7160,17 +7140,6 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, const std::vecto
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
     uint64_t sh_mask = 0;
-#ifdef STRATA_WITH_LOOP
-    struct LoopCaptureScope {
-        bool active;
-        explicit LoopCaptureScope(bool loop) : active(loop) {
-            if (active) strata::kernels::loop_adapter_batch_capture(true);
-        }
-        ~LoopCaptureScope() {
-            if (active) strata::kernels::loop_adapter_batch_capture(false);
-        }
-    } loop_capture_scope(batch_loop_);
-#endif
     const bool ok = record_window(S, cs_, rerr, &sh_mask);
     mirror_capture_ = false;
     batch_rec_ = false;
@@ -7206,7 +7175,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t CB = 2 + MT, nQ = batch_qsa_stride();
+    const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
@@ -7223,14 +7192,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
 #if defined(STRATA_GPU_METAL)
-        const bool commit_batch = false;
+        static const bool commit_batch = false;
 #else
-        static const bool commit_batch_env = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
-        const bool commit_batch = commit_batch_env
-#ifdef STRATA_WITH_LOOP
-                                  && !batch_loop_   // batched layer tables only describe the stock contiguous carve
-#endif
-                                  ;
+        static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
 #endif
         bool gdn_batched = false;
         if (commit_batch) {
@@ -7310,15 +7274,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                 qsa_batched = true;
             }
         }
-#ifdef STRATA_WITH_LOOP
-        const auto replay = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, !batch_loop_);
-        for (const LoopStep& step : replay) {
-            if (!ok) break;
-            const int64_t l = step.layer, gi = step.gdn_slot, qi = step.qsa_slot;
-#else
         for (int64_t l = lb_; l < le_ && ok; ++l) {
-            const int64_t gi = gdn_index, qi = qsa_index;
-#endif
             const LayerView v(*wt_, l);
             if (is_qsa_layer(g, l) && qsa_batched) {
                 ++qsa_index;
@@ -7345,10 +7301,10 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
-                    sx.flush_gdn_deferred_layer(gi, cs_);
-                    float* state = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                    sx.flush_gdn_deferred_layer(gdn_index, cs_);
+                    float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    gdn_conv_commit(conv, qkv_L_ + (size_t) gi * MT * C + (size_t) first * C,
+                    gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
                     if (grp_commit) {
                         gg.state[gg.n] = state;
@@ -7358,17 +7314,17 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                         ++gg.n;
                         continue;
                     }
-                    gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C + (size_t) first * C, (int) C,
-                                        gate_L_ + (size_t) gi * MT * HV + (size_t) first * HV,
-                                        beta_L_ + (size_t) gi * MT * HV + (size_t) first * HV,
+                    gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C,
+                                        gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
+                                        beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
                                         z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads,
                                         (int) HV, t - first, keep, cs_,
                                         t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
                 }
                 if (gg.n > 0)
-                    gdn_step_norm_groups(gg, h_L_ + (size_t) gi * MT * C, (int) C,
-                                         gate_L_ + (size_t) gi * MT * HV, beta_L_ + (size_t) gi * MT * HV,
+                    gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
+                                         gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
                                          cs_, true);
                 ++gdn_index;
@@ -7378,18 +7334,18 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
-                    const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qi];
-                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qi) * TS,
+                    const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
+                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                      TS, cs_);
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     if (!g_no_batch_kv && t - first > 1) {
-                        native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) (qi * MT + first) * ID,
+                        native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) (qsa_index * MT + first) * ID,
                                                         commitb_ + (size_t) rows[first] * CB + 2, 1, t - first,
                                                         0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), cs_);
                     } else {
                         for (int u = first; u < t; ++u)
-                            native_qsa_indexer_append(idx_raw_L_ + (size_t) (qi * MT + u) * ID,
+                            native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                       commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
                                                       0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                       rope_scaling(), cs_);
@@ -7953,13 +7909,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
-#ifdef STRATA_WITH_LOOP
-    const bool mirror_loop_active = batch_loop_;
-#else
-    const bool mirror_loop_active = false;
-#endif
-    const bool mirror_batch = seabraid_hot_mirror::batch_dispatch_allowed(
-        df2_batch_decode && mirror_batch_shape(rows, S), mirror_loop_active);
+    const bool mirror_batch = df2_batch_decode && mirror_batch_shape(rows, S);
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const auto key = bkey(rows, S, hbase, mirror_batch);
@@ -8114,12 +8064,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const int G = last_batch_g_;
     const int split_pt = (G == 2 && last_batch_split_ > 0) ? last_batch_split_ : S;
     const int gtb[2] = {0, split_pt}, gte[2] = {G == 2 ? split_pt : S, S};
-#ifdef STRATA_WITH_LOOP
-    const auto loop_plan = batch_loop_ ? build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_) : std::vector<LoopStep>{};
-    const int64_t steps = (batch_loop_ ? (int64_t) loop_plan.size() : le_ - lb_) * G;
-#else
     const int64_t steps = (le_ - lb_) * G;
-#endif
     int capture_rows = 0, capture_group = -1;
     int64_t capture_layer = -1;
     uint64_t replay_count = 0, replay_picks = 0;
@@ -8182,11 +8127,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         return true;
     }
     for (int64_t k = 0; k < steps; ++k) {
-#ifdef STRATA_WITH_LOOP
-        const int64_t l = batch_loop_ ? loop_plan[(size_t) (k / G)].layer : lb_ + k / G;
-#else
         const int64_t l = lb_ + k / G;
-#endif
         const int grp = (int) (k % G);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         const uint32_t want = (uint32_t) (k + 1);

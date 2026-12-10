@@ -311,7 +311,6 @@ public:
     /// workspace/mixer, and LoopCD); `passes >= 2` runs the loaded looped graphs with live per-token LoopCD-Hidden
     /// (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
     bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
-    void set_batch_loop(bool active, const float* omega, int rows);
 
     /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
     void set_loop_cd_in_thinking(bool in_thinking);
@@ -606,17 +605,9 @@ private:
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase, bool mirror = false) const {
         std::vector<int> k = batch_key(rows, S, hbase);
-        int mode = (ar_off_ ? 1 : 0) + (mirror ? 2 : 0);
-#ifdef STRATA_WITH_LOOP
-        if (batch_loop_) mode += 4;
-#endif
-        k.push_back(mode);
+        k.push_back((ar_off_ ? 1 : 0) + (mirror ? 2 : 0));
         return k;
     }
-#ifdef STRATA_WITH_LOOP
-    bool batch_loop_ = false;
-#endif
-    int64_t batch_qsa_stride() const;
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
         std::vector<int> k;
         k.reserve((size_t) S + 1);
