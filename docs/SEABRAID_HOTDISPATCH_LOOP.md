@@ -25,7 +25,10 @@ The existing mirror, hot-share and startup guards all still apply. In
 particular, static mirrors require a named helper, a frozen profile, disabled
 adaptation, no borrowed slots and no retiering
 (`engine/src/program/generate.cpp:6127`). The target argv supplied in the
-brief does not by itself establish these extra settings.
+brief does not by itself establish these extra settings. With
+`--no-prefill-borrow`, `--prefill auto` is cleared and the own-buffer chunk
+is normally set to 2048 (`engine/src/program/generate.cpp:5802`); this is not
+the same prefill policy as an auto-borrowing run.
 
 ## 2. Split and placement
 
