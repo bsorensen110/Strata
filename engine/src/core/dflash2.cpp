@@ -1,6 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
+#include "strata/core/dflash2_batch_rows.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/spec/df2_sample_walk.hpp"
 
@@ -1508,7 +1509,9 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
         const char* e = std::getenv("STRATA_DF2_BATCHBODY");
         return !e || !e[0] || e[0] != '0';
     }();
-    if (!dflash2_clone_eager_single_graphs(blob_shared_, batch_body_on)) return true;
+    const bool eager_single_graphs = dflash2_clone_eager_single_graphs(blob_shared_, batch_body_on);
+    const bool batch_clone_wide_graphs = blob_shared_ && batch_body_on;
+    if (!eager_single_graphs && !batch_clone_wide_graphs) return true;
     const OnDevice on_device(device_);
     if (!wait_precomp_on_cs(cs_)) { err = "dflash2: precomp sync"; return false; }
     clear_precomputed_context();
@@ -1525,9 +1528,15 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
         return false;
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: embed warm-up"; return false; }
-    for (int n = 0; n <= kRows; ++n) {
-        if (!capture(n, taps, err)) return false;
-        if (n >= 1 && blob_shared_ && !capture_body(n, taps, err)) return false;
+    if (eager_single_graphs) {
+        for (int n = 0; n <= kRows; ++n) {
+            if (!capture(n, taps, err)) return false;
+            if (n >= 1 && blob_shared_ && !capture_body(n, taps, err)) return false;
+        }
+    } else {
+        // Batch clones normally use the parent batch-body graph; prewarm only the two row paths
+        // needed if a wide single-slot round takes the slot-local fallback.
+        if (!capture(0, taps, err) || !capture_body(kRows, taps, err)) return false;
     }
     graph_taps_ = taps;
     ms_capture = ms_since(t0);
@@ -3069,25 +3078,58 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
     const OnDevice on_device(device_);
     if (!wait_precomp_on_cs(cs_)) { err = "dflash2: precomp sync"; return false; }
     const Clock::time_point t0 = Clock::now();
+    BatchSlotItem planned[kBatchMaxSlots] = {};
+    Dflash2BatchRowPlan row_plans[kBatchMaxSlots] = {};
+    for (int idx = 0; idx < n_items; ++idx) {
+        planned[idx] = items[idx];
+        BatchSlotItem& it = planned[idx];
+        if (it.slot == nullptr || it.slot->device_ != device_ || !it.slot->bound_) {
+            err = "dflash2: batch slot drafter is invalid or on another device";
+            return false;
+        }
+        if (it.taps == nullptr) { err = "dflash2: batch slot taps are null"; return false; }
+        if (!plan_dflash2_batch_rows(it.n_new, kRows, row_plans[idx])) {
+            err = "dflash2: batch draft rows out of range";
+            return false;
+        }
+        if (it.k_want < 1 || it.k_want > it.slot->ndraft_) { err = "dflash2: batch k_want out of range"; return false; }
+        if (!it.slot->context_wait(err)) return false;
+    }
+    const int tap_n = (int) taps_.size() * N_;
+    for (int idx = 0; idx < n_items; ++idx) {
+        BatchSlotItem& it = planned[idx];
+        const Dflash2BatchRowPlan& row_plan = row_plans[idx];
+        if (row_plan.context_rows == 0) continue;
+        if (!it.slot->context(it.taps, row_plan.context_rows, it.pos0, err)) return false;
+        it.taps += (size_t) row_plan.context_rows * (size_t) tap_n;
+        it.pos0 += row_plan.context_rows;
+        it.n_new = row_plan.batch_rows;
+    }
     static const bool batch_body_on = [] {
         const char* e = std::getenv("STRATA_DF2_BATCHBODY");
         return !e || !e[0] || e[0] != '0';
     }();
     const bool use_batch_body = batch_body_on && (n_items >= 2 || (n_items == 1 && precomp_taps_ != nullptr && precomp_rows_ > 0)) && rt_bctx_ != nullptr;
+    if (!use_batch_body) {
+        for (int idx = 0; idx < n_items; ++idx) {
+            BatchSlotItem& it = planned[idx];
+            Dflash2Drafter& sl = *it.slot;
+            if (it.taps != sl.landing() &&
+                cudaMemcpyAsync(sl.landing(), it.taps, (size_t) it.n_new * (size_t) tap_n * sizeof(float),
+                                cudaMemcpyDeviceToDevice, sl.cs_) != cudaSuccess) {
+                err = std::string("dflash2: batch slot taps copy: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            it.taps = sl.landing();
+        }
+    }
 
     int precomp_offs[kBatchMaxSlots] = {};
     bool can_use_precomp = use_batch_body && precomp_taps_ != nullptr && precomp_rows_ > 0;
     int total_rows = 0;
     for (int idx = 0; idx < n_items; ++idx) {
-        const BatchSlotItem& it = items[idx];
-        if (it.slot == nullptr || it.slot->device_ != device_ || !it.slot->bound_) {
-            err = "dflash2: batch slot drafter is invalid or on another device";
-            return false;
-        }
-        if (it.n_new < 1 || it.n_new > kRows) { err = "dflash2: batch draft rows out of range"; return false; }
-        if (it.k_want < 1 || it.k_want > it.slot->ndraft_) { err = "dflash2: batch k_want out of range"; return false; }
+        const BatchSlotItem& it = planned[idx];
         Dflash2Drafter& sl = *it.slot;
-        if (!sl.context_wait(err)) return false;
         if (can_use_precomp && !has_precomputed_context(it.taps, it.n_new, it.pos0, &precomp_offs[idx])) {
             can_use_precomp = false;
         }
@@ -3108,7 +3150,7 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
     int row_off = 0;
     int c0_meta = 0;
     for (int idx = 0; idx < n_items; ++idx) {
-        const BatchSlotItem& it = items[idx];
+        const BatchSlotItem& it = planned[idx];
         Dflash2Drafter& sl = *it.slot;
         const int64_t s = it.pos0 + it.n_new;
         if (use_batch_body) {
@@ -3157,7 +3199,7 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
                     BatchFullGraphKey key{};
                     key.n_items = n_items;
                     key.total_rows = total_rows;
-                    for (int idx = 0; idx < n_items; ++idx) key.slots[idx] = items[idx].slot;
+                    for (int idx = 0; idx < n_items; ++idx) key.slots[idx] = planned[idx].slot;
                     ++batch_graph_tick_;
                     for (BatchFullGraphEntry& e : batch_full_graphs_) {
                         if (e.key == key && e.exec != nullptr) {
@@ -3166,7 +3208,7 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
                             break;
                         }
                     }
-                } else if (!capture_batch_full(items, n_items, total_rows, g_exec, err)) {
+                } else if (!capture_batch_full(planned, n_items, total_rows, g_exec, err)) {
                     clear_precomputed_context();
                     return false;
                 }
@@ -3181,14 +3223,14 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
                 } else {
                     kernels::copy_i32_from_mapped(d_meta_ + kMetaBlkPos, m_meta_ + kMetaBlkPos,
                                                   kMetaPrecompPos - kMetaBlkPos, cs_);
-                    if (!record_batch_body_precomp(items, n_items, cs_, err, total_rows) ||
+                    if (!record_batch_body_precomp(planned, n_items, cs_, err, total_rows) ||
                         !record_batch_head(n_items, total_rows, cs_, err, !skip_part("head"))) return false;
                     head_recorded_in_graph = true;
                 }
             } else {
                 clear_precomputed_context();
                 kernels::copy_i32_from_mapped(d_meta_ + kMetaBlkPos, m_meta_ + kMetaBlkPos, kMetaPrecompPos - kMetaBlkPos, cs_);
-                if (!record_batch_body_precomp(items, n_items, cs_, err)) return false;
+                if (!record_batch_body_precomp(planned, n_items, cs_, err)) return false;
             }
         } else if (!prof_ && n_items >= 2) {
             clear_precomputed_context();
@@ -3197,9 +3239,9 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
                 BatchBodyGraphKey key{};
                 key.n_items = n_items;
                 for (int idx = 0; idx < n_items; ++idx) {
-                    key.slots[idx] = items[idx].slot;
-                    key.taps[idx] = items[idx].taps;
-                    key.n_new[idx] = items[idx].n_new;
+                    key.slots[idx] = planned[idx].slot;
+                    key.taps[idx] = planned[idx].taps;
+                    key.n_new[idx] = planned[idx].n_new;
                 }
                 ++batch_graph_tick_;
                 for (BatchBodyGraphEntry& e : batch_body_graphs_) {
@@ -3209,7 +3251,7 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
                         break;
                     }
                 }
-            } else if (!capture_batch_body(items, n_items, g_exec, err)) {
+            } else if (!capture_batch_body(planned, n_items, g_exec, err)) {
                 return false;
             }
             if (g_exec != nullptr && cudaGraphLaunch(g_exec, cs_) != cudaSuccess) {
@@ -3218,15 +3260,15 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
             } else if (g_exec == nullptr) {
                 kernels::copy_i32_from_mapped(d_meta_ + kMetaCtx, m_meta_ + kMetaCtx,
                                               kMetaSlotInfo - kMetaCtx, cs_);
-                if (!record_batch_body(items, n_items, cs_, err)) return false;
+                if (!record_batch_body(planned, n_items, cs_, err)) return false;
             }
         } else {
             clear_precomputed_context();
             kernels::copy_i32_from_mapped(d_meta_ + kMetaCtx, m_meta_ + kMetaCtx, kMetaSlotInfo - kMetaCtx, cs_);
-            if (!record_batch_body(items, n_items, cs_, err)) return false;
+            if (!record_batch_body(planned, n_items, cs_, err)) return false;
         }
         for (int idx = 0; idx < n_items; ++idx) {
-            const BatchSlotItem& it = items[idx];
+            const BatchSlotItem& it = planned[idx];
             Dflash2Drafter& sl = *it.slot;
             if (can_use_precomp && sl.log_on_) {
                 const int c0 = precomp_offs[idx];
@@ -3251,7 +3293,7 @@ bool Dflash2Drafter::draft_batch_slots_launch(const BatchSlotItem* items, int n_
         clear_precomputed_context();
         row_off = 0;
         for (int idx = 0; idx < n_items; ++idx) {
-            const BatchSlotItem& it = items[idx];
+            const BatchSlotItem& it = planned[idx];
             Dflash2Drafter& sl = *it.slot;
             sl.log_stage(it.pos0, it.n_new);
             if (prof_) {

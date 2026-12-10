@@ -127,8 +127,8 @@ inline Dflash2TapPlan dflash2_plan_tap_rows(int n_rows, int k_rows) noexcept {
 /// Returns true when `Dflash2Drafter::prepare` should eagerly capture single-slot `exec_[1..8]` and
 /// `body_exec_[1..8]` CUDA graphs at startup. When `blob_shared && batch_body_on`, batch slots run
 /// through the main drafter's `batch_full_1_exec_` / `batch_full_exec_` graphs, so skipping the 16
-/// unused single-slot graphs per slot clone saves ~80 MiB of VRAM and 32 graph instantiations at startup
-/// (while keeping lazy capture in `draft_launch` / `draft_batch_slots_launch` if ever reached).
+/// unused single-slot graphs per slot clone saves ~80 MiB of VRAM and 32 graph instantiations at startup.
+/// `prepare` still prewarms the block-only wide graph and the 8-row slot-body fallback.
 inline bool dflash2_clone_eager_single_graphs(bool blob_shared, bool batch_body_on) noexcept {
     return !blob_shared || !batch_body_on;
 }
