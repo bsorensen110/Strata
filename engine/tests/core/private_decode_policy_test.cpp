@@ -89,6 +89,16 @@ int main() {
     CHECK(!select_claims(2, 3, 1, ranked, std::vector<uint8_t>(5, 0), claimed, selected, error));
     CHECK(!select_claims(2, 3, 0, ranked, primary, claimed, selected, error));
 
+    std::vector<uint8_t> next_claimed(6, 0), no_primary(6, 0);
+    CHECK(select_claims(2, 3, 1, ranked, no_primary, next_claimed, selected, error));
+    CHECK(selected.size() == 1 && selected[0] == std::make_pair(0, 0));
+    next_claimed[0] = 1;
+    CHECK(select_claims(2, 3, 1, ranked, no_primary, next_claimed, selected, error));
+    CHECK(selected.size() == 1 && selected[0] == std::make_pair(0, 1));
+    CHECK(!can_claim(-1, 0, true, true));
+    CHECK(can_claim(-1, -1, true, true));
+    CHECK(!can_claim(-1, -1, false, true));
+
     const std::vector<uint8_t> submitted{0, 1, 0, 1};
     LostMask lost;
     lost.capture(submitted);

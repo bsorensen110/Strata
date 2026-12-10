@@ -6129,6 +6129,8 @@ int main(int argc, char** argv) try {
         const char* channel = std::getenv("SEABRAID_STRATA_SHM");
         const char* hot_share = std::getenv("SEABRAID_STRATA_HOT_SHARE");
         const char* kv_grow = std::getenv("STRATA_KV_GROW");
+        const char* share_why = strata::program::hot_share_mirror_refusal(
+            hot_share && *hot_share, mirror_static, mirror_dispatch, std::getenv("SEABRAID_STRATA_HOT_SHARE_MIRROR"));
         auto env_on = [](const char* name) { const char* v = std::getenv(name); return v && std::atoi(v) != 0; };
         const char* why =
             !o.serve || !o.remote_expert_opt ? "requires --serve --remote-expert-opt"
@@ -6143,7 +6145,8 @@ int main(int argc, char** argv) try {
             : !o.no_prefill_borrow ? "requires --no-prefill-borrow"
             : o.vram_elastic || o.kv_grow || (kv_grow && *kv_grow && *kv_grow != '0') || env_on("STRATA_FS_SLOTS")
                 ? "not with --vram-elastic, elastic KV or STRATA_FS_SLOTS"
-            : (hot_share && *hot_share) || !o.expert_profile_save.empty() ? "requires an unmodified, frozen expert profile"
+            : !o.expert_profile_save.empty() ? "requires an unmodified, frozen expert profile"
+            : share_why ? share_why
             : env_on("STRATA_PREFILL_REMOTE_COMPUTE") ? "requires D4 off (STRATA_PREFILL_REMOTE_COMPUTE=0 in every comparison arm)"
 #if defined(STRATA_HAVE_SEABRAID_RETIER)
             : o.retier.mode != seabraid::RetierMode::kOff || o.retier.promote != seabraid::RetierPromote::kOff
@@ -6167,6 +6170,11 @@ int main(int argc, char** argv) try {
                          "--draft dflash2 --draft-fallback none --spec >=2, and no deterministic, pipelined or direct PCIe path\n");
             return 2;
         }
+#if defined(STRATA_WITH_LOOP)
+        if (!o.loop_adapter.empty())
+            std::fprintf(stderr, "strata generate: hot mirror dispatch is bypassed for looped batch windows; "
+                                 "static mirror residency remains enabled\n");
+#endif
 #else
         std::fprintf(stderr, "strata generate: hot mirror dispatch needs a native Linux HIP build with DFlash2\n");
         return 2;
@@ -11976,26 +11984,40 @@ int main(int argc, char** argv) try {
                                      "results return through pinned host rows\n", remote_dev[r],
                              (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
         }
-        if (hot_primary >= 0) {   // SEABRAID_STRATA_HOT_SHARE: what really landed, and the two caches checked disjoint
+        if (hot_primary >= 0) {   // Report the actual split; only explicitly placed mirrors may overlap.
             const strata::core::RemoteExperts& hre = remote_experts[0];
             int64_t both = 0, p_all = 0, p_top = 0, h_top = 0;
+            int64_t physical = 0, exclusive = 0, exclusive_overlap = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e) {
                     const bool in_p = xcache.slot_of(l, (int32_t) e) >= 0;
+                    const bool in_h = (mirror_static || in_p) && hre.holds(l, (int32_t) e);
+                    const bool in_physical = mirror_static && hre.physically_holds(l, (int32_t) e);
                     p_all += in_p ? 1 : 0;
-                    both += (in_p && hre.holds(l, (int32_t) e)) ? 1 : 0;
+                    both += (in_p && (mirror_static ? in_physical : in_h)) ? 1 : 0;
+                    physical += in_physical ? 1 : 0;
+                    exclusive += in_h ? 1 : 0;
+                    exclusive_overlap += (in_p && in_h) ? 1 : 0;
                 }
             const size_t top = std::min<size_t>(profile.size(), 2000);   // the hottest ranks: who holds them
             for (size_t i = 0; i < top; ++i) {
                 p_top += xcache.slot_of(profile[i].first, profile[i].second) >= 0 ? 1 : 0;
                 h_top += hre.holds(profile[i].first, profile[i].second) ? 1 : 0;
             }
-            std::fprintf(stderr, "seabraid: hot-share: primary holds %lld (planned %lld), helper %lld (planned %lld); "
-                                 "of the %zu hottest ranks the primary holds %lld, the helper %lld; %lld held by both\n",
-                         (long long) p_all, (long long) hot_primary, (long long) hre.resident(),
-                         (long long) hot_helper, top, (long long) p_top, (long long) h_top, (long long) both);
-            if (both != 0) {
-                std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SHARE: %lld experts are in both caches\n", (long long) both);
+            if (mirror_static)
+                std::fprintf(stderr, "seabraid: hot-share: primary holds %lld (planned %lld), helper physical %lld, "
+                                     "exclusive %lld (planned before mirrors %lld), mirrors %lld; "
+                                     "of the %zu hottest ranks primary holds %lld, helper exclusive %lld\n",
+                             (long long) p_all, (long long) hot_primary, (long long) physical,
+                             (long long) exclusive, (long long) hot_helper, (long long) both,
+                             top, (long long) p_top, (long long) h_top);
+            else
+                std::fprintf(stderr, "seabraid: hot-share: primary holds %lld (planned %lld), helper %lld (planned %lld); "
+                                     "of the %zu hottest ranks the primary holds %lld, the helper %lld; %lld held by both\n",
+                             (long long) p_all, (long long) hot_primary, (long long) hre.resident(),
+                             (long long) hot_helper, top, (long long) p_top, (long long) h_top, (long long) both);
+            if (exclusive_overlap != 0 || (mirror_static && (physical != hre.resident() || physical - exclusive != both))) {
+                std::fprintf(stderr, "strata generate: SEABRAID_STRATA_HOT_SHARE: helper residency does not match the primary/mirror split\n");
                 return 1;
             }
         }

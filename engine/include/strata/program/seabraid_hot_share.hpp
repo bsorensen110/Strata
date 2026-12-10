@@ -36,6 +36,14 @@ struct HotShareSplit {
     bool helper_full = false;
 };
 
+inline const char* hot_share_mirror_refusal(bool share, bool mirror, bool dispatch, const char* opt_in) {
+    if (!share || !mirror) return nullptr;
+    if (dispatch) return "HOT_SHARE with hot mirror dispatch is not supported";
+    if (opt_in == nullptr || std::string(opt_in) != "1")
+        return "HOT_SHARE with static hot mirror requires SEABRAID_STRATA_HOT_SHARE_MIRROR=1";
+    return nullptr;
+}
+
 // SEABRAID_STRATA_HOT_SHARE's value.  Returns false (with `why`) for anything that is not a number in [0,1] or "auto".
 // `is_auto` set: the caller passes f = helper capacity / (primary + helper capacity).
 inline bool hot_share_parse(const char* v, double& f, bool& is_auto, std::string& why) {

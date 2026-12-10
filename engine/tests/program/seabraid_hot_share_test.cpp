@@ -15,6 +15,7 @@
 
 using strata::program::hot_share_parse;
 using strata::program::hot_share_split;
+using strata::program::hot_share_mirror_refusal;
 using Pair = std::pair<int32_t, int32_t>;
 
 namespace {
@@ -78,6 +79,15 @@ void test_parse() {
     check(!hot_share_parse("-0.1", f, a, why), "negative refused");
     check(!hot_share_parse("0.4x", f, a, why), "trailing junk refused");
     check(!hot_share_parse("nan", f, a, why), "nan refused");
+}
+
+void test_mirror_policy() {
+    check(hot_share_mirror_refusal(false, true, true, nullptr) == nullptr, "mirror alone unchanged");
+    check(hot_share_mirror_refusal(true, false, false, nullptr) == nullptr, "share alone unchanged");
+    check(hot_share_mirror_refusal(true, true, false, nullptr) != nullptr, "coupling defaults off");
+    check(hot_share_mirror_refusal(true, true, false, "0") != nullptr, "coupling kill switch");
+    check(hot_share_mirror_refusal(true, true, false, "1") == nullptr, "static coupling opt-in");
+    check(hot_share_mirror_refusal(true, true, true, "1") != nullptr, "dispatch coupling refused");
 }
 
 void test_uniform(double f) {
@@ -177,6 +187,7 @@ void test_invalid_and_duplicates() {
 
 int main() {
     test_parse();
+    test_mirror_policy();
     for (double f : {0.0, 0.25, 0.45, 0.5}) test_uniform(f);
     test_f0_is_today();
     test_helper_full_first();
