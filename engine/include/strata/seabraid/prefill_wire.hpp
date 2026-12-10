@@ -22,6 +22,22 @@
 
 namespace seabraid {
 
+inline uint64_t pf_service_ns_load(const Header* h) noexcept {
+    return __atomic_load_n(&h->pf_svc_ns, __ATOMIC_RELAXED);
+}
+
+inline uint64_t pf_service_n_load(const Header* h) noexcept {
+    return __atomic_load_n(&h->pf_svc_n, __ATOMIC_RELAXED);
+}
+
+// The serial helper prefill worker records these before publishing pf_resp_seq.
+inline void pf_service_record(Header* h, uint64_t elapsed_ns) noexcept {
+    __atomic_store_n(&h->pf_svc_ns, __atomic_load_n(&h->pf_svc_ns, __ATOMIC_RELAXED) + elapsed_ns,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&h->pf_svc_n, __atomic_load_n(&h->pf_svc_n, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELAXED);
+}
+
 /// Card 1: writes tokens [t0, t0 + n) of one layer into the prefill region.  `rows` (T x hidden, `row_bytes` per element: kPfRowsF16
 /// or kPfRowsF32 - the type this card's own expert path quantizes for the layer), `w` and `ids'
 /// (T x k, token-major, as Strata's router leaves them) are the WHOLE chunk's; `remote_e[e]` != 0 marks the experts card 1
@@ -168,8 +184,9 @@ inline bool serve_prefill(const Channel& ch, Backend& be, int64_t n_expert, int6
     h->pf_picks = ok ? (int32_t) picks : -1;
     h->pf_ok = ok ? 1 : 0;
     if (!ok) std::snprintf(h->pf_err, sizeof(h->pf_err), "%s", err.c_str());
-    h->pf_svc_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start).count();
-    h->pf_svc_n += 1;
+    pf_service_record(
+        h, (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start)
+               .count());
     return ok;
 }
 
