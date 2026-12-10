@@ -124,8 +124,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
-  if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
+  if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite and opt-in flash_next): its kernels and cuBLAS/hipBLAS
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+    target_include_directories(strata_kernels PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,

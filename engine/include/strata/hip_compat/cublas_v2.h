@@ -21,6 +21,7 @@
 #define cublasHandle_t rocblas_handle
 #define cublasSetStream rocblas_set_stream
 #define cublasSetWorkspace rocblas_set_workspace
+#define cublasSgemm rocblas_sgemm
 #define cublasStatus_t rocblas_status
 
 inline rocblas_status cublasSetMathMode(rocblas_handle h, int mode) {
