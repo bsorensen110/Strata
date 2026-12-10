@@ -12,6 +12,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -766,6 +767,21 @@ bool Dflash2Drafter::alloc(std::string& err) {
     cudaMemset(xqc_, 0, B * context_width + 4096);
     cudaMemset(xdc_, 0, (B * context_width / 32 + 64) * 4);
     for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, ring_bytes); cudaMemset(vring_[l], 0, ring_bytes); }
+    // Pre-warm iq_kernels and native_mmvq before expert_cache auto sizes VRAM so ROCr/HSA loads
+    // their fatbins while VRAM is plentiful and accounts for them in device_free_bytes().
+    if (!blob_shared_) {
+        cudaMemset(d_meta_, 0, sizeof(int32_t));
+        cudaMemset(h_, 0, (size_t) N_ * sizeof(float));
+        try {
+            if (kernels::embed_type_supported(30) && N_ % 256 == 0)
+                kernels::iq_embed_rows(30, xqc_, (size_t) N_ * 2, d_meta_, 1, N_, h_, cs_);
+            kernels::native_quantize_q8_1(h_, xq_, N_, 1, cs_);
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: kernel warm-up"; return false; }
+    }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
