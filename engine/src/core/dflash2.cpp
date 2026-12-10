@@ -1497,7 +1497,18 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!wait_precomp_on_cs(cs_)) { err = "dflash2: precomp sync"; return false; }
     clear_precomputed_context();
     const Clock::time_point t0 = Clock::now();
-    for (int i = 0; i < 8; ++i) { h_meta_[i] = i; h_meta_[8 + i] = i; }
+    for (int i = 0; i < 8; ++i) { h_meta_[i] = i; h_meta_[8 + i] = i; h_meta_[24 + i] = 0; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    // Force lazy HIP/CUDA module load of iq_kernels outside stream capture (ROCm capture-mode
+    // kernel lookup masks lazy FatBinary/BuildProgram errors as hipErrorInvalidDeviceFunction).
+    try {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        embed_(d_meta_ + 24, 1, h_, cs_);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: embed warm-up"; return false; }
     for (int n = 0; n <= kRows; ++n) {
         if (!capture(n, taps, err)) return false;
         if (n >= 1 && blob_shared_ && !capture_body(n, taps, err)) return false;
