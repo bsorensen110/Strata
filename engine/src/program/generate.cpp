@@ -9675,7 +9675,8 @@ int main(int argc, char** argv) try {
         }
     }
 #ifdef STRATA_WITH_LOOP
-    if (loop_batch && o.batch > 0 && o.prompt_cache > 0 && !o.mtp.empty() && slot_mtp.empty())
+    if (loop_batch && o.batch > 0 && o.prompt_cache > 0 && o.conversation_cache_slots > 0 &&
+        (o.conversation_cache_mib != 0 || o.conversation_cache_disk_mib > 0) && !o.mtp.empty() && slot_mtp.empty())
         throw LoopBatchStartupError(batch_df2
             ? "loop batch prompt caching needs --draft-fallback none with DFlash2 (no per-slot MTP K/V)"
             : "loop batch prompt caching with MTP needs --batch-mtp (no per-slot MTP K/V)");
@@ -15854,6 +15855,9 @@ int main(int argc, char** argv) try {
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                 if (!vk.init_slots(ptrs, err)) {
+#ifdef STRATA_WITH_LOOP
+                    if (loop_batch) throw LoopBatchStartupError(err + "; " + loop_fit_hint);
+#endif
                     std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }

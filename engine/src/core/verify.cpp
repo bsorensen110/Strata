@@ -7152,8 +7152,13 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, const std::vecto
     uint64_t sh_mask = 0;
 #ifdef STRATA_WITH_LOOP
     struct LoopCaptureScope {
-        explicit LoopCaptureScope(bool active) { strata::kernels::loop_adapter_batch_capture(active); }
-        ~LoopCaptureScope() { strata::kernels::loop_adapter_batch_capture(false); }
+        bool active;
+        explicit LoopCaptureScope(bool loop) : active(loop) {
+            if (active) strata::kernels::loop_adapter_batch_capture(true);
+        }
+        ~LoopCaptureScope() {
+            if (active) strata::kernels::loop_adapter_batch_capture(false);
+        }
     } loop_capture_scope(batch_loop_);
 #endif
     const bool ok = record_window(S, cs_, rerr, &sh_mask);

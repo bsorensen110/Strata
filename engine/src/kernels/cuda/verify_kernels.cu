@@ -2051,6 +2051,7 @@ bool gdn_prepare_loop_replay(std::string& err) {
     constexpr int replay_wide = kVerifyMaxT > 16 ? 16 : kVerifyMaxT;
     return resolve(gdn_conv_commit_kernel) && resolve(gdn_step_commit_kernel<false>) &&
            resolve(gdn_step_commit_kernel<true>) && resolve(gdn_step_norm_multi_kernel<false, false>) &&
+           resolve(gdn_step_split_kernel<true>) && resolve(gdn_out_norm_kernel<false>) &&
            resolve(gdn_step_split_groups_kernel<false, true>) &&
            resolve(gdn_state_replay_kernel<kVerifyNarrowT>) && resolve(gdn_state_replay_kernel<replay_wide>);
 }
