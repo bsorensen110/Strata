@@ -27,7 +27,7 @@
 namespace strata::core { class PeerExperts; class RemoteExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
 #ifdef STRATA_WITH_LOOP
-namespace strata::kernels { struct LoopVisit; }
+namespace strata::kernels { struct LoopVisit; enum class LoopAdapterRole : int; }
 #endif
 
 namespace strata::prefill {
@@ -305,6 +305,8 @@ public:
     }
 
 #ifdef STRATA_WITH_LOOP
+    void set_loop_role(strata::kernels::LoopAdapterRole role);
+
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
     /// prompt path (0 = the first) and `stage_begin[s]` its first layer.  A prompt's chunks then run the itinerary of
     /// kernels::build_loop_itinerary: each stage reads its visits of a chunk in order, on a thread of its own, once the

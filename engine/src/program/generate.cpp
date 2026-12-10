@@ -14340,6 +14340,11 @@ int main(int argc, char** argv) try {
             }
         }
         strata::prefill::Prefill sp;
+#ifdef STRATA_WITH_LOOP
+        if (loop_batch && concurrent_read_enabled && !strata::kernels::loop_adapter_concurrent_contexts_ready())
+            throw LoopBatchStartupError("loop-batch concurrent read requires prepared, isolated loop-adapter contexts");
+        sp.set_loop_role(strata::kernels::prefill_loop_role(loop_batch, concurrent_read_enabled));
+#endif
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
             bool on = false;

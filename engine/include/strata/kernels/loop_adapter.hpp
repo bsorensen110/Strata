@@ -37,6 +37,10 @@ enum class LoopTarget : int {
 
 enum class LoopAdapterRole : int { Verifier = 0, Prefill = 1 };
 
+inline constexpr LoopAdapterRole prefill_loop_role(bool loop_batch, bool concurrent_read_enabled) noexcept {
+    return loop_batch && concurrent_read_enabled ? LoopAdapterRole::Prefill : LoopAdapterRole::Verifier;
+}
+
 inline constexpr int loop_adapter_role_index(LoopAdapterRole role) noexcept {
     return static_cast<int>(role);
 }

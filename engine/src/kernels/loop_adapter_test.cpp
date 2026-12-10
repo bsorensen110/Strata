@@ -150,6 +150,7 @@ void test_loop_cache_keys() {
 
 void test_loop_batch_mode_and_budget() {
     using strata::kernels::LoopAdapterRole;
+    using strata::kernels::prefill_loop_role;
     using strata::kernels::loop_adapter_role_index;
     using strata::kernels::loop_adapter_roles_are_distinct;
     using strata::kernels::loop_adapter_role_scratch_bytes;
@@ -157,6 +158,10 @@ void test_loop_batch_mode_and_budget() {
     int verifier_context = 0, prefill_context = 0;
     CHECK(loop_adapter_role_index(LoopAdapterRole::Verifier) == 0);
     CHECK(loop_adapter_role_index(LoopAdapterRole::Prefill) == 1);
+    CHECK(prefill_loop_role(false, false) == LoopAdapterRole::Verifier);
+    CHECK(prefill_loop_role(false, true) == LoopAdapterRole::Verifier);
+    CHECK(prefill_loop_role(true, false) == LoopAdapterRole::Verifier);
+    CHECK(prefill_loop_role(true, true) == LoopAdapterRole::Prefill);
     CHECK(loop_adapter_roles_are_distinct(LoopAdapterRole::Verifier, LoopAdapterRole::Prefill));
     CHECK(loop_adapter_contexts_are_separate(&verifier_context, &prefill_context));
     CHECK(!loop_adapter_contexts_are_separate(&verifier_context, &verifier_context));
