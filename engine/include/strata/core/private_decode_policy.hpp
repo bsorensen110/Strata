@@ -39,7 +39,7 @@ inline const char* refusal(const Startup& s) noexcept {
     if (!s.explicit_slots) return "SEABRAID_QWEN_HELPER needs one positive explicit --expert-cache-device1 slot count";
     if (s.extra_helpers) return "SEABRAID_QWEN_HELPER does not support additional helper slots";
     if (s.named_helper) return "SEABRAID_QWEN_HELPER cannot be combined with SEABRAID_STRATA_SHM";
-    if (s.hot_share) return "SEABRAID_QWEN_HELPER cannot be combined with SEABRAID_STRATA_HOT_SHARE";
+    if (s.hot_share) return "SEABRAID_QWEN_HELPER cannot use SEABRAID_STRATA_HOT_SHARE: private helper capacity is not preflighted";
     if (s.retier && !s.placement) return "private Qwen decode supports --retier only with --retier-promote seabraid";
     if (s.placement && s.named_helper) return "private Qwen placement cannot be combined with SEABRAID_STRATA_SHM";
     if (s.file_moves) return "--retier-file-moves requires a named Seabraid helper";
