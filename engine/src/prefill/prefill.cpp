@@ -5872,8 +5872,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
 #endif
+                {
                     strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
                                                   (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_on)
+                        strata::kernels::loop_dflash_bridge(tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                            (int64_t) tap_local_.size() * N, (int) tap_rows, (int) l - 1, m.cs);
+#endif
+                }
 #endif
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -9048,8 +9055,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                 if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
 #endif
+                {
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_on)
+                        strata::kernels::loop_dflash_bridge(tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                            (int64_t) tap_local_.size() * N, (int) tap_rows, (int) l, m.cs);
+#endif
+                }
 #endif
             }
             if (layer_yield_fn_ && layer_yield_every_ > 0 && (l - LB + 1) % layer_yield_every_ == 0 && l + 1 < LE) {

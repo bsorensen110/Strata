@@ -392,6 +392,32 @@ inline bool reorder_gdn_lora_for_gguf(LoopTarget target, const GdnVheadGeometry&
     }
 }
 
+inline std::vector<std::string> dflash_bridge_names() {
+    std::vector<std::string> names;
+    for (int layer : {25, 35, 45}) {
+        const std::string prefix = "dflash_bridges.layer_" + std::to_string(layer) + ".";
+        for (const char* suffix : {"norm.weight", "proj_a", "proj_b"}) names.push_back(prefix + suffix);
+    }
+    return names;
+}
+
+inline bool dflash_bridges_enabled(const char* value) {
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+inline std::vector<std::string> missing_dflash_bridges(const std::set<std::string>& names) {
+    std::vector<std::string> missing;
+    for (const auto& name : dflash_bridge_names())
+        if (names.count(name) == 0) missing.push_back(name);
+    return missing;
+}
+
+inline std::string disabled_dflash_bridges_message(const std::vector<std::string>& missing) {
+    std::string message = "loop_adapter: WARN DFlash bridges disabled: incomplete inventory or incompatible shapes";
+    for (const auto& name : missing) message += " " + name;
+    return message;
+}
+
 inline void partition_unread_loop_tensors(const std::vector<std::string>& all_names,
                                         const std::set<std::string>& consumed, std::vector<std::string>& bridges,
                                         std::vector<std::string>& other) {
@@ -411,7 +437,7 @@ inline void partition_unread_loop_tensors(const std::vector<std::string>& all_na
 
 inline void log_unread_loop_tensors(const std::vector<std::string>& bridges, const std::vector<std::string>& other) {
     if (!bridges.empty()) {
-        std::fprintf(stderr, "loop_adapter: WARN skipping %zu unread dflash_bridges.* tensor(s) (no consumer):",
+        std::fprintf(stderr, "loop_adapter: WARN skipping %zu unread dflash_bridges.* tensor(s):",
                      bridges.size());
         for (const std::string& k : bridges) std::fprintf(stderr, " %s", k.c_str());
         std::fprintf(stderr, "\n");

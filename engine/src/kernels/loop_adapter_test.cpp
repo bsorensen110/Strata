@@ -518,28 +518,67 @@ void test_vhead_reorder() {
     }
 }
 
-void test_dflash_bridges_unread() {
+void test_dflash_bridges_inventory() {
     using namespace strata::kernels::detail;
-    const std::vector<std::string> all_names = {
-        "workspace_entry.entry_a",
-        "dflash_bridges.layer_25.norm",
-        "dflash_bridges.layer_25.proj_a",
-        "dflash_bridges.layer_25.proj_b",
-        "dflash_bridges.layer_35.norm",
-        "dflash_bridges.layer_35.proj_a",
-        "dflash_bridges.layer_35.proj_b",
-        "dflash_bridges.layer_45.norm",
-        "dflash_bridges.layer_45.proj_a",
-        "dflash_bridges.layer_45.proj_b",
-        "unexpected.extra_tensor",
-    };
-    const std::set<std::string> consumed = {"workspace_entry.entry_a"};
+    const auto names = dflash_bridge_names();
+    CHECK(names.size() == 9);
+    std::set<std::string> present(names.begin(), names.end());
+    CHECK(missing_dflash_bridges(present).empty());
+    std::vector<std::string> all_names = names;
+    all_names.push_back("unexpected.extra_tensor");
+    const std::set<std::string> consumed = present;
     std::vector<std::string> bridges, other;
     partition_unread_loop_tensors(all_names, consumed, bridges, other);
-    CHECK(bridges.size() == 9);
+    CHECK(bridges.empty());
     CHECK(other.size() == 1);
     CHECK(other[0] == "unexpected.extra_tensor");
+    present.erase("dflash_bridges.layer_35.proj_b");
+    const auto missing = missing_dflash_bridges(present);
+    CHECK(missing.size() == 1);
+    CHECK(missing[0] == "dflash_bridges.layer_35.proj_b");
+    const auto message = disabled_dflash_bridges_message(missing);
+    CHECK(message.find("WARN DFlash bridges disabled") != std::string::npos);
+    CHECK(message.find("dflash_bridges.layer_35.proj_b") != std::string::npos);
+    partition_unread_loop_tensors(all_names, {}, bridges, other);
+    CHECK(bridges.size() == 9);
     log_unread_loop_tensors(bridges, other);
+    CHECK(dflash_bridges_enabled(nullptr));
+    CHECK(!dflash_bridges_enabled("0"));
+    CHECK(dflash_bridges_enabled("1"));
+}
+
+std::vector<float> dflash_bridge_reference(const std::vector<float>& x, const std::vector<float>& norm,
+                                           const std::vector<float>& a, const std::vector<float>& b) {
+    constexpr int N = 2560, R = 64;
+    float sum = 0.0f;
+    for (float v : x) sum += v * v;
+    const float inv = 1.0f / std::sqrt(sum / N + 1e-6f);
+    std::vector<float> rank(R, 0.0f), out(x);
+    for (int r = 0; r < R; ++r)
+        for (int i = 0; i < N; ++i)
+            rank[r] += a[(size_t) r * N + i] * x[i] * inv * norm[i];
+    for (int i = 0; i < N; ++i)
+        for (int r = 0; r < R; ++r)
+            out[i] += b[(size_t) i * R + r] * rank[r];
+    return out;
+}
+
+void test_dflash_bridge_reference() {
+    constexpr int N = 2560, R = 64;
+    std::vector<float> x(N, 0.0f), norm(N, 1.0f), a(R * N, 0.0f), b(N * R, 0.0f);
+    x[0] = 3.0f; x[1] = 4.0f;
+    norm[0] = 2.0f; norm[1] = 0.5f;
+    a[0] = 1.0f; a[1] = 1.0f; a[N] = -1.0f; a[63 * N + 1] = 2.0f;
+    b[0] = 2.0f; b[63] = 3.0f; b[R + 1] = 5.0f; b[2 * R] = 1.0f;
+    const float inv = 1.0f / std::sqrt(25.0f / N + 1e-6f);
+    const auto out = dflash_bridge_reference(x, norm, a, b);
+    CHECK(std::fabs(out[0] - (3.0f + 28.0f * inv)) < 1e-3f);
+    CHECK(std::fabs(out[1] - (4.0f - 30.0f * inv)) < 1e-3f);
+    CHECK(std::fabs(out[2] - 8.0f * inv) < 1e-3f);
+    CHECK(out[3] == 0.0f);
+    std::fill(x.begin(), x.end(), 0.0f);
+    const auto zero = dflash_bridge_reference(x, norm, a, b);
+    for (float v : zero) CHECK(v == 0.0f);
 }
 
 }  // namespace
@@ -553,7 +592,8 @@ int main() {
     test_cache_and_spill_isolation(true);
     test_sidecar_parser();
     test_vhead_reorder();
-    test_dflash_bridges_unread();
+    test_dflash_bridges_inventory();
+    test_dflash_bridge_reference();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -2672,6 +2672,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
+#ifdef STRATA_WITH_LOOP
+            if (loop_on && tap_drafter_ && loop_tap_pass(stp, loop_adapter(), bypass_loaded_))
+                loop_dflash_bridge(tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, n, (int) l - 1, cs);
+#endif
         }
 #endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
@@ -4800,6 +4804,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #if defined(STRATA_HAVE_DFLASH2)
             strata::kernels::df2_tap_rows(Rt(tb), tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, N,
                                           (int) HC, n, cs);
+            if (loop_on && tap_drafter_)
+                loop_dflash_bridge(tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, n, (int) l, cs);
 #else
             for (int t = tb; t < te; ++t)
                 hc_mean_streams(Rt(t), tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, N, (int) HC, cs);
@@ -4833,6 +4839,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #if defined(STRATA_HAVE_DFLASH2)
             strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                         nt * N, n, N, (int) HC, cs);
+#ifdef STRATA_WITH_LOOP
+            if (loop_on && tap_drafter_)
+                loop_dflash_bridge(tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, n, (int) l, cs);
+#endif
 #else   // builds without the DFlash2 kernels (Metal, SYCL): the research dump's per-row path
             for (int t = tb; t < te; ++t) {
                 cudaMemcpyAsync(tap_scratch_, Rt(t), (size_t) HC * N * 4, cudaMemcpyDeviceToDevice, cs);
