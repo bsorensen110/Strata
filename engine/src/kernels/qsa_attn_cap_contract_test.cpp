@@ -70,8 +70,34 @@ std::string compact(std::string_view text) {
 }
 
 bool check_launches(std::string_view body, const char* path_name, bool step_path) {
-    // Parse each launch directly from CUDA/HIP's <<<...>>>(...) syntax.
-    std::vector<std::vector<std::string>> parsed;
+    // Parse each launch from either CUDA/HIP `<<<...>>>(args...)` or PDL wrapper `launch_pdl(fn, grid, block, smem, stream, args...)`
+    // introduced in upstream commit 4bf532775 ("perf(cuda): vectorize gated MoE combine and expand PDL coverage").
+    auto split_args = [](std::string_view args) {
+        std::vector<std::string> one;
+        int parens = 0, brackets = 0, braces = 0, angles = 0;
+        size_t item = 0;
+        for (size_t i = 0; i <= args.size(); ++i) {
+            const char c = i < args.size() ? args[i] : ',';
+            const char prev = i > 0 ? args[i - 1] : '\0';
+            const char next = i + 1 < args.size() ? args[i + 1] : '\0';
+            if (c == '(') ++parens;
+            else if (c == ')') --parens;
+            else if (c == '[') ++brackets;
+            else if (c == ']') --brackets;
+            else if (c == '{') ++braces;
+            else if (c == '}') --braces;
+            else if (parens == 0 && brackets == 0 && braces == 0) {
+                if (c == '<' && prev != '<' && next != '<' && next != '=') ++angles;
+                else if (c == '>' && angles > 0 && prev != '>' && prev != '-' && next != '>' && next != '=') --angles;
+            }
+            if (c == ',' && parens == 0 && brackets == 0 && braces == 0 && angles == 0) {
+                one.push_back(compact(args.substr(item, i - item)));
+                item = i + 1;
+            }
+        }
+        return one;
+    };
+    std::vector<std::pair<size_t, std::vector<std::string>>> launches;
     size_t search = 0;
     while ((search = body.find("<<<", search)) != std::string_view::npos) {
         const size_t config_end = body.find(">>>", search + 3);
@@ -80,26 +106,27 @@ bool check_launches(std::string_view body, const char* path_name, bool step_path
         while (open < body.size() && std::isspace((unsigned char) body[open])) ++open;
         if (open == body.size() || body[open] != '(') return fail(std::string(path_name) + ": launch has no argument list");
         const size_t close = matching_delimiter(body, open, '(', ')');
-        const std::string_view args(body.data() + open + 1, close - open - 1);
-        std::vector<std::string> one;
-        int parens = 0, brackets = 0, braces = 0;
-        size_t item = 0;
-        for (size_t i = 0; i <= args.size(); ++i) {
-            const char c = i < args.size() ? args[i] : ',';
-            if (c == '(') ++parens;
-            else if (c == ')') --parens;
-            else if (c == '[') ++brackets;
-            else if (c == ']') --brackets;
-            else if (c == '{') ++braces;
-            else if (c == '}') --braces;
-            if (c == ',' && parens == 0 && brackets == 0 && braces == 0) {
-                one.push_back(compact(args.substr(item, i - item)));
-                item = i + 1;
-            }
-        }
-        parsed.push_back(std::move(one));
+        launches.emplace_back(search, split_args(body.substr(open + 1, close - open - 1)));
         search = close + 1;
     }
+    search = 0;
+    while ((search = body.find("launch_pdl(", search)) != std::string_view::npos) {
+        if (search > 0 && (std::isalnum((unsigned char) body[search - 1]) || body[search - 1] == '_')) {
+            search += 11;
+            continue;
+        }
+        const size_t open = search + 10;
+        const size_t close = matching_delimiter(body, open, '(', ')');
+        auto all = split_args(body.substr(open + 1, close - open - 1));
+        if (all.size() <= 5) return fail(std::string(path_name) + ": launch_pdl has fewer than 5 header arguments");
+        std::vector<std::string> kernel_args(std::make_move_iterator(all.begin() + 5), std::make_move_iterator(all.end()));
+        launches.emplace_back(search, std::move(kernel_args));
+        search = close + 1;
+    }
+    std::sort(launches.begin(), launches.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::vector<std::string>> parsed;
+    parsed.reserve(launches.size());
+    for (auto& item : launches) parsed.push_back(std::move(item.second));
     if (step_path && parsed.size() != 6)
         return fail(std::string(path_name) + ": expected six single-step dispatch variants, found " + std::to_string(parsed.size()));
     if (!step_path && parsed.empty()) return fail(std::string(path_name) + ": no batch dispatch launches found");
