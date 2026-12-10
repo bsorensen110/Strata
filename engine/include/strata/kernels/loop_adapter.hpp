@@ -227,6 +227,17 @@ inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinki
     return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
 }
 
+inline constexpr int kLoopBatchSlotLimit = 64;
+
+// In a loop+batch process the top byte is the physical slot (0 is the main session),
+// and bit 55 distinguishes T=1 from every looped geometry without depending on a hash match.
+inline uint64_t loop_slot_cache_key(uint64_t loop_key, int slot) {
+    if (loop_key == 0) return 0;   // no adapter: keep the stock cache namespace
+    constexpr uint64_t loop_mode = uint64_t{1} << 55;
+    const uint64_t mode = loop_key == 1 ? 1 : loop_mode | (loop_key & (loop_mode - 1));
+    return (static_cast<uint64_t>(slot + 1) << 56) | mode;
+}
+
 /// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when loop adapter is loaded.
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
