@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -252,6 +253,7 @@ inline std::vector<int> build_vhead_reorder_map(int num_k_heads, int num_v_heads
 
 inline void permute_rows_range(const std::vector<float>& src, std::vector<float>& dst, int rows, int cols,
                                int row_offset, const std::vector<int>& map) {
+    (void) rows;
     dst = src;
     const int span = static_cast<int>(map.size());
     for (int r = 0; r < span; ++r) {
@@ -387,6 +389,39 @@ inline bool reorder_gdn_lora_for_gguf(LoopTarget target, const GdnVheadGeometry&
         }
         default:
             return true;
+    }
+}
+
+inline void partition_unread_loop_tensors(const std::vector<std::string>& all_names,
+                                        const std::set<std::string>& consumed, std::vector<std::string>& bridges,
+                                        std::vector<std::string>& other) {
+    bridges.clear();
+    other.clear();
+    constexpr const char* kBridgePfx = "dflash_bridges.";
+    const size_t kBridgeLen = std::strlen(kBridgePfx);
+    for (const std::string& name : all_names) {
+        if (consumed.count(name) != 0) continue;
+        if (name.compare(0, kBridgeLen, kBridgePfx) == 0) {
+            bridges.push_back(name);
+        } else {
+            other.push_back(name);
+        }
+    }
+}
+
+inline void log_unread_loop_tensors(const std::vector<std::string>& bridges, const std::vector<std::string>& other) {
+    if (!bridges.empty()) {
+        std::fprintf(stderr, "loop_adapter: WARN skipping %zu unread dflash_bridges.* tensor(s) (no consumer):",
+                     bridges.size());
+        for (const std::string& k : bridges) std::fprintf(stderr, " %s", k.c_str());
+        std::fprintf(stderr, "\n");
+    }
+    if (!other.empty()) {
+        std::fprintf(stderr, "loop_adapter: WARN skipping %zu unknown unread tensor(s):", other.size());
+        const size_t show = std::min<size_t>(other.size(), 8);
+        for (size_t i = 0; i < show; ++i) std::fprintf(stderr, " %s", other[i].c_str());
+        if (other.size() > show) std::fprintf(stderr, " ... (+%zu more)", other.size() - show);
+        std::fprintf(stderr, "\n");
     }
 }
 

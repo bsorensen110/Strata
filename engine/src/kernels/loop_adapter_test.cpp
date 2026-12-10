@@ -466,6 +466,30 @@ void test_vhead_reorder() {
     }
 }
 
+void test_dflash_bridges_unread() {
+    using namespace strata::kernels::detail;
+    const std::vector<std::string> all_names = {
+        "workspace_entry.entry_a",
+        "dflash_bridges.layer_25.norm",
+        "dflash_bridges.layer_25.proj_a",
+        "dflash_bridges.layer_25.proj_b",
+        "dflash_bridges.layer_35.norm",
+        "dflash_bridges.layer_35.proj_a",
+        "dflash_bridges.layer_35.proj_b",
+        "dflash_bridges.layer_45.norm",
+        "dflash_bridges.layer_45.proj_a",
+        "dflash_bridges.layer_45.proj_b",
+        "unexpected.extra_tensor",
+    };
+    const std::set<std::string> consumed = {"workspace_entry.entry_a"};
+    std::vector<std::string> bridges, other;
+    partition_unread_loop_tensors(all_names, consumed, bridges, other);
+    CHECK(bridges.size() == 9);
+    CHECK(other.size() == 1);
+    CHECK(other[0] == "unexpected.extra_tensor");
+    log_unread_loop_tensors(bridges, other);
+}
+
 }  // namespace
 
 int main() {
@@ -474,6 +498,7 @@ int main() {
     test_cache_and_spill_isolation();
     test_sidecar_parser();
     test_vhead_reorder();
+    test_dflash_bridges_unread();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

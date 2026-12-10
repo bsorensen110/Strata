@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -620,10 +621,15 @@ const char* target_suffix(LoopTarget t) {
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
                         const std::string& pfx, LoopTarget target, const detail::GdnVheadGeometry& vhead_geom,
                         float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot, LoopLoraPair& dst,
-                        std::string& err, int* reordered_count = nullptr) {
+                        std::string& err, int* reordered_count = nullptr,
+                        std::set<std::string>* consumed = nullptr) {
     auto ita = tensors.find(pfx + ".lora_a");
     auto itb = tensors.find(pfx + ".lora_b");
     if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
+    if (consumed != nullptr) {
+        consumed->insert(ita->first);
+        consumed->insert(itb->first);
+    }
     const HostTensor& ta = ita->second;
     const HostTensor& tb = itb->second;
     if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.shape[0] != tb.shape[1]) {
@@ -652,6 +658,10 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
         auto itr = tensors.find(pfx + ".rem_delta");
         if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
             itp->second.shape[1] == rank) {
+            if (consumed != nullptr) {
+                consumed->insert(itp->first);
+                consumed->insert(itr->first);
+            }
             const int ns = (int) itp->second.shape[0];
             const int pi = clamp_slot(p_idx, ns, max_slot);
             const int ri = clamp_slot(rem_idx, ns, max_slot);
@@ -788,7 +798,7 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
 }
 
 bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, HostTensor>& tensors, LoopAdapter& cfg,
-                     bool per_pass_cond, std::string& err) {
+                     bool per_pass_cond, std::string& err, bool warn_unread = false) {
     st.reset();
     st.device = dev;
     if (cfg.dual_coda) {
@@ -797,10 +807,17 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         return finish_store(st, cfg, total_hooks, max_in_dim, err);
     }
 
+    std::set<std::string> consumed;
     auto req = [&](const std::string& name) -> const HostTensor* {
         auto it = tensors.find(name);
         if (it == tensors.end()) { err = "loop_adapter: missing tensor '" + name + "'"; return nullptr; }
+        consumed.insert(name);
         return &it->second;
+    };
+    auto find_opt = [&](const std::string& name) {
+        auto it = tensors.find(name);
+        if (it != tensors.end()) consumed.insert(name);
+        return it;
     };
 
     const int num_passes = cfg.num_passes;
@@ -840,10 +857,10 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
         st.we.gs_eff.resize((size_t) extra_p, nullptr);
         st.we.gm_eff.resize((size_t) extra_p, nullptr);
-        auto it_gsp = tensors.find("workspace_entry.g_state_pass");
-        auto it_gsr = tensors.find("workspace_entry.g_state_rem");
-        auto it_gmp = tensors.find("workspace_entry.g_mix_pass");
-        auto it_gmr = tensors.find("workspace_entry.g_mix_rem");
+        auto it_gsp = find_opt("workspace_entry.g_state_pass");
+        auto it_gsr = find_opt("workspace_entry.g_state_rem");
+        auto it_gmp = find_opt("workspace_entry.g_mix_pass");
+        auto it_gmr = find_opt("workspace_entry.g_mix_rem");
         for (int p = 1; p < num_passes; ++p) {
             const int p_idx = p - 1;
             const int rem_idx = num_passes - 1 - p;
@@ -895,10 +912,10 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         if (!mx.norm_w || !mx.mix_a || !mx.mix_b) { st.reset(); return false; }
         mx.g_eff.resize((size_t) extra_p, nullptr);
         mx.dk_eff.resize((size_t) extra_p, nullptr);
-        auto it_gp = tensors.find(pfx + "gamma_pass");
-        auto it_gr = tensors.find(pfx + "gamma_rem");
-        auto it_dp = tensors.find(pfx + "dkappa_pass");
-        auto it_dr = tensors.find(pfx + "dkappa_rem");
+        auto it_gp = find_opt(pfx + "gamma_pass");
+        auto it_gr = find_opt(pfx + "gamma_rem");
+        auto it_dp = find_opt(pfx + "dkappa_pass");
+        auto it_dr = find_opt(pfx + "dkappa_rem");
         for (int p = 1; p < num_passes; ++p) {
             const int p_idx = p - 1;
             const int rem_idx = num_passes - 1 - p;
@@ -951,7 +968,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
                 if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), (LoopTarget) t, vhead_geom,
                                         cfg.lora_alpha, p_idx, rem_idx, per_pass_cond, max_slot, dst, err,
-                                        &reordered_tensors)) {
+                                        &reordered_tensors, &consumed)) {
                     st.reset();
                     return false;
                 }
@@ -972,7 +989,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
             if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), (LoopTarget) t, vhead_geom,
-                                    cfg.lora_alpha, -1, -1, false, max_slot, dst, err, &reordered_tensors)) {
+                                    cfg.lora_alpha, -1, -1, false, max_slot, dst, err, &reordered_tensors,
+                                    &consumed)) {
                 st.reset();
                 return false;
             }
@@ -990,6 +1008,15 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::fprintf(stderr, "loop_adapter: vhead selfcheck reordered %d LoRA sites (passes=%d)\n",
                          reordered_tensors, num_passes);
         }
+    }
+
+    if (warn_unread) {
+        std::vector<std::string> all_names;
+        all_names.reserve(tensors.size());
+        for (const auto& [name, _] : tensors) all_names.push_back(name);
+        std::vector<std::string> bridges, other;
+        detail::partition_unread_loop_tensors(all_names, consumed, bridges, other);
+        detail::log_unread_loop_tensors(bridges, other);
     }
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
@@ -1143,7 +1170,7 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     }
 
     const int dev = current_dev();
-    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err, /*warn_unread=*/true)) return false;
 
     cfg.is_loaded = true;
     g_pub = cfg;
