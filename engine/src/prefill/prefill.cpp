@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/layer_yield_policy.hpp"
 #include "strata/core/route_hist.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -9066,7 +9067,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
             }
-            if (layer_yield_fn_ && layer_yield_every_ > 0 && (l - LB + 1) % layer_yield_every_ == 0 && l + 1 < LE) {
+            if (layer_yield_fn_ && strata::prefill::layer_yield_due(l, LB, LE, layer_yield_every_)) {
                 a_pause.store(true, std::memory_order_release);
                 cudaStreamSynchronize(m.cs);
                 const bool yield_ok = layer_yield_fn_();
