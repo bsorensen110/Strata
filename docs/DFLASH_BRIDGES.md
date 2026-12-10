@@ -26,7 +26,7 @@ The prompt and verifier select the last pass inside the core and pass zero
 outside it (`engine/include/strata/kernels/loop_adapter.hpp:259-264`,
 `engine/src/core/verify.cpp:4790-4791`,
 `engine/src/prefill/prefill.cpp:9053-9054`). The schedule visits the core
-again for each extra pass (`engine/src/kernels/cuda/loop_adapter.cu:1350-1379`).
+again for each extra pass (`engine/src/kernels/cuda/loop_adapter.cu:1354-1383`).
 Thus output tap 25 is from the final core pass; 35 and 45 are after the core.
 This is a static reading, not a runtime measurement.
 For block-input style, verification writes the same slot on each visit
