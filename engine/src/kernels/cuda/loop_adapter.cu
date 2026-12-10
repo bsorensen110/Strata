@@ -1,5 +1,6 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/loop_adapter_detail.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -32,116 +33,8 @@ struct HostTensor {
     std::vector<float> data;
 };
 
-// Minimal, zero-dependency JSON parser for safetensors header & sidecar ckpt_*.json.
-struct JsonVal {
-    enum Type { kNull, kBool, kNum, kStr, kArr, kObj } type = kNull;
-    bool b = false;
-    double num = 0.0;
-    std::string str;
-    std::vector<JsonVal> arr;
-    std::map<std::string, JsonVal> obj;
-};
-
-struct JsonParser {
-    const char* p = nullptr;
-    const char* end = nullptr;
-
-    void skip_ws() {
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
-    }
-
-    bool parse_str(std::string& out) {
-        skip_ws();
-        if (p >= end || *p != '"') return false;
-        ++p;
-        out.clear();
-        while (p < end && *p != '"') {
-            if (*p == '\\') {
-                ++p;
-                if (p >= end) return false;
-                switch (*p) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    default: out.push_back(*p); break;
-                }
-                ++p;
-            } else {
-                out.push_back(*p++);
-            }
-        }
-        if (p >= end || *p != '"') return false;
-        ++p;
-        return true;
-    }
-
-    bool parse_val(JsonVal& out) {
-        skip_ws();
-        if (p >= end) return false;
-        if (*p == '"') {
-            out.type = JsonVal::kStr;
-            return parse_str(out.str);
-        }
-        if (*p == '{') {
-            out.type = JsonVal::kObj;
-            ++p;
-            skip_ws();
-            if (p < end && *p == '}') { ++p; return true; }
-            for (;;) {
-                std::string k;
-                if (!parse_str(k)) return false;
-                skip_ws();
-                if (p >= end || *p != ':') return false;
-                ++p;
-                JsonVal v;
-                if (!parse_val(v)) return false;
-                out.obj.emplace(std::move(k), std::move(v));
-                skip_ws();
-                if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == '}') { ++p; return true; }
-                return false;
-            }
-        }
-        if (*p == '[') {
-            out.type = JsonVal::kArr;
-            ++p;
-            skip_ws();
-            if (p < end && *p == ']') { ++p; return true; }
-            for (;;) {
-                JsonVal v;
-                if (!parse_val(v)) return false;
-                out.arr.push_back(std::move(v));
-                skip_ws();
-                if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == ']') { ++p; return true; }
-                return false;
-            }
-        }
-        if (end - p >= 4 && std::memcmp(p, "true", 4) == 0) {
-            out.type = JsonVal::kBool; out.b = true; p += 4; return true;
-        }
-        if (end - p >= 5 && std::memcmp(p, "false", 5) == 0) {
-            out.type = JsonVal::kBool; out.b = false; p += 5; return true;
-        }
-        if (end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
-            out.type = JsonVal::kNull; p += 4; return true;
-        }
-        char* ep = nullptr;
-        out.type = JsonVal::kNum;
-        out.num = std::strtod(p, &ep);
-        if (ep == p) return false;
-        p = ep;
-        return true;
-    }
-};
-
-bool parse_json(const std::string& text, JsonVal& root) {
-    JsonParser jp{text.data(), text.data() + text.size()};
-    return jp.parse_val(root);
-}
+using detail::JsonVal;
+using detail::parse_json;
 
 bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err,
                           std::map<std::string, std::string>* meta = nullptr) {
@@ -1132,7 +1025,7 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.ckpt_path = safetensors_path;
     bool per_pass_cond = true;
 
-    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, max_passes, t_max, mode.
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -1140,31 +1033,24 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         std::ifstream jf(jpath);
         if (jf) {
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
-            JsonVal jroot;
-            if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
-                };
-                auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
-                };
-                auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
-                };
-                auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
-                };
-                get_int("core_start", cfg.core_start);
-                get_int("core_end", cfg.core_end);
-                get_int("coda_lora_layers", cfg.coda_lora_layers);
-                get_int("t_max", cfg.t_max);
-                get_flt("lora_alpha", cfg.lora_alpha);
-                get_bool("per_pass_conditioning", per_pass_cond);
-                get_str("mode", cfg.mode);
+            detail::LoopSidecarConfig sc;
+            sc.core_start = cfg.core_start;
+            sc.core_end = cfg.core_end;
+            sc.coda_lora_layers = cfg.coda_lora_layers;
+            sc.max_passes = cfg.max_passes;
+            sc.t_max = cfg.t_max;
+            sc.lora_alpha = cfg.lora_alpha;
+            sc.per_pass_conditioning = per_pass_cond;
+            sc.mode = cfg.mode;
+            if (detail::parse_loop_sidecar_json(jtxt, sc)) {
+                cfg.core_start = sc.core_start;
+                cfg.core_end = sc.core_end;
+                cfg.coda_lora_layers = sc.coda_lora_layers;
+                cfg.max_passes = sc.max_passes;
+                cfg.t_max = sc.t_max;
+                cfg.lora_alpha = sc.lora_alpha;
+                per_pass_cond = sc.per_pass_conditioning;
+                cfg.mode = sc.mode;
             }
         }
     }

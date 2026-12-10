@@ -4,12 +4,14 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_spill.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/loop_adapter_detail.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -257,12 +259,84 @@ void test_cache_and_spill_isolation() {
     std::filesystem::remove_all(tmp_root, ec);
 }
 
+void test_sidecar_parser() {
+    using namespace strata::kernels::detail;
+
+    // 1. Prefer loop_config fields over top-level, case-insensitive T_max/t_max.
+    {
+        const std::string j = R"({
+            "core_start": 4,
+            "t_max": 5,
+            "loop_config": {
+                "core_start": 16,
+                "core_end": 32,
+                "num_passes": 2,
+                "max_passes": 8,
+                "T_max": 9,
+                "lora_alpha": 32.0,
+                "coda_lora_layers": 8,
+                "per_pass_conditioning": false,
+                "mode": "gated_workspace"
+            }
+        })";
+        LoopSidecarConfig sc;
+        CHECK(parse_loop_sidecar_json(j, sc));
+        CHECK(sc.core_start == 16);
+        CHECK(sc.core_end == 32);
+        CHECK(sc.num_passes == 2);
+        CHECK(sc.max_passes == 8);
+        CHECK(sc.t_max == 9);
+        CHECK(sc.coda_lora_layers == 8);
+        CHECK(sc.lora_alpha == 32.0f);
+        CHECK(sc.per_pass_conditioning == false);
+        CHECK(sc.mode == "gated_workspace");
+    }
+
+    // 2. null or missing T_max/t_max falls back to max_passes + 1 (never silently 3).
+    {
+        const std::string j_null = R"({"T_max": null, "loop_config": {"max_passes": 6, "t_max": null}})";
+        LoopSidecarConfig sc1;
+        CHECK(parse_loop_sidecar_json(j_null, sc1));
+        CHECK(sc1.max_passes == 6);
+        CHECK(sc1.t_max == 7);
+
+        const std::string j_missing = R"({"loop_config": {"core_start": 12, "core_end": 28, "max_passes": 8}})";
+        LoopSidecarConfig sc2;
+        CHECK(parse_loop_sidecar_json(j_missing, sc2));
+        CHECK(sc2.core_start == 12);
+        CHECK(sc2.core_end == 28);
+        CHECK(sc2.max_passes == 8);
+        CHECK(sc2.t_max == 9);
+    }
+
+    // 3. Real ckpt_final.json if present on host.
+    const std::string real_json = "/home/soren/scratch/looped-next-plan/ckpt/ckpt_final.json";
+    std::ifstream jf(real_json);
+    if (jf) {
+        std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+        LoopSidecarConfig sc;
+        CHECK(parse_loop_sidecar_json(jtxt, sc));
+        CHECK(sc.core_start == 16);
+        CHECK(sc.core_end == 32);
+        CHECK(sc.num_passes == 2);
+        CHECK(sc.max_passes == 8);
+        CHECK(sc.t_max == 9);
+        CHECK(sc.coda_lora_layers == 8);
+        CHECK(sc.lora_alpha == 32.0f);
+        CHECK(sc.per_pass_conditioning == true);
+        CHECK(sc.mode == "gated_workspace");
+        std::printf("sidecar_real_json: core=[%d,%d) passes=%d max_passes=%d t_max=%d mode=%s\n",
+                    sc.core_start, sc.core_end, sc.num_passes, sc.max_passes, sc.t_max, sc.mode.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
     test_think_mask_semantics();
     test_loop_cache_keys();
     test_cache_and_spill_isolation();
+    test_sidecar_parser();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
