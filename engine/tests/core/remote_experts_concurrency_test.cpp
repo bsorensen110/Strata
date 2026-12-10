@@ -1,6 +1,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_expert_plan.hpp"
+#include "strata/seabraid/prefill_wire.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -152,6 +153,14 @@ bool returned_bytes_case(bool per_token) {
     return ok;
 }
 
+bool prefill_service_counter_case() {
+    seabraid::Header h{};
+    seabraid::pf_service_record(&h, 123);
+    if (seabraid::pf_service_ns_load(&h) != 123 || seabraid::pf_service_n_load(&h) != 1) return false;
+    seabraid::pf_service_record(&h, 456);
+    return seabraid::pf_service_ns_load(&h) == 579 && seabraid::pf_service_n_load(&h) == 2;
+}
+
 bool helper_bypass_case() {
     using namespace strata::core;
     if (remote_helper_selection_bypassed(1, 0) || remote_helper_selection_bypassed(1, 1) ||
@@ -209,6 +218,10 @@ bool helper_bypass_case() {
 }  // namespace
 
 int main() {
+    if (!prefill_service_counter_case()) {
+        std::fprintf(stderr, "D4 service counters did not use consistent relaxed atomic access\n");
+        return 1;
+    }
     if (!helper_bypass_case()) {
         std::fprintf(stderr, "helper min-picks bypass did not preserve request ownership\n");
         return 1;
