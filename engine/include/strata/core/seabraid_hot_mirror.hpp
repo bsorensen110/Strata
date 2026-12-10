@@ -16,6 +16,10 @@ namespace strata::core::seabraid_hot_mirror {
 enum class Owner { Primary, Helper, Uncovered, Skipped };
 enum class HelperState { Ready, Inactive, Busy, Fenced };
 
+inline bool batch_dispatch_allowed(bool eligible, bool loop_active) noexcept {
+    return eligible && !loop_active;
+}
+
 struct Window {
     int64_t tokens;
     bool host_planned;

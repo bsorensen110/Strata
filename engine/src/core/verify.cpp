@@ -7953,11 +7953,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
-    const bool mirror_batch = df2_batch_decode && mirror_batch_shape(rows, S)
 #ifdef STRATA_WITH_LOOP
-                              && !batch_loop_  // the mirror dispatcher uses the base layer sequence
+    const bool mirror_loop_active = batch_loop_;
+#else
+    const bool mirror_loop_active = false;
 #endif
-                              ;
+    const bool mirror_batch = seabraid_hot_mirror::batch_dispatch_allowed(
+        df2_batch_decode && mirror_batch_shape(rows, S), mirror_loop_active);
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const auto key = bkey(rows, S, hbase, mirror_batch);
