@@ -1,11 +1,10 @@
-// include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on the GPU (CUDA and HIP).
+// DFlash2 parallel block-diffusion drafter (CUDA / HIP).
 //
-// incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) is a block drafter: 5 transformer layers of hidden 2560 that read the target's hidden
-// states (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) as context and, from the last accepted token plus
-// 7 mask tokens, produce 7 draft tokens in one forward pass.  A candidate selector (the head's top-16 per row, a rank-256 bilinear
-// score between the previous pick and each candidate) picks the path left to right.  tools/dflash2_pack.py packs it as Q8_0.
+// The pack defines the hidden width, target tap layers, attention heads and grouped convolution.
+// The block holds the anchor and seven masks. The rank-256 selector walks the head's top 16
+// candidates at each position, producing seven draft tokens from one forward pass.
 //
-//   context    taps (5 x 2560 per accepted row) -> fc (12800 -> 2560) -> hidden_norm -> per layer K (norm + rope) and V -> ring slot pos % R
+//   context    concatenate the target taps -> fc -> hidden_norm -> per-layer K (norm + rope) and V -> ring
 //   block      8 rows: embed(anchor), embed(mask) x 7; per layer
 //                rms -> dynamic 2-tap conv (prepare) -> q, k, v -> q/k norm + rope -> attention over the ring + the block's own keys
 //                -> o -> conv (finish) + residual -> rms -> conv (prepare) -> gate/up -> silu*up -> down -> conv (finish) + residual
@@ -29,6 +28,8 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include "strata/spec/ubtree.hpp"
+
 #include <vector>
 
 namespace strata::core {
@@ -96,12 +97,13 @@ public:
     int64_t ring_hi() const { return ring_hi_; }
 
     /// DEFERRED CONTEXT (batch slots): a round with no spare window rows needs no draft, so a slot's drafter skips its forward work for that round.  The committed
-    /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, 51 KB a row, allocated at the first deferral); catch_up replays
+    /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, allocated at the first deferral); catch_up replays
     /// them through context() (the same kernels, in order, so the ring ends up as if every row had been taken at once) when spare rows return.
     /// defer_rows returns where to write `n` rows of taps for positions pos0 ... (a position that does not follow the held run starts a new one); the caller
     /// fills them (and waits for the copy) before the next catch_up.
     float* defer_rows(int64_t pos0, int n, std::string& err);
     bool has_deferred() const { return dpend_hi_ > dpend_lo_; }
+    int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
     const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
     /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
@@ -122,7 +124,7 @@ public:
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
     bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
-    /// five layers are computed from (the int8 codes and block scales after hidden_norm: 2560 + 320 bytes a position, 2.9 KB, against 40 KB of K/V and 51 KB of taps)
+    /// layers are computed from (the int8 codes and block scales after hidden_norm)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
     /// rebuilt K/V bytes are those of the original update.  A lineage replaced by another is moved (not copied) into a stash of STRATA_DF2_LOG_MIB (default 256) MiB.
     struct RingStats {
@@ -162,7 +164,7 @@ public:
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
     /// Serve: rows [pos0, pos0 + n) were committed with these tokens (a prompt chunk, a prompt window, a decode window's accepted rows).
     void note_rows(const int32_t* toks, int64_t n, int64_t pos0);
-    /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
+    /// Context rows without a draft: `n` rows of taps (device, [n][n_taps * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// The same without the wait: the rows are queued on the drafter's stream (n <= kRows) and a later context_wait() (or the next draft / context call, which
     /// waits first) finds them done.  The taps must stay as they are until then.  --draft auto keeps the idle drafter current this way, overlapped with the other's draft.
@@ -172,7 +174,7 @@ public:
     bool drain_all(std::string& err);
     void set_capture_blocked(bool blocked) noexcept { capture_blocked_ = blocked; }
     bool capture_blocked() const noexcept { return capture_blocked_; }
-    /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
+    /// One round: the new context rows (n_new >= 1: the committed window rows, taps device [n_new][n_taps * n_embd], positions pos0 ...; > kRows flushes context() then runs block-only exec_[0]),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The opt-in sample walk copies the captured selector table after completion,
     /// draws each row on the host, and optionally writes candidate ids/probabilities as [kDrafts][16].  The taps pointer
@@ -223,7 +225,13 @@ public:
     /// The drafter's context K/V ring is fp16 (2 bytes per element) by default; off with set_fp16_ring(false) / STRATA_DF2_FP16_RING=0.
     /// Set before alloc(); the slot drafters refuse a state copy whose ring dtype differs.
     void set_fp16_ring(bool on) { fp16_ring_ = on; }
-    std::size_t ring_elem_bytes() const { return fp16_ring_ ? 2 : 4; }
+    std::size_t ring_elem_bytes() const { return (fp16_ring_ || ring_bf16_) ? 2 : 4; }
+
+    /// Spec S2 (STRATA_UBTREE): enable zero-retrain compact T<=8 UBTree selection inside the draft graph.
+    void set_tree_mode(bool on, bool tail_sink = true);
+    bool tree_mode() const { return tree_mode_; }
+    /// Populate `plan` from the most recent draft() / draft_finish() when tree_mode() is enabled.
+    void last_tree(strata::spec::TreePlan& plan) const;
 
     uint64_t vram_bytes() const { return vram_; }
     std::size_t alloc_slots() const noexcept { return alloc_slots_; }
@@ -260,13 +268,15 @@ public:
     uint64_t clone_bind_bytes(int64_t n_vocab, const std::string& vocab_file, bool same_head_device = true) const;
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int n_layers() const { return L_; }
+    int n_kv_heads() const { return NKV_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
     int64_t have_ctx() const noexcept { return have_ctx_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
-    /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [8 heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
+    /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
@@ -278,7 +288,7 @@ private:
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
-    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true, int log_off = 0);
     bool record_block_body(cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
@@ -315,6 +325,9 @@ private:
     bool capture_precompute_batch_context(const float* taps, int n_rows, bool want_log, cudaStream_t cs);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
+    static constexpr int kMaxLayers = 8;
+    int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
+    // DF2P v1 Flash-Next defaults; cfg records override these before allocation.
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
@@ -339,7 +352,8 @@ private:
     int32_t* h_candidate_tok_ = nullptr;  ///< optional pinned [7][16] selector candidates for acceptance telemetry
     float* h_candidate_score_ = nullptr; ///< optional pinned [7][16] candidate head scores
     float* hp_out_ = nullptr;
-    float *kring_[8] = {}, *vring_[8] = {};
+    void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
+    bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     float *rt_bctx_ = nullptr, *rt_bblk_ = nullptr; ///< multi-slot batch rope tables: rt_bblk_ = rt_bctx_ + (kBatchMaxSlots * kRows) * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
@@ -352,7 +366,7 @@ private:
     float* xdc_ = nullptr;
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
     cudaStream_t cs_pre_ = nullptr; ///< low-priority non-blocking stream for overlap during verifier layers 44..47
-    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_pre_ = nullptr, ev_ctx_[8] = {};
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_pre_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
@@ -402,26 +416,29 @@ private:
     int32_t precomp_pos_[kBatchMaxSlots * kRows] = {};
     struct PendingPrecompLog { Dflash2Drafter* slot = nullptr; int64_t pos0 = 0; int n = 0; int off = 0; };
     std::vector<PendingPrecompLog> pend_precomp_logs_;
+    cudaGraphExec_t exec_tree_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
-    int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
+    int ndraft_ = kDrafts;
+    bool tree_mode_ = false;
+    bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
-    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [256][2560], scales [256][80], row logged
+    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
     struct Lineage {
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        void truncate(int64_t keep, int width);           ///< forget the rows of positions >= keep
+        LogChunk& writable(size_t chunk, int width);      ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
     uint64_t stash_budget_ = 256ull << 20;
-    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][2560] ...
-    float* h_logd_ = nullptr;       ///< ... and scales [8][80], filled by the update's graph
+    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [kRows][N_] ...
+    float* h_logd_ = nullptr;       ///< ... and scales [kRows][N_ / 32], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
     int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
@@ -432,6 +449,7 @@ private:
     void log_stage(int64_t pos0, int n);       ///< an update of rows [pos0, pos0 + n) is queued: remember where its h_log* rows go, mark the slots
     void log_flush(int row_off = 0, const int8_t* q_src = nullptr, const float* d_src = nullptr);   ///< after the stream sync: move the staged rows into the lineage's log
     bool log_row(int64_t pos, const int8_t** q, const float** d) const;
+    void log_rows(int64_t pos0, int n, const int8_t* q, const float* d);
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them

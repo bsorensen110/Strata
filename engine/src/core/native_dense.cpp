@@ -583,7 +583,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // (the single-GPU default: add_hc_skip) from the pack file on the host, and has no bf16 copy at all. The
             // inject rows stay bf16 (82 KB).
             for (auto& [name, ref] : table.table_) {
-                if (ref.hc_q8 != nullptr || hc_q8_seen.count(name) != 0 || outside(name) ||
+                if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || hc_q8_seen.count(name) != 0 || outside(name) ||
                     (hc_q8_stage_local() && !in_range(name)) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;

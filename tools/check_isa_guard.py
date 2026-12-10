@@ -41,10 +41,13 @@ WIDE_PUBLIC = {
     "q8k_quant_avx512", "kq512_gu_rows", "kq512_rows", "iq4nl512_down_rows", "q2_512_down_rows",
     "bf16_rows_dot_512", "bf16_rows_dot_multi_512",
     "q50_512_down_rows", "iq512_fused_gu_rows",
-    "tq_rows_avx512",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok())
+    "tq_rows_avx512",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok() and kq512_ok)
     "iq512_reference_gu_rows", "iq512x_rows", "fork_kq512_gu_rows", "fork_kq512_rows",
+    "i8_cpu_avx512_quantize", "i8_cpu_avx512_expert", "i8_cpu_avx512_expert_wide",   # STRATA_RDNA23's int8 CPU expert (prefill.cpp: behind i8_cpu_avx512_supported, native_expert.cpp)
+    "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
 }
-WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp")
+WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
+                "q4_moe_cpu_rdna23_avx512.cpp")
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an

@@ -670,6 +670,25 @@ void kv_append_groups(const KvAppendSlots& slots, const int32_t* step_base, int 
     if (stream == nullptr) check_sync("kv_append (groups)");
 }
 
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                     int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                     const QsaShapes& s, void* stream, const KvHostPools* host) {
+    validate(s, "kv_append_steps");
+    if (n_tokens <= 0) return;
+    if (steps == nullptr) fail("kv_append_steps: steps is null");
+    if (n_tokens == 1) {
+        kv_append_step(k_pool, v_pool, page_table, steps, kcur, vcur, s, stream, host);
+        return;
+    }
+    const long long n = s.n_head_kv * s.head_dim;
+    const dim3 grid(grid_for(n, THREADS), (unsigned) n_tokens);
+    kv_append_steps_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{});
+    check_launch("kv_append_steps");
+    if (stream == nullptr) check_sync("kv_append_steps");
+}
+
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream) {
     validate(s, "qsa_index");

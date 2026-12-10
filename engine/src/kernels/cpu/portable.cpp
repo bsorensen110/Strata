@@ -1116,10 +1116,10 @@ void iq512_fused_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* c
 void q2_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 Q2_0 kernel");
 }
-void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 K-quant kernel");
 }
-void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 K-quant kernel");
 }
 void fork_kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {

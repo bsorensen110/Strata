@@ -95,9 +95,10 @@ struct NativeDownDispatchSpec {
 
 inline constexpr bool lds_down_type_ok(const NativeDownDispatchSpec& s) noexcept {
     const bool lds_down_upstream = s.n_ff <= 4096 &&
-                                   (s.d_type == 8 || s.d_type == 12 || s.d_type == 13 ||
+                                   (s.d_type == 8 || s.d_type == 10 || s.d_type == 11 || s.d_type == 12 || s.d_type == 13 ||
                                     (s.q6k_experts_built && s.d_type == 14) ||
-                                    s.d_type == 18 || s.d_type == 21 || s.d_type == 23);
+                                    s.d_type == 16 || s.d_type == 17 || s.d_type == 18 || s.d_type == 21 ||
+                                    s.d_type == 22 || s.d_type == 23);
     const bool lds_down_fork = s.d_type == 42 || s.d_type == 40 || (s.d_type == 20 && !s.is_gfx1151);
     const bool lds_down_cuda_q51 = !s.is_hip && s.n_ff > 0 && s.n_ff <= 4096 && s.d_type == 7;
     return lds_down_upstream || lds_down_fork || lds_down_cuda_q51;
@@ -115,6 +116,15 @@ inline constexpr NativeDownLdsRoute native_down_lds_route(const NativeDownDispat
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
 /// not have.  The results do not depend on it.
+/// 9th-route Q8_0 shared expert folded into q4_lite (N=2048, FF=512, T<=8) routed MoE (STRATA_MOE_SH9).
+bool native_expert_sh9_enabled();
+bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                               int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
+                               const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
+                               int sh_ntok, void* stream);
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,

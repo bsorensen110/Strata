@@ -721,6 +721,9 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+#ifdef STRATA_WITH_LOOP
+    constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
+#endif
     if (sources) {
         o.u64(sources->size());
         for (const auto& k : *sources) {
@@ -738,6 +741,9 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.u64(s.df2_state.size());
         if (!s.df2_state.empty()) o.raw(s.df2_state.data(), s.df2_state.size());
     }
+#ifdef STRATA_WITH_LOOP
+    if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
+#endif
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -831,6 +837,15 @@ bool get_payload(In& in, SavedConversation& s, uint32_t version = kVersion) {
         s.df2_state.resize((size_t) df2_n);
         if (df2_n && !in.raw(s.df2_state.data(), (size_t) df2_n)) return false;
     }
+#ifdef STRATA_WITH_LOOP
+    s.loop_key = 0;
+    if (in.left == 16) {
+        uint64_t magic = 0, lk = 0;
+        if (!in.u64(magic) || !in.u64(lk)) return false;
+        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
+        s.loop_key = lk;
+    }
+#endif
     return true;
 }
 
