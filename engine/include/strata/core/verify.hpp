@@ -496,7 +496,9 @@ public:
     /// after it (after the hyper-connection mix and per-stream norm, before attention: the RadixArk/Qwen4 tap) instead of the layer's own
     /// completed output (the default, the mean of the hc streams: the incoai/Flash-Next tap).  Single-stage verifiers only;
     /// STRATA_TAP_FILE (research dump) turns the same buffer on without this call.  See core/tap_plan.hpp for the mapping.
-    void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
+    void set_taps(const std::vector<int>& layers, bool block_input = false) {
+        tap_req_ = layers; tap_block_ = block_input; tap_drafter_ = !layers.empty();
+    }
     const float* tap_dev() const noexcept { return tap_dev_; }
     using TapsReadyFn = void (*)(void* user, const float* tap_dev, int n_rows, const int64_t* pos);
     void set_taps_ready(TapsReadyFn fn, void* user) noexcept {
@@ -888,6 +890,7 @@ private:
     bool tap_on_ = false;
     bool tap_batch_ = false;                      ///< set_batch_taps
     bool tap_block_ = false;                      ///< set_taps(..., block_input): the next layer's input (core/tap_plan.hpp), not the layer output
+    bool tap_drafter_ = false;                    ///< taps requested by a drafter, not a research dump
     std::vector<int> tap_req_;                    ///< set_taps
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based; completed outputs, or block inputs of that layer)
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1

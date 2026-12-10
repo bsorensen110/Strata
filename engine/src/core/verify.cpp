@@ -4790,7 +4790,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #if defined(STRATA_HAVE_DFLASH2)
             strata::kernels::df2_tap_rows(Rt(tb), tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, N,
                                           (int) HC, n, cs);
-            if (loop_on && !tap_req_.empty())
+            if (loop_on && tap_drafter_)
                 loop_dflash_bridge(tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, n, (int) l, cs);
 #else
             for (int t = tb; t < te; ++t)
@@ -4826,7 +4826,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
             strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                         nt * N, n, N, (int) HC, cs);
 #ifdef STRATA_WITH_LOOP
-            if (loop_on && !tap_req_.empty())
+            if (loop_on && tap_drafter_)
                 loop_dflash_bridge(tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, n, (int) l, cs);
 #endif
 #else   // builds without the DFlash2 kernels (Metal, SYCL): the research dump's per-row path
