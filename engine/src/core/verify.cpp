@@ -2662,6 +2662,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
+#ifdef STRATA_WITH_LOOP
+            if (loop_on && tap_drafter_ && loop_tap_pass(stp, loop_adapter(), bypass_loaded_))
+                loop_dflash_bridge(tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, n, (int) l - 1, cs);
+#endif
         }
 #endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)

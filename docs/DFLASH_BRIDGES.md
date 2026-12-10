@@ -1,12 +1,14 @@
 # DFlash2 bridges for the loop
 
 The bridge changes the hidden state supplied to the drafter, not the target
-model's residual stream. Apply it to the copied output tap, before the drafter
+model's residual stream. Apply it to the copied tap, before the drafter
 quantizes it. Both prompt and verification taps need the same treatment.
 The verifier stores taps separately from the residual
-(`engine/src/core/verify.cpp:4786-4825`); prompt capture does likewise
-(`engine/src/prefill/prefill.cpp:9044-9052`). Other tap styles require separate
-validation.
+(`engine/src/core/verify.cpp:4790-4834`); prompt capture does likewise
+(`engine/src/prefill/prefill.cpp:9052-9066`). Block-input style names the next
+layer's input (`engine/include/strata/core/tap_plan.hpp:37-38`); it also uses
+the requested tap ID to select the bridge. Neither style has been validated
+against training.
 
 ## Convention
 
@@ -22,11 +24,14 @@ the original training code before relying on an A/B.
 
 The prompt and verifier select the last pass inside the core and pass zero
 outside it (`engine/include/strata/kernels/loop_adapter.hpp:259-264`,
-`engine/src/core/verify.cpp:4785-4787`,
-`engine/src/prefill/prefill.cpp:9044-9051`). The schedule visits the core
-again for each extra pass (`engine/src/kernels/cuda/loop_adapter.cu:1259-1290`).
+`engine/src/core/verify.cpp:4790-4791`,
+`engine/src/prefill/prefill.cpp:9053-9054`). The schedule visits the core
+again for each extra pass (`engine/src/kernels/cuda/loop_adapter.cu:1350-1379`).
 Thus output tap 25 is from the final core pass; 35 and 45 are after the core.
 This is a static reading, not a runtime measurement.
+For block-input style, verification writes the same slot on each visit
+(`engine/src/core/verify.cpp:2661-2669`); the last visit supplies the final
+value, and only that visit gets the bridge.
 
 Keep the weights in F32, matching the checkpoint. The nine tensors occupy
 3,962,880 bytes (3.78 MiB), not 1.96 MB. Their two matrices contain 327,680
