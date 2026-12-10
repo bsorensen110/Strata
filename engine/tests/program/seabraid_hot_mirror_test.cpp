@@ -1,4 +1,5 @@
 #include "strata/core/seabraid_hot_mirror.hpp"
+#include "strata/program/seabraid_hot_share.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -279,6 +280,55 @@ void test_loaded_plan() {
     check(!loaded_as_planned(plan, wrong_expert), "same count with a mismatched ID");
     check(!loaded_as_planned(plan, extra_expert), "unrequested physical residency");
 }
+
+void test_share_then_static_mirrors() {
+    const std::vector<ExpertId> profile = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}};
+    const auto cost = [](int32_t) -> uint64_t { return 256; };
+    const auto split = strata::program::hot_share_split(profile, 1, 6, 0.5, cost, 3 * 256, 3,
+                                                        cost, 3 * 256, 3);
+    const std::vector<ExpertId> primary(split.order.begin(), split.order.begin() + split.n_primary);
+    std::vector<ExpertId> legacy;
+    for (const auto& id : profile)
+        if (std::find(primary.begin(), primary.end(), id) == primary.end()) legacy.push_back(id);
+    const auto placement = place(profile, legacy, 1, {1, 256},
+        [&](ExpertId id) { return std::find(primary.begin(), primary.end(), id) != primary.end(); }, cost);
+    check(split.n_primary == 3 && split.n_helper == 3 && legacy.size() == 3, "share fills both budgets");
+    check(placement.replacements.size() == 1 && placement.replacements[0].slot == 2 &&
+          placement.replacements[0].mirror == ExpertId{0, 0} && placement.bytes == 256,
+          "static mirror replaces the coldest same-layer helper pick within the caps");
+    if (!placement.replacements.empty()) {
+        legacy[placement.replacements[0].slot] = placement.replacements[0].mirror;
+        check(legacy[0] == ExpertId{0, 1} && legacy[1] == ExpertId{0, 3} &&
+              legacy[2] == ExpertId{0, 0}, "two exclusive picks remain alongside one physical mirror");
+    }
+}
+
+void test_independent_slot_handoffs() {
+    auto budget = fixture_budget();
+    budget.max_groups = 1;
+    const auto first = prepare_handoff(kWindow, kPicks, kResidency, budget);
+    const auto second = prepare_handoff(kWindow, kPicks, kResidency, budget);
+    const auto a = first.confirm_submission(true, first.helper_mask);
+    const auto b = second.confirm_submission(true, second.helper_mask);
+    const auto lost = a.resolve_reply(false);
+    const auto success = b.resolve_reply(true);
+    check(!lost.use_weighted_reply && !lost.native_replay_rows.empty() && !lost.legacy_fallback_rows.empty(),
+          "one slot loss replays its mirror and exclusive picks");
+    check(success.use_weighted_reply && success.native_replay_rows.empty() && success.legacy_fallback_rows.empty(),
+          "another slot's accepted reply remains independent");
+    auto partial = second.helper_mask;
+    partial[0] = !partial[0];
+    const auto declined = second.confirm_submission(true, partial);
+    check(!declined.exact && declined.primary_rows.size() == second.primary_rows.size(),
+          "a partial claim retains all original primary rows");
+}
+
+void test_loop_dispatch_gate() {
+    check(batch_dispatch_allowed(true, false), "eligible stock or T=1 batch can use dispatch");
+    check(!batch_dispatch_allowed(true, true), "repeated loop passes cannot reuse layer-indexed replay payloads");
+    check(!batch_dispatch_allowed(false, false) && !batch_dispatch_allowed(false, true),
+          "ineligible windows never dispatch, regardless of pass mode");
+}
 }  // namespace
 
 int main() {
@@ -293,5 +343,8 @@ int main() {
     test_handoff_prices_primary_chunks();
     test_replacement_caps();
     test_loaded_plan();
+    test_share_then_static_mirrors();
+    test_independent_slot_handoffs();
+    test_loop_dispatch_gate();
     return failures == 0 ? 0 : 1;
 }
