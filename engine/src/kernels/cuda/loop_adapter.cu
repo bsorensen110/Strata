@@ -234,6 +234,34 @@ LoopAdapterStore& current_store() { return g_stores[current_dev()]; }
 
 // ================================ CUDA KERNELS ================================
 
+__global__ void dflash_bridge_kernel(float* taps, int64_t stride, const float* norm, const float* a, const float* b) {
+    constexpr int N = 2560, R = 64, B = 256;
+    __shared__ float sums[B];
+    __shared__ float rank[R];
+    float* x = taps + (int64_t) blockIdx.x * stride;
+    const int tid = threadIdx.x;
+    float sum = 0.0f;
+    for (int i = tid; i < N; i += B) sum += x[i] * x[i];
+    sums[tid] = sum;
+    __syncthreads();
+    for (int step = B / 2; step > 0; step /= 2) {
+        if (tid < step) sums[tid] += sums[tid + step];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sums[0] / N + kRmsEps);
+    if (tid < R) {
+        float v = 0.0f;
+        for (int i = 0; i < N; ++i) v += a[(size_t) tid * N + i] * (x[i] * inv * norm[i]);
+        rank[tid] = v;
+    }
+    __syncthreads();
+    for (int i = tid; i < N; i += B) {
+        float v = 0.0f;
+        for (int r = 0; r < R; ++r) v += b[(size_t) i * R + r] * rank[r];
+        x[i] += v;
+    }
+}
+
 __device__ __forceinline__ float warp_sum_f(float v) {
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     return __shfl_sync(0xFFFFFFFFu, v, 0);
@@ -709,6 +737,22 @@ bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int m
         st.reset();
         return false;
     }
+    if (st.bridges[0].norm != nullptr) {
+        // Lazy fatbin loading during stream capture can fail on HIP. Warm this kernel
+        // on each device while loading the adapter, before any graph is captured.
+        cudaError_t e = cudaMemset(st.d_ws_ns, 0, 2560 * sizeof(float));
+        if (e == cudaSuccess) {
+            const auto& bridge = st.bridges[0];
+            dflash_bridge_kernel<<<1, 256>>>(st.d_ws_ns, 2560, bridge.norm, bridge.a, bridge.b);
+            e = cudaGetLastError();
+        }
+        if (e == cudaSuccess) e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) {
+            err = std::string("loop_adapter: DFlash bridge warm-up failed: ") + cudaGetErrorString(e);
+            st.reset();
+            return false;
+        }
+    }
     if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
         st.blas = nullptr;  // graceful fallback to custom kernels
     }
@@ -1067,6 +1111,14 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
+
+void loop_dflash_bridge(float* taps, int64_t stride, int n_rows, int layer, void* stream) {
+    const int index = layer == 25 ? 0 : layer == 35 ? 1 : layer == 45 ? 2 : -1;
+    if (index < 0 || n_rows <= 0) return;
+    const auto& bridge = current_store().bridges[index];
+    if (bridge.norm == nullptr) return;
+    dflash_bridge_kernel<<<n_rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(taps, stride, bridge.norm, bridge.a, bridge.b);
+}
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (!loaded()) return nullptr;

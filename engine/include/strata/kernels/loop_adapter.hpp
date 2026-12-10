@@ -263,6 +263,9 @@ inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass 
     return core ? s.pass == la.num_passes - 1 : s.pass == 0;
 }
 
+/// Adapt copied DFlash output taps in place. `rows` are separated by `stride` floats.
+void loop_dflash_bridge(float* taps, int64_t stride, int n_rows, int layer, void* stream);
+
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).
 /// `anchor`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `m_prev`).
 void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out, int pass_idx, int n_tok,
