@@ -42,6 +42,8 @@
 #include <cstdio>
 #include <utility>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -53,7 +55,7 @@ namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e)); }
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
