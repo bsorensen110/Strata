@@ -137,7 +137,8 @@ independent handoffs, lost replies and the loop dispatch gate
 `engine/tests/core/private_decode_policy_test.cpp:92`,
 `engine/tests/program/seabraid_hot_mirror_test.cpp:284`,
 `engine/CMakeLists.txt:338`, `:589`, `:597`). These are host-policy tests,
-not actual GPU graph or per-pass execution tests. **UNVERIFIED:** compile,
+including a simulated repeated handoff against unchanged residency, not actual
+GPU graph or per-pass execution tests. **UNVERIFIED:** compile,
 tests, actual scheduling, kernel warm-loading and cross-vendor behavior.
 
 ## Open decisions

@@ -329,6 +329,19 @@ void test_loop_dispatch_gate() {
     check(!batch_dispatch_allowed(false, false) && !batch_dispatch_allowed(false, true),
           "ineligible windows never dispatch, regardless of pass mode");
 }
+
+void test_static_residency_across_passes() {
+    auto budget = fixture_budget();
+    budget.max_groups = 1;
+    const auto pass1 = prepare_handoff(kWindow, kPicks, kResidency, budget);
+    const auto failed = pass1.confirm_submission(true, pass1.helper_mask).resolve_reply(false);
+    const auto pass2 = prepare_handoff(kWindow, kPicks, kResidency, budget);
+    const auto accepted = pass2.confirm_submission(true, pass2.helper_mask).resolve_reply(true);
+    check(!failed.native_replay_rows.empty() && !failed.legacy_fallback_rows.empty(),
+          "first pass loss retains both fallback sets");
+    check(std::ranges::equal(pass1.helper_mask, pass2.helper_mask) && accepted.use_weighted_reply,
+          "a new pass can independently use the unchanged static residency");
+}
 }  // namespace
 
 int main() {
@@ -346,5 +359,6 @@ int main() {
     test_share_then_static_mirrors();
     test_independent_slot_handoffs();
     test_loop_dispatch_gate();
+    test_static_residency_across_passes();
     return failures == 0 ? 0 : 1;
 }
