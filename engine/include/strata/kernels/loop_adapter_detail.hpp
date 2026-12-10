@@ -1,7 +1,10 @@
-// include/strata/kernels/loop_adapter_detail.hpp - Host-testable JSON & sidecar config helpers for loop_adapter.
+// include/strata/kernels/loop_adapter_detail.hpp - Host-testable JSON, sidecar, and GDN v-head helpers for loop_adapter.
 #pragma once
 
+#include "strata/kernels/loop_adapter.hpp"
+
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -218,6 +221,173 @@ inline bool parse_loop_sidecar_json(const std::string& jtxt, LoopSidecarConfig& 
         out.t_max = out.max_passes + 1;
     }
     return true;
+}
+
+struct GdnVheadGeometry {
+    int num_k_heads = 16;
+    int num_v_heads = 48;
+    int head_dim = 128;
+};
+
+// Mirrors _LinearAttentionVReorderBase._reorder_v_heads / modify_tensors in
+// engine/third_party/strata-gguf-py/converter/conversion/qwen.py (~L467-476, ~L569-618).
+// Returns src_of[dst] mapping HF grouped order [num_k_heads, num_v_per_k, head_dim]
+// to GGUF tiled order [num_v_per_k, num_k_heads, head_dim].
+inline std::vector<int> build_vhead_reorder_map(int num_k_heads, int num_v_heads, int head_dim) {
+    if (num_k_heads <= 0 || num_v_heads <= 0 || head_dim <= 0 || (num_v_heads % num_k_heads) != 0) return {};
+    const int num_v_per_k = num_v_heads / num_k_heads;
+    const int total = num_v_heads * head_dim;
+    std::vector<int> src_of(static_cast<size_t>(total));
+    for (int g = 0; g < num_v_per_k; ++g) {
+        for (int k = 0; k < num_k_heads; ++k) {
+            for (int d = 0; d < head_dim; ++d) {
+                const int dst = (g * num_k_heads + k) * head_dim + d;
+                const int src = (k * num_v_per_k + g) * head_dim + d;
+                src_of[static_cast<size_t>(dst)] = src;
+            }
+        }
+    }
+    return src_of;
+}
+
+inline void permute_rows_range(const std::vector<float>& src, std::vector<float>& dst, int rows, int cols,
+                               int row_offset, const std::vector<int>& map) {
+    dst = src;
+    const int span = static_cast<int>(map.size());
+    for (int r = 0; r < span; ++r) {
+        const float* srow = src.data() + static_cast<size_t>(row_offset + map[static_cast<size_t>(r)]) * cols;
+        float* drow = dst.data() + static_cast<size_t>(row_offset + r) * cols;
+        std::memcpy(drow, srow, static_cast<size_t>(cols) * sizeof(float));
+    }
+}
+
+inline void permute_cols_all(const std::vector<float>& src, std::vector<float>& dst, int rows, int cols,
+                             const std::vector<int>& map) {
+    dst.resize(src.size());
+    for (int r = 0; r < rows; ++r) {
+        const float* srow = src.data() + static_cast<size_t>(r) * cols;
+        float* drow = dst.data() + static_cast<size_t>(r) * cols;
+        for (int c = 0; c < cols; ++c) drow[c] = srow[map[static_cast<size_t>(c)]];
+    }
+}
+
+inline bool verify_vhead_reorder_selfcheck(const GdnVheadGeometry& geom, std::string& err) {
+    if (geom.num_k_heads <= 0 || geom.num_v_heads <= 0 || geom.head_dim <= 0 ||
+        (geom.num_v_heads % geom.num_k_heads) != 0) {
+        err = "loop_adapter: vhead selfcheck failed: invalid GDN head geometry";
+        return false;
+    }
+    if (geom.num_k_heads == geom.num_v_heads) return true;
+    const std::vector<int> map1 = build_vhead_reorder_map(geom.num_k_heads, geom.num_v_heads, 1);
+    const std::vector<int> map_hd = build_vhead_reorder_map(geom.num_k_heads, geom.num_v_heads, geom.head_dim);
+    if (static_cast<int>(map1.size()) != geom.num_v_heads ||
+        static_cast<int>(map_hd.size()) != geom.num_v_heads * geom.head_dim) {
+        err = "loop_adapter: vhead selfcheck failed: unexpected permutation map size";
+        return false;
+    }
+    auto check_bijection = [&](const std::vector<int>& m) -> bool {
+        std::vector<uint8_t> seen(m.size(), 0);
+        for (int v : m) {
+            if (v < 0 || v >= static_cast<int>(m.size()) || seen[static_cast<size_t>(v)] != 0) return false;
+            seen[static_cast<size_t>(v)] = 1;
+        }
+        return true;
+    };
+    if (!check_bijection(map1) || !check_bijection(map_hd)) {
+        err = "loop_adapter: vhead selfcheck failed: map is not a bijection";
+        return false;
+    }
+    int fixed_heads = 0;
+    for (int h = 0; h < geom.num_v_heads; ++h) {
+        if (map1[static_cast<size_t>(h)] == h) ++fixed_heads;
+        for (int d = 0; d < geom.head_dim; ++d) {
+            if (map_hd[static_cast<size_t>(h * geom.head_dim + d)] !=
+                map1[static_cast<size_t>(h)] * geom.head_dim + d) {
+                err = "loop_adapter: vhead selfcheck failed: head_dim map disagrees with head map";
+                return false;
+            }
+        }
+    }
+    if (fixed_heads != 2 || map1[0] != 0 || map1[static_cast<size_t>(geom.num_v_heads - 1)] != geom.num_v_heads - 1) {
+        err = "loop_adapter: vhead selfcheck failed: expected exactly 2 fixed heads (0 and num_v-1), got " +
+              std::to_string(fixed_heads);
+        return false;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        std::fprintf(stderr,
+                     "loop_adapter: vhead selfcheck OK (num_k=%d num_v=%d head_dim=%d moved=%d/%d fixed=%d)\n",
+                     geom.num_k_heads, geom.num_v_heads, geom.head_dim, geom.num_v_heads - fixed_heads,
+                     geom.num_v_heads, fixed_heads);
+    }
+    return true;
+}
+
+inline bool reorder_gdn_lora_for_gguf(LoopTarget target, const GdnVheadGeometry& geom, int rank, int in_dim,
+                                      int out_dim, std::vector<float>& a_data, std::vector<float>& b_data,
+                                      std::string& err, bool* reordered = nullptr) {
+    if (reordered != nullptr) *reordered = false;
+    if (geom.num_k_heads <= 0 || geom.num_v_heads <= 0 || geom.num_k_heads == geom.num_v_heads) return true;
+    if ((geom.num_v_heads % geom.num_k_heads) != 0) {
+        err = "loop_adapter: invalid GDN v/k head ratio";
+        return false;
+    }
+    const int qk_dim = 2 * geom.num_k_heads * geom.head_dim;
+    const int v_dim = geom.num_v_heads * geom.head_dim;
+    switch (target) {
+        case LoopTarget::kGdnQkv: {
+            if (out_dim != qk_dim + v_dim) {
+                err = "loop_adapter: unexpected in_proj_qkv.lora_b out_dim " + std::to_string(out_dim);
+                return false;
+            }
+            const std::vector<int> map = build_vhead_reorder_map(geom.num_k_heads, geom.num_v_heads, geom.head_dim);
+            std::vector<float> tmp;
+            permute_rows_range(b_data, tmp, out_dim, rank, qk_dim, map);
+            b_data.swap(tmp);
+            if (reordered != nullptr) *reordered = true;
+            return true;
+        }
+        case LoopTarget::kGdnZ: {
+            if (out_dim != v_dim) {
+                err = "loop_adapter: unexpected in_proj_z.lora_b out_dim " + std::to_string(out_dim);
+                return false;
+            }
+            const std::vector<int> map = build_vhead_reorder_map(geom.num_k_heads, geom.num_v_heads, geom.head_dim);
+            std::vector<float> tmp;
+            permute_rows_range(b_data, tmp, out_dim, rank, 0, map);
+            b_data.swap(tmp);
+            if (reordered != nullptr) *reordered = true;
+            return true;
+        }
+        case LoopTarget::kGdnA:
+        case LoopTarget::kGdnB: {
+            if (out_dim != geom.num_v_heads) {
+                err = "loop_adapter: unexpected in_proj_a/b.lora_b out_dim " + std::to_string(out_dim);
+                return false;
+            }
+            const std::vector<int> map = build_vhead_reorder_map(geom.num_k_heads, geom.num_v_heads, 1);
+            std::vector<float> tmp;
+            permute_rows_range(b_data, tmp, out_dim, rank, 0, map);
+            b_data.swap(tmp);
+            if (reordered != nullptr) *reordered = true;
+            return true;
+        }
+        case LoopTarget::kGdnOut: {
+            if (in_dim != v_dim) {
+                err = "loop_adapter: unexpected out_proj.lora_a in_dim " + std::to_string(in_dim);
+                return false;
+            }
+            const std::vector<int> map = build_vhead_reorder_map(geom.num_k_heads, geom.num_v_heads, geom.head_dim);
+            std::vector<float> tmp;
+            permute_cols_all(a_data, tmp, rank, in_dim, map);
+            a_data.swap(tmp);
+            if (reordered != nullptr) *reordered = true;
+            return true;
+        }
+        default:
+            return true;
+    }
 }
 
 }  // namespace strata::kernels::detail

@@ -330,6 +330,142 @@ void test_sidecar_parser() {
     }
 }
 
+void test_vhead_reorder() {
+    using namespace strata::kernels;
+    using namespace strata::kernels::detail;
+
+    const GdnVheadGeometry geom{16, 48, 128};
+    std::string err;
+    CHECK(verify_vhead_reorder_selfcheck(geom, err));
+
+    // Invalid geometry must fail selfcheck.
+    {
+        std::string bad_err;
+        CHECK(!verify_vhead_reorder_selfcheck(GdnVheadGeometry{16, 47, 128}, bad_err));
+    }
+
+    const std::vector<int> map1 = build_vhead_reorder_map(16, 48, 1);
+    const std::vector<int> map128 = build_vhead_reorder_map(16, 48, 128);
+    CHECK(map1.size() == 48);
+    CHECK(map128.size() == 6144);
+
+    // Fixed-point-exactly-2 check: h=0 and h=47 stay put, 46 of 48 move.
+    int fixed = 0;
+    for (int h = 0; h < 48; ++h) {
+        if (map1[(size_t) h] == h) ++fixed;
+    }
+    CHECK(fixed == 2);
+    CHECK(map1[0] == 0);
+    CHECK(map1[47] == 47);
+
+    // Numeric equivalence check: HF forward -> converter v-head perm == Strata pre-reordered LoRA forward.
+    auto make_vals = [](size_t n, uint32_t seed) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = float((int32_t) (s >> 16) - 32768) / 32768.0f;
+        }
+        return v;
+    };
+    auto matvec_lora = [](const std::vector<float>& x, const std::vector<float>& a, const std::vector<float>& b,
+                           const std::vector<float>& gate_scale, int in_dim, int out_dim, int rank) {
+        std::vector<float> h((size_t) rank, 0.0f);
+        for (int r = 0; r < rank; ++r) {
+            double acc = 0.0;
+            for (int k = 0; k < in_dim; ++k) acc += (double) x[(size_t) k] * (double) a[(size_t) r * in_dim + k];
+            h[(size_t) r] = float(acc) * gate_scale[(size_t) r];
+        }
+        std::vector<float> y((size_t) out_dim, 0.0f);
+        for (int o = 0; o < out_dim; ++o) {
+            double acc = 0.0;
+            for (int r = 0; r < rank; ++r) acc += (double) h[(size_t) r] * (double) b[(size_t) o * rank + r];
+            y[(size_t) o] = float(acc);
+        }
+        return y;
+    };
+
+    constexpr int R = 16;
+    constexpr int H = 2560;
+    const std::vector<float> gate_scale = make_vals(R, 11u);
+    const std::vector<float> x_h = make_vals(H, 22u);
+
+    // 1. in_proj_qkv: rows [4096:10240] permuted, [0:4096) invariant, lora_a invariant.
+    {
+        const std::vector<float> a0 = make_vals((size_t) R * H, 101u);
+        const std::vector<float> b0 = make_vals((size_t) 10240 * R, 102u);
+        std::vector<float> a = a0, b = b0;
+        bool reordered = false;
+        CHECK(reorder_gdn_lora_for_gguf(LoopTarget::kGdnQkv, geom, R, H, 10240, a, b, err, &reordered));
+        CHECK(reordered);
+        CHECK(a == a0);
+        for (size_t i = 0; i < (size_t) 4096 * R; ++i) CHECK(b[i] == b0[i]);
+        const std::vector<float> y_hf = matvec_lora(x_h, a0, b0, gate_scale, H, 10240, R);
+        const std::vector<float> y_st = matvec_lora(x_h, a, b, gate_scale, H, 10240, R);
+        for (int o = 0; o < 4096; ++o) CHECK(std::fabs(y_st[(size_t) o] - y_hf[(size_t) o]) == 0.0f);
+        for (int o = 0; o < 6144; ++o) {
+            CHECK(std::fabs(y_st[(size_t) (4096 + o)] - y_hf[(size_t) (4096 + map128[(size_t) o])]) == 0.0f);
+        }
+    }
+
+    // 2. in_proj_z: all 6144 rows permuted, lora_a invariant.
+    {
+        const std::vector<float> a0 = make_vals((size_t) R * H, 201u);
+        const std::vector<float> b0 = make_vals((size_t) 6144 * R, 202u);
+        std::vector<float> a = a0, b = b0;
+        bool reordered = false;
+        CHECK(reorder_gdn_lora_for_gguf(LoopTarget::kGdnZ, geom, R, H, 6144, a, b, err, &reordered));
+        CHECK(reordered);
+        CHECK(a == a0);
+        const std::vector<float> y_hf = matvec_lora(x_h, a0, b0, gate_scale, H, 6144, R);
+        const std::vector<float> y_st = matvec_lora(x_h, a, b, gate_scale, H, 6144, R);
+        for (int o = 0; o < 6144; ++o) CHECK(std::fabs(y_st[(size_t) o] - y_hf[(size_t) map128[(size_t) o]]) == 0.0f);
+    }
+
+    // 3. in_proj_a & in_proj_b: all 48 rows (head_dim=1) permuted, lora_a invariant.
+    for (LoopTarget tgt : {LoopTarget::kGdnA, LoopTarget::kGdnB}) {
+        const std::vector<float> a0 = make_vals((size_t) R * H, 301u + (uint32_t) tgt);
+        const std::vector<float> b0 = make_vals((size_t) 48 * R, 302u + (uint32_t) tgt);
+        std::vector<float> a = a0, b = b0;
+        bool reordered = false;
+        CHECK(reorder_gdn_lora_for_gguf(tgt, geom, R, H, 48, a, b, err, &reordered));
+        CHECK(reordered);
+        CHECK(a == a0);
+        const std::vector<float> y_hf = matvec_lora(x_h, a0, b0, gate_scale, H, 48, R);
+        const std::vector<float> y_st = matvec_lora(x_h, a, b, gate_scale, H, 48, R);
+        for (int o = 0; o < 48; ++o) CHECK(std::fabs(y_st[(size_t) o] - y_hf[(size_t) map1[(size_t) o]]) == 0.0f);
+    }
+
+    // 4. out_proj: all 6144 columns of lora_a permuted, lora_b invariant.
+    {
+        const std::vector<float> x_v_hf = make_vals(6144, 400u);
+        std::vector<float> x_v_tiled(6144);
+        for (int i = 0; i < 6144; ++i) x_v_tiled[(size_t) i] = x_v_hf[(size_t) map128[(size_t) i]];
+        const std::vector<float> a0 = make_vals((size_t) R * 6144, 401u);
+        const std::vector<float> b0 = make_vals((size_t) H * R, 402u);
+        std::vector<float> a = a0, b = b0;
+        bool reordered = false;
+        CHECK(reorder_gdn_lora_for_gguf(LoopTarget::kGdnOut, geom, R, 6144, H, a, b, err, &reordered));
+        CHECK(reordered);
+        CHECK(b == b0);
+        const std::vector<float> y_hf = matvec_lora(x_v_hf, a0, b0, gate_scale, 6144, H, R);
+        const std::vector<float> y_st = matvec_lora(x_v_tiled, a, b, gate_scale, 6144, H, R);
+        for (int o = 0; o < H; ++o) CHECK(std::fabs(y_st[(size_t) o] - y_hf[(size_t) o]) < 1e-4f);
+    }
+
+    // 5. Non-GDN targets remain bit-identical.
+    for (LoopTarget tgt : {LoopTarget::kQsaQ, LoopTarget::kQsaV, LoopTarget::kMoeGate, LoopTarget::kShGate}) {
+        const std::vector<float> a0 = make_vals((size_t) R * H, 501u);
+        const std::vector<float> b0 = make_vals((size_t) 512 * R, 502u);
+        std::vector<float> a = a0, b = b0;
+        bool reordered = true;
+        CHECK(reorder_gdn_lora_for_gguf(tgt, geom, R, H, 512, a, b, err, &reordered));
+        CHECK(!reordered);
+        CHECK(a == a0);
+        CHECK(b == b0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -337,6 +473,7 @@ int main() {
     test_loop_cache_keys();
     test_cache_and_spill_isolation();
     test_sidecar_parser();
+    test_vhead_reorder();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

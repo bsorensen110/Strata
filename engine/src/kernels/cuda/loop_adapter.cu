@@ -1,4 +1,5 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/loop_adapter_detail.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -616,8 +618,9 @@ const char* target_suffix(LoopTarget t) {
 }
 
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
-                        const std::string& pfx, float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot,
-                        LoopLoraPair& dst, std::string& err) {
+                        const std::string& pfx, LoopTarget target, const detail::GdnVheadGeometry& vhead_geom,
+                        float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot, LoopLoraPair& dst,
+                        std::string& err, int* reordered_count = nullptr) {
     auto ita = tensors.find(pfx + ".lora_a");
     auto itb = tensors.find(pfx + ".lora_b");
     if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
@@ -634,6 +637,14 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
         err = "loop_adapter: unsupported LoRA rank " + std::to_string(rank) + " for " + pfx;
         return false;
     }
+    std::vector<float> a_buf = ta.data;
+    std::vector<float> b_buf = tb.data;
+    bool did_reorder = false;
+    if (!detail::reorder_gdn_lora_for_gguf(target, vhead_geom, rank, in_dim, out_dim, a_buf, b_buf, err,
+                                           &did_reorder)) {
+        return false;
+    }
+    if (did_reorder && reordered_count != nullptr) ++(*reordered_count);
     const float scale = (lora_alpha > 0.0f) ? (lora_alpha / (float) rank) : 1.0f;
     std::vector<float> gate((size_t) rank, 1.0f);
     if (per_pass && p_idx >= 0 && rem_idx >= 0) {
@@ -654,10 +665,10 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     for (int o = 0; o < out_dim; ++o) {
         for (int r = 0; r < rank; ++r) {
             b_eff[(size_t) o * (size_t) rank + (size_t) r] =
-                tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
+                b_buf[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
         }
     }
-    dst.a = st.upload_f32(ta.data, err);
+    dst.a = st.upload_f32(a_buf, err);
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
@@ -911,10 +922,24 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
     }
 
+    const detail::GdnVheadGeometry vhead_geom{
+        (int) strata::core::kCompiledGeometry.ssm_k_heads,
+        (int) strata::core::kCompiledGeometry.ssm_v_heads,
+        (int) strata::core::kCompiledGeometry.ssm_state_size,
+    };
+    const bool vhead_selfcheck = []() {
+        const char* e = std::getenv("STRATA_LOOP_VHEAD_SELFCHECK");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (vhead_selfcheck) {
+        if (!detail::verify_vhead_reorder_selfcheck(vhead_geom, err)) { st.reset(); return false; }
+    }
+
     // 3. Core per-pass LoRAs
     const size_t n_tgt = (size_t) LoopTarget::kCount;
     st.core_loras.resize((size_t) extra_p * (size_t) core_len * n_tgt);
     int total_hooks = 0;
+    int reordered_tensors = 0;
     int max_in_dim = (int) cfg.n_embd;
     for (int p = 1; p < num_passes; ++p) {
         const int p_idx = p - 1;
@@ -924,8 +949,9 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
                 LoopLoraPair& dst =
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
-                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
-                                        rem_idx, per_pass_cond, max_slot, dst, err)) {
+                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), (LoopTarget) t, vhead_geom,
+                                        cfg.lora_alpha, p_idx, rem_idx, per_pass_cond, max_slot, dst, err,
+                                        &reordered_tensors)) {
                     st.reset();
                     return false;
                 }
@@ -945,8 +971,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const std::string cpfx = "coda." + std::to_string(j) + ".";
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
-            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
-                                    max_slot, dst, err)) {
+            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), (LoopTarget) t, vhead_geom,
+                                    cfg.lora_alpha, -1, -1, false, max_slot, dst, err, &reordered_tensors)) {
                 st.reset();
                 return false;
             }
@@ -954,6 +980,15 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                 ++total_hooks;
                 if (dst.in_dim > max_in_dim) max_in_dim = dst.in_dim;
             }
+        }
+    }
+
+    if (vhead_selfcheck) {
+        static bool logged_sites = false;
+        if (!logged_sites) {
+            logged_sites = true;
+            std::fprintf(stderr, "loop_adapter: vhead selfcheck reordered %d LoRA sites (passes=%d)\n",
+                         reordered_tensors, num_passes);
         }
     }
 
