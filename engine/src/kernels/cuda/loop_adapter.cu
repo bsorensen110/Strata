@@ -1076,11 +1076,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             }
         }
         if (!valid) {
-            if (warn_unread) {
-                std::fprintf(stderr, "loop_adapter: WARN DFlash bridges disabled: incomplete inventory or incompatible shapes");
-                for (const auto& name : missing) std::fprintf(stderr, " %s", name.c_str());
-                std::fprintf(stderr, "\n");
-            }
+            if (warn_unread) std::fprintf(stderr, "%s\n", detail::disabled_dflash_bridges_message(missing).c_str());
         } else {
             const int layers[] = {25, 35, 45};
             for (int i = 0; i < 3; ++i) {

@@ -412,6 +412,12 @@ inline std::vector<std::string> missing_dflash_bridges(const std::set<std::strin
     return missing;
 }
 
+inline std::string disabled_dflash_bridges_message(const std::vector<std::string>& missing) {
+    std::string message = "loop_adapter: WARN DFlash bridges disabled: incomplete inventory or incompatible shapes";
+    for (const auto& name : missing) message += " " + name;
+    return message;
+}
+
 inline void partition_unread_loop_tensors(const std::vector<std::string>& all_names,
                                         const std::set<std::string>& consumed, std::vector<std::string>& bridges,
                                         std::vector<std::string>& other) {
