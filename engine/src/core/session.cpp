@@ -52,6 +52,16 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
 }
 
+#ifdef STRATA_WITH_LOOP
+uint64_t session_loop_extra_bytes(const ModelGeometry& g, int64_t max_cells) {
+    const int64_t interval = std::max<int64_t>(g.qsa_interval, 1);
+    const uint64_t gdn = strata::kernels::loop_extra_gdn_slots(0, g.n_layers, interval);
+    const uint64_t qsa = strata::kernels::loop_extra_qsa_slots(0, g.n_layers, interval);
+    return gdn * gdn_state_floats(g) * sizeof(float) +
+           (g.n_qsa_layers() > 0 ? qsa * qsa_state_bytes(g, max_cells, false) : 0);
+}
+#endif
+
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;

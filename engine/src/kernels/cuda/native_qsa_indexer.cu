@@ -300,6 +300,24 @@ void validate_step_spans(const float* raw, const int32_t* pos_dev, int pos_strid
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
+#ifdef STRATA_WITH_LOOP
+bool native_qsa_indexer_prepare_loop_replay(std::string& err) {
+    auto resolve = [&](auto fn) {
+#if defined(STRATA_USE_HIP)
+        hipFuncAttributes attrs{};
+        const auto e = hipFuncGetAttributes(&attrs, reinterpret_cast<const void*>(fn));
+#else
+        cudaFuncAttributes attrs{};
+        const auto e = cudaFuncGetAttributes(&attrs, fn);
+#endif
+        if (e == cudaSuccess) return true;
+        err = std::string("verify: warm-load loop QSA indexer replay: ") + cudaGetErrorString(e);
+        return false;
+    };
+    // The step count is dynamic; these are the RoPE table and arithmetic variants for every bank.
+    return resolve(append<true>) && resolve(append<false>);
+}
+#endif
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b,

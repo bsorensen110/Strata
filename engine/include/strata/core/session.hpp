@@ -111,6 +111,10 @@ struct SessionState {
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1);
+#ifdef STRATA_WITH_LOOP
+/// Device payload added to a whole session by the loaded adapter, excluding shared RoPE and arena padding.
+uint64_t session_loop_extra_bytes(const ModelGeometry& g, int64_t max_cells);
+#endif
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1);

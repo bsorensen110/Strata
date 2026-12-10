@@ -1,6 +1,9 @@
 #pragma once
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#ifdef STRATA_WITH_LOOP
+#include <string>
+#endif
 
 namespace strata::kernels {
 
@@ -48,6 +51,9 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
                                      const float* gamma, float epsilon,
                                      const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
                                      int64_t max_cells, const RopeScaling& scaling, void* stream);
+#ifdef STRATA_WITH_LOOP
+bool native_qsa_indexer_prepare_loop_replay(std::string& err);
+#endif
 
 // Distinct slots, each owning a contiguous run in raw/position inputs.
 struct QsaIndexerAppendGroups {

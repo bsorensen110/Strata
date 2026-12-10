@@ -186,6 +186,9 @@ public:
     /// Negative `staging_blob_bytes` / `had_gu_any` read `expert_layout()`; non-negative overrides for offline tests.
     static uint64_t arena_bytes(const ModelGeometry& g, const SessionState& ss, int64_t n_vocab, int max_t,
                                 int64_t staging_blob_bytes = -1, int had_gu_any = -1);
+#ifdef STRATA_WITH_LOOP
+    static uint64_t batch_slot_arena_bytes(const ModelGeometry& g, int max_t, size_t slots);
+#endif
     static int64_t staging_blobs_cap() noexcept;
     /// Device tap buffer bytes `init` allocates for `tap_layers`, `max_t` rows, and `[stage_lb, stage_le)`.
     inline static uint64_t tap_bytes(const std::vector<int>& tap_layers, int max_t, int64_t n_embd,

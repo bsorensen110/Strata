@@ -7035,6 +7035,16 @@ int64_t Verifier::batch_qsa_stride() const {
     return n;
 }
 
+#ifdef STRATA_WITH_LOOP
+uint64_t Verifier::batch_slot_arena_bytes(const ModelGeometry& g, int max_t, size_t slots) {
+    const int64_t nQ = g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
+    const uint64_t commit = ((uint64_t) slots * (2 + max_t) * sizeof(int32_t) + 255) & ~255ull;
+    const uint64_t tail = (uint64_t) slots * std::max<int64_t>(nQ, 1) *
+                          (shapes_of(g).idx_block - 1) * g.idx_key_dim * sizeof(float);
+    return commit + tail;
+}
+#endif
+
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
@@ -7085,20 +7095,21 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                                  "STRATA_BATCH_SELF_COMMIT=1 for the one-row fast path\n");
     }
 #endif
-    const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
-    int64_t nQ = g_->n_qsa_layers();
+    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
 #ifdef STRATA_WITH_LOOP
-    nQ += strata::kernels::loop_extra_qsa_slots(0, g_->n_layers, g_->qsa_interval);
+    const uint64_t bytes = batch_slot_arena_bytes(*g_, max_t_, slots.size());
+#else
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
+    const uint64_t bytes = a + (uint64_t) S * std::max<int64_t>(g_->n_qsa_layers(), 1) * TS * 4;
 #endif
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
         return false;
     }
-    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    if (cudaMalloc(&d, bytes) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }

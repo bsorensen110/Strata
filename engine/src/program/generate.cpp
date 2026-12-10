@@ -163,6 +163,7 @@
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
+#include "strata/program/loop_batch_budget.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
 #include "strata/program/gpu_report.hpp"
@@ -4018,10 +4019,15 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
 // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
 static bool g_deterministic = false;
 
+class LoopBatchStartupError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
+static int engine_main(int argc, char** argv) try {   // main() is at the end of this file (#3431)
 #else
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
 #endif
     namespace hot_mirror = strata::core::seabraid_hot_mirror;
     const char* mirror_env = std::getenv("SEABRAID_STRATA_HOT_MIRROR");
@@ -9002,12 +9008,13 @@ int main(int argc, char** argv) {
     const bool loop_batch = strata::kernels::loop_adapter().loaded() && o.serve && o.batch >= 2;
     if (loop_batch) {
         if (o.batch > strata::kernels::kLoopBatchSlotLimit)
-            throw std::runtime_error("strata generate: --loop-adapter with --batch supports at most 64 slots");
+            throw LoopBatchStartupError("--loop-adapter with --batch supports at most 64 slots");
         if (!stages.empty() || split_same)
-            throw std::runtime_error("strata generate: --loop-adapter with --batch requires a single-device verifier (no layer split)");
+            throw LoopBatchStartupError("--loop-adapter with --batch requires a single-device verifier (no layer split)");
         std::string why;
-        if (!strata::kernels::loop_adapter_prepare_batch(why) || !strata::kernels::gdn_prepare_loop_replay(why))
-            throw std::runtime_error(why);
+        if (!strata::kernels::loop_adapter_prepare_batch(why) || !strata::kernels::gdn_prepare_loop_replay(why) ||
+            !strata::kernels::native_qsa_indexer_prepare_loop_replay(why))
+            throw LoopBatchStartupError(why);
     }
 #endif
     const bool concurrent_read_enabled = [&] {
@@ -9223,6 +9230,23 @@ int main(int argc, char** argv) {
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
+#ifdef STRATA_WITH_LOOP
+    constexpr const char* loop_fit_hint =
+        "lower --kv-resident, --max-context or --batch; keep --vram-reserve-mib headroom for graphs";
+    auto loop_reserve_bytes = [&] { return (uint64_t) std::max(o.vram_reserve_mib, 0) << 20; };
+    auto assert_loop_layout = [&](uint64_t available, uint64_t reserve, int count, bool carved) {
+        const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K);
+        if (strata::program::loop_batch_layout_fits(available, reserve, bytes, carved ? 0 : (uint64_t) count)) return;
+        const uint64_t extra = strata::core::session_loop_extra_bytes(g, o.max_context);
+        char msg[512];
+        std::snprintf(msg, sizeof msg, "loop batch VRAM does not fit: %d slot(s) at %.1f MiB each "
+                      "(%.1f MiB extra pass state total), %.1f MiB reserved, %.1f MiB available%s; %s",
+                      count, (double) bytes / 1048576.0, (double) extra * count / 1048576.0,
+                      (double) reserve / 1048576.0, (double) available / 1048576.0,
+                      carved ? " after allocating slots" : "", loop_fit_hint);
+        throw LoopBatchStartupError(msg);
+    };
+#endif
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
@@ -9296,12 +9320,21 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on_k(dev);
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
             if (k == 0) bytes0 = bytes;
+#ifdef STRATA_WITH_LOOP
+            if (loop_batch && fit > 0)
+                assert_loop_layout(strata::core::device_free_bytes(), loop_reserve_bytes(), fit, false);
+#endif
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
                 if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_batch)
+                        throw LoopBatchStartupError("loop batch VRAM/host state allocation failed for slot " +
+                                                    std::to_string(b) + "; " + loop_fit_hint);
+#endif
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
@@ -9580,6 +9613,11 @@ int main(int argc, char** argv) {
                 for (int b = 0; b < o.batch; ++b) {
                     auto d = std::make_unique<strata::core::Dflash2Drafter>();
                     if (!d->clone_alloc(df2, e2)) {
+#ifdef STRATA_WITH_LOOP
+                        if (loop_batch)
+                            throw LoopBatchStartupError("loop batch DFlash2 slot " + std::to_string(b) + ": " +
+                                                        e2 + "; " + loop_fit_hint);
+#endif
                         std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: slot %d drafter: %s%s\n", b, e2.c_str(), vram_free_note().c_str());
                         return 1;
                     }
@@ -9638,9 +9676,9 @@ int main(int argc, char** argv) {
     }
 #ifdef STRATA_WITH_LOOP
     if (loop_batch && o.batch > 0 && o.prompt_cache > 0 && !o.mtp.empty() && slot_mtp.empty())
-        throw std::runtime_error(batch_df2
-            ? "strata generate: loop batch prompt caching needs --draft-fallback none with DFlash2 (no per-slot MTP K/V)"
-            : "strata generate: loop batch prompt caching with MTP needs --batch-mtp (no per-slot MTP K/V)");
+        throw LoopBatchStartupError(batch_df2
+            ? "loop batch prompt caching needs --draft-fallback none with DFlash2 (no per-slot MTP K/V)"
+            : "loop batch prompt caching with MTP needs --batch-mtp (no per-slot MTP K/V)");
 #endif
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
@@ -10420,6 +10458,23 @@ int main(int argc, char** argv) {
     bool wddm_discrete = false;
     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
+#ifdef STRATA_WITH_LOOP
+    const uint64_t loop_slot_arena = loop_batch && o.batch > 0
+        ? strata::core::Verifier::batch_slot_arena_bytes(g, batch_max_t(), (size_t) o.batch) : 0;
+    if (loop_batch && o.batch > 0) {
+        if (g_warm_thr.joinable()) g_warm_thr.join();
+        uint64_t late = loop_slot_arena + ((uint64_t) owned_prefill_mib() << 20);
+        if (!o.mtp.empty() && native_head.loaded())
+            late += mtp.bind_bytes(native_head.row_bytes(), n_vocab);
+        for (const auto& d : slot_mtp) late += d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && native_head.loaded())
+            late += (uint64_t) df2_late_bytes(native_head, ss, 0, g.n_layers, false).total();
+#endif
+        // Slot sessions and drafter clones are already deducted from the available bytes.
+        assert_loop_layout(strata::core::device_free_bytes(), loop_reserve_bytes() + late, o.batch, true);
+    }
+#endif
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -10542,6 +10597,9 @@ int main(int argc, char** argv) {
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#ifdef STRATA_WITH_LOOP
+        mtp_bind += (int64_t) loop_slot_arena;
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded())
             mtp_bind += df2_late_bytes(native_head, ss, 0, g.n_layers, false).total();
@@ -31102,6 +31160,9 @@ int main(int argc, char** argv) {
     cudaFree(sbuf);
     cudaFree(arena);
     return 0;
+} catch (const LoopBatchStartupError& e) {
+    std::fprintf(stderr, "strata generate: %s\n", e.what());
+    return 1;
 }
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
