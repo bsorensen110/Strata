@@ -106,7 +106,7 @@ interaction was performed.
 
 ```text
  REPORT.md                                          | 129 +++++++++++++++++++++
- docs/DFLASH_BRIDGES.md                             |  58 ++++++++++
+ docs/DFLASH_BRIDGES.md                             |  58 +++++++++
  engine/include/strata/core/verify.hpp              |   5 +-
  engine/include/strata/kernels/loop_adapter.hpp     |   3 +
  .../include/strata/kernels/loop_adapter_detail.hpp |  28 ++++-
