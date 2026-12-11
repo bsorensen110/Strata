@@ -360,6 +360,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     enable_testing()
     add_executable(batch_admit_merge_test tests/core/batch_admit_merge_test.cpp)
     target_include_directories(batch_admit_merge_test PRIVATE include)
+    # dflash2.hpp pulls session.hpp -> <cuda_runtime.h>; link strata_engine so the
+    # hip_compat shim dir lands on the include path (same as dflash2_size_test).
+    target_link_libraries(batch_admit_merge_test PRIVATE strata_engine)
     add_test(NAME batch_admit_merge_test COMMAND batch_admit_merge_test)
     set_tests_properties(batch_admit_merge_test PROPERTIES TIMEOUT 60)
   endif()
