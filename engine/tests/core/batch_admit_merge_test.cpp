@@ -1,4 +1,5 @@
 #include "strata/core/batch_admit_merge.hpp"
+#include "strata/core/dflash2.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -81,10 +82,11 @@ int main() {
           "slot_ckpt_move=false disables checkpoint move");
 
     // 7. dflash2_ring_copy_slots clamps copy width to [0, k_ring].
-    check(dflash2_ring_copy_slots(0, 2064) == 0, "empty ring copies 0 slots");
-    check(dflash2_ring_copy_slots(62, 2064) == 62, "62-token conversation copies only 62 of 2064 ring slots");
-    check(dflash2_ring_copy_slots(274, 2064) == 274, "274-token solo handoff copies only 274 of 2064 ring slots");
-    check(dflash2_ring_copy_slots(4712, 2064) == 2064, "wrapped ring copies full 2064 slots");
+    constexpr int ring_slots = Dflash2Drafter::kRing;
+    check(dflash2_ring_copy_slots(0, ring_slots) == 0, "empty ring copies 0 slots");
+    check(dflash2_ring_copy_slots(62, ring_slots) == 62, "62-token conversation copies only its written slots");
+    check(dflash2_ring_copy_slots(274, ring_slots) == 274, "274-token solo handoff copies only its written slots");
+    check(dflash2_ring_copy_slots(4712, ring_slots) == ring_slots, "wrapped ring copies full capacity");
 
     // 8. should_evict_batch_graph_for_vram prevents ROCm <512 MiB GTT paging (#2065).
     const size_t mib = 1024ULL * 1024ULL;

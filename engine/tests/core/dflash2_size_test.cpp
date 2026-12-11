@@ -36,6 +36,14 @@ void set_env_var(const char* name, const char* val) {
 #endif
 }
 
+void unset_env_var(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -43,7 +51,32 @@ int main() {
     set_env_var("HIP_VISIBLE_DEVICES", "-1");
     set_env_var("STRATA_DF2_HEAD", "1");
 
-    // 1. Slot/row/logits-row sizing rules for parent (blob_shared=false) and clones (blob_shared=true).
+    // 1. Configure-time ring sizing: pack default, shrink-only override and widened override.
+    Dflash2Drafter default_df2;
+    unset_env_var("STRATA_DF2_WINDOW");
+    check(default_df2.configure_window(2048), "configure default pack window");
+    check_eq_u64((uint64_t) default_df2.window(), 2048, "default window from pack");
+    check_eq_u64((uint64_t) default_df2.ring_slots(), (uint64_t) default_df2.window() + 16,
+                 "default ring is window + 16");
+
+    Dflash2Drafter shrink_df2;
+    set_env_var("STRATA_DF2_WINDOW", "512");
+    check(shrink_df2.configure_window(2048), "configure shrink override");
+    check_eq_u64((uint64_t) shrink_df2.window(), 512, "shrink override window");
+    check_eq_u64((uint64_t) shrink_df2.ring_slots(), (uint64_t) shrink_df2.window() + 16,
+                 "shrink ring is window + 16");
+
+    Dflash2Drafter widen_df2;
+    set_env_var("STRATA_DF2_WINDOW", "8192");
+    check(widen_df2.configure_window(2048), "configure widen override");
+    check_eq_u64((uint64_t) widen_df2.window(), 8192, "widen override window");
+    check_eq_u64((uint64_t) widen_df2.ring_slots(), (uint64_t) widen_df2.window() + 16,
+                 "widen ring is window + 16");
+    check_eq_u64((uint64_t) Dflash2Drafter::kRing, (uint64_t) Dflash2Drafter::kMaxWindow + 16,
+                 "compile-time ring is max window + 16");
+    unset_env_var("STRATA_DF2_WINDOW");
+
+    // 2. Slot/row/logits-row sizing rules for parent (blob_shared=false) and clones (blob_shared=true).
     check_eq_u64(Dflash2Drafter::effective_batch_slots(0, false), 1, "eff slots batch=0 parent");
     check_eq_u64(Dflash2Drafter::effective_batch_slots(1, false), 1, "eff slots batch=1 parent");
     check_eq_u64(Dflash2Drafter::effective_batch_slots(2, false), (uint64_t) Dflash2Drafter::kBatchMaxSlots,
@@ -70,6 +103,7 @@ int main() {
     Dflash2Drafter::BufferShape solo_shape;
     solo_shape.batch_slots = 1;
     solo_shape.blob_shared = false;
+    solo_shape.window = default_df2.window();
 
     Dflash2Drafter::BufferShape batch_shape = solo_shape;
     batch_shape.batch_slots = 8;
@@ -93,6 +127,16 @@ int main() {
         check_eq_u64(batch.total_alloc - solo.total_alloc,
                      (batch.row_buffers - solo.row_buffers) + batch.batch_only,
                      "exact delta equals row_buffers delta plus batch_only");
+
+        Dflash2Drafter::BufferShape wide_shape = solo_shape;
+        wide_shape.window = widen_df2.window();
+        const auto wide = Dflash2Drafter::alloc_breakdown(wide_shape, ring_elem);
+        const uint64_t slot_delta = (uint64_t) (wide_shape.window - solo_shape.window);
+        check_eq_u64(wide.ring_buffers - solo.ring_buffers,
+                     2ull * (uint64_t) solo_shape.L * (uint64_t) solo_shape.NKV * (uint64_t) solo_shape.HD *
+                             (uint64_t) ring_elem * slot_delta +
+                         sizeof(uint64_t) * slot_delta,
+                     "ring VRAM breakdown follows window-derived slots");
 
         const uint64_t saved_alloc = batch.total_alloc - solo.total_alloc;
         if (ring_elem == 4) {
@@ -120,7 +164,6 @@ int main() {
     }
 
     // 3. Default-constructed drafter reflects solo parent defaults and bind_bytes matches logits_bytes.
-    Dflash2Drafter default_df2;
     check_eq_u64(default_df2.alloc_slots(), 1, "default alloc_slots == 1");
     check_eq_u64(default_df2.alloc_rows(), (uint64_t) Dflash2Drafter::kRows, "default alloc_rows == 8");
     check_eq_u64(default_df2.logits_rows(), (uint64_t) Dflash2Drafter::kDrafts, "default logits_rows == 7");

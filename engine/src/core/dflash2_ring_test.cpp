@@ -86,11 +86,12 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
 // bytes of slot s of layer l: K and V, n_kv_heads x 128 floats
 bool slot_equal(const Dflash2Drafter& d, const std::vector<float>& a, const std::vector<float>& b, int slot) {
     const int nkv = d.n_kv_heads(), nl = d.n_layers();
-    const size_t per = (size_t) Dflash2Drafter::kRing * (size_t) nkv * 128;
+    const size_t ring_slots = (size_t) d.ring_slots();
+    const size_t per = ring_slots * (size_t) nkv * 128;
     for (int l = 0; l < nl; ++l)
         for (int kv = 0; kv < 2; ++kv)
             for (int h = 0; h < nkv; ++h) {
-                const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
+                const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * ring_slots + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
     return true;
@@ -102,10 +103,11 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     std::vector<int64_t> tags;
     std::string err;
     if (!d.debug_ring(now, tags, err)) { std::printf("debug_ring: %s\n", err.c_str()); return 1 << 20; }
+    const int ring_slots = d.ring_slots();
     int bad = 0;
     *wrong_tag = 0;
     for (int64_t p = lo; p < hi; ++p) {
-        const int slot = (int) (p % Dflash2Drafter::kRing);
+        const int slot = (int) (p % ring_slots);
         if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
         if (!slot_equal(d, now, ref, slot)) ++bad;
     }
@@ -115,6 +117,7 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: dflash2_ring_test PACK [device]\n"); return 2; }
+    unset_env("STRATA_DF2_WINDOW");
     const int device = argc > 2 ? std::atoi(argv[2]) : 0;
     const bool log_off_run = std::getenv("STRATA_DF2_RING_LOG") != nullptr && std::getenv("STRATA_DF2_RING_LOG")[0] == '0';
     cudaSetDevice(device);
@@ -150,7 +153,7 @@ int main(int argc, char** argv) {
             check(bad > 0, "log off: the overwritten part of the window is blank (the defect this fixes)");
         } else {
             check(bad == 0, "every slot of [n - 2047, resume) holds its row, bitwise the original update's");
-            check(d.last_rebuilt == (P + 600 - Dflash2Drafter::kRing) - (N - 2047), "only the overwritten slots were rebuilt (the others were already right)");
+            check(d.last_rebuilt == (P + 600 - d.ring_slots()) - (N - 2047), "only the overwritten slots were rebuilt (the others were already right)");
             check(!cold, "not cold");
         }
         // the ring must go on working: feed the prompt's remaining rows and a decode row, no stray tags

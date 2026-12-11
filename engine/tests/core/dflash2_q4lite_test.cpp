@@ -263,7 +263,7 @@ void graph(const std::filesystem::path& dir, Shape s) {
     std::vector<float> before, after;
     std::vector<int64_t> tags;
     require(d.debug_ring(before, tags, err), err);
-    require(d.context(taps.p, 1, d.kRing, err), err); // overwrite slot zero, then rebuild it from the log
+    require(d.context(taps.p, 1, d.ring_slots(), err), err); // overwrite slot zero, then rebuild it from the log
     bool cold = false;
     require(d.begin_request(tokens.data(), ctx, ctx, &cold) && !cold && d.last_rebuilt == 1, "ring log rebuild failed");
     require(d.debug_ring(after, tags, err), err);
@@ -281,9 +281,9 @@ int main(int argc, char** argv) {
         const bool tc = !env || env[0] != '0';
         for (Shape s : {flash, qwen4}) {
             for (bool causal : {false, true}) {
-                attention(s, 0, 2048, 2064, tc, causal);
+                attention(s, 0, 2048, Dflash2Drafter::kRing, tc, causal);
                 attention(s, 97, 19, 32, tc, causal);
-                attention(s, 2183, 2048, 2064, tc, causal);
+                attention(s, 2183, 2048, Dflash2Drafter::kRing, tc, causal);
             }
             if (argc > 1) graph(argv[1], s);
         }
