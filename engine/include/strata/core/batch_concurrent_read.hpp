@@ -7,6 +7,9 @@ namespace strata::core::batch_concurrent_read {
 struct Startup {
     bool batch = false;
     bool remote_compute = false;
+    int d4_mode = 0;
+    bool loop_batch = false;
+    bool loop_contexts_ready = false;
     bool single_stage_lead = false;
     bool no_peer = false;
     bool exactly_one_named_helper = false;
@@ -24,7 +27,7 @@ struct Startup {
 
 inline bool startup_allowed(const Startup& s, std::string& err) {
     err.clear();
-    if (!s.batch || !s.remote_compute) return true;
+    if (!s.batch || (!s.remote_compute && s.d4_mode == 0)) return true;
     if (s.mtp_selected) err = "does not support a selected MTP drafter";
     else if (s.batch_mtp) err = "does not support batch MTP proposals";
     else if (!s.elastic_kv_off) err = "disable elastic KV (--vram-elastic)";
@@ -36,6 +39,7 @@ inline bool startup_allowed(const Startup& s, std::string& err) {
     else if (!s.concurrent_read_enabled) err = "set STRATA_BATCH_CONCURRENT_READ=1";
     else if (!s.no_prefill_borrow && !s.concurrent_borrow) err = "pass --no-prefill-borrow";
     else if (s.batch_df2 && !s.prompt_df2_ready) err = "requires a prepared prompt DFlash2 clone";
+    else if (s.loop_batch && !s.loop_contexts_ready) err = "requires eager, isolated loop-adapter contexts";
     else return true;
     err = "batch with STRATA_PREFILL_REMOTE_COMPUTE requires Path 2: " + err;
     return false;

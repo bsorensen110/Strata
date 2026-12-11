@@ -35,6 +35,32 @@ enum class LoopTarget : int {
     kCount = 15,
 };
 
+enum class LoopAdapterRole : int { Verifier = 0, Prefill = 1 };
+
+inline constexpr LoopAdapterRole prefill_loop_role(bool loop_batch, bool concurrent_read_enabled) noexcept {
+    return loop_batch && concurrent_read_enabled ? LoopAdapterRole::Prefill : LoopAdapterRole::Verifier;
+}
+
+inline constexpr int loop_adapter_role_index(LoopAdapterRole role) noexcept {
+    return static_cast<int>(role);
+}
+
+// Two rank buffers, two HC workspaces, an RMS workspace, and FP16 staging.
+inline constexpr uint64_t loop_adapter_role_scratch_bytes(int64_t hc, int64_t hc_dim,
+                                                          int64_t max_f16_in_dim) noexcept {
+    return (uint64_t{2} * 256 * 128 + uint64_t{2} * 256 * static_cast<uint64_t>(hc_dim) +
+            256 * static_cast<uint64_t>(hc) + 256 * static_cast<uint64_t>(max_f16_in_dim)) *
+           sizeof(float);
+}
+
+inline constexpr bool loop_adapter_roles_are_distinct(LoopAdapterRole a, LoopAdapterRole b) noexcept {
+    return a != b;
+}
+
+inline bool loop_adapter_contexts_are_separate(const void* verifier, const void* prefill) noexcept {
+    return verifier != nullptr && prefill != nullptr && verifier != prefill;
+}
+
 /// think_start_id value that selects the "sticky close" gate of the dual-coda format: the per-token flag is 1 from the
 /// first `</think>` token (inclusive) to the end of the sequence (the trainer's `cumsum(ids == 248069) > 0`).
 constexpr int32_t kLoopStickyClose = -2;
@@ -131,7 +157,8 @@ void loop_adapter_set_coda(const std::string& sel);
 /// loop_lora_add for the dual-coda hooks (kAttn / kMlp): on a coda layer the LoRA delta of row t is scaled by
 /// `flag[t] > 0.5 ? cd_omega[layer - core_end] : 1` (flag = the after-</think> per-token vector, device, [n_tok]).
 void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
-                         int n_tok, void* stream, const float* flag);
+                         int n_tok, void* stream, const float* flag,
+                         LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
@@ -141,7 +168,9 @@ bool loop_adapter_replicate(std::string& err);
 void loop_adapter_free();
 
 // Resolve the loop module before the expert cache fills VRAM; batch capture uses its preloaded custom kernels.
-bool loop_adapter_prepare_batch(std::string& err);
+bool loop_adapter_prepare_batch(std::string& err, bool with_concurrent_prefill = false);
+bool loop_adapter_role_context_ready(LoopAdapterRole role);
+bool loop_adapter_concurrent_contexts_ready();
 void loop_adapter_batch_capture(bool active);
 
 inline bool loop_batch_active(bool loaded, int passes) { return loaded && passes > 1; }
@@ -281,26 +310,28 @@ inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass 
 }
 
 /// Adapt copied DFlash output taps in place. `rows` are separated by `stride` floats.
-void loop_dflash_bridge(float* taps, int64_t stride, int n_rows, int layer, void* stream);
+void loop_dflash_bridge(float* taps, int64_t stride, int n_rows, int layer, void* stream,
+                        LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).
 /// `anchor`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `m_prev`).
 void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out, int pass_idx, int n_tok,
-                          void* stream);
+                          void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// 4-stream HCCrossPassMixer for `pass_idx = pass - 1`, `core_step = 0 .. core_len - 1`.
 /// `x`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `x`).
 void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pass_idx, int core_step, int n_tok,
-                           void* stream);
+                           void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// Add LoRA delta `y += (x @ A^T) @ B_eff^T` for `n_tok` rows with arbitrary input/output row strides.
 /// No-op if no LoRA is registered for `(pass, layer, target)`.
 void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
-                   int n_tok, void* stream);
+                   int n_tok, void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// Same as `loop_lora_add`, reading IEEE FP16 (`uint16_t`) activations `x_f16` (used by prefill GEMM path).
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
-                       LoopTarget target, int n_tok, void* stream);
+                       LoopTarget target, int n_tok, void* stream,
+                       LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// Batched GDN alpha/beta epilogue for `n_tok` rows:
 ///   gate_out[t, h] = softplus(alpha[t, h] + dt[h]) * ssm_a[h]
@@ -309,11 +340,12 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
                           float* gate_out, float* beta_out, int hv, int n_tok, void* stream);
 
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
-void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
+void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream,
+                    LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 /// CUDA-graph-safe per-token ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]`.
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
-                            int n_tok, void* stream);
+                            int n_tok, void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
 
 }  // namespace strata::kernels

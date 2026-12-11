@@ -21,12 +21,14 @@ bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t
 
 bool loop_adapter_replicate(std::string&) { return true; }
 
-void loop_dflash_bridge(float*, int64_t, int, int, void*) {
+void loop_dflash_bridge(float*, int64_t, int, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_dflash_bridge: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
 void loop_adapter_free() {}
-bool loop_adapter_prepare_batch(std::string&) { return true; }
+bool loop_adapter_prepare_batch(std::string&, bool) { return true; }
+bool loop_adapter_role_context_ready(LoopAdapterRole) { return false; }
+bool loop_adapter_concurrent_contexts_ready() { return false; }
 void loop_adapter_batch_capture(bool) {}
 
 int64_t loop_extra_gdn_slots(int64_t, int64_t, int64_t) { return 0; }
@@ -53,25 +55,26 @@ bool loop_split_cyclic(const std::vector<int64_t>&) { return false; }
 
 std::vector<LoopVisit> build_loop_itinerary(int64_t, int64_t, const std::vector<int64_t>&) { return {}; }
 
-void loop_workspace_entry(const float*, const float*, float*, int, int, void*) {
+void loop_workspace_entry(const float*, const float*, float*, int, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_workspace_entry: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
-void loop_cross_pass_mixer(const float*, const float*, float*, int, int, int, void*) {
+void loop_cross_pass_mixer(const float*, const float*, float*, int, int, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_cross_pass_mixer: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
-void loop_lora_add(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*) {
+void loop_lora_add(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_lora_add: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
 void loop_adapter_set_coda(const std::string&) {}
 
-void loop_lora_add_gated(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*, const float*) {
+void loop_lora_add_gated(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*, const float*,
+                         LoopAdapterRole) {
     throw std::runtime_error("loop_lora_add_gated: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
-void loop_lora_add_f16(const uint16_t*, int, float*, int, int, int64_t, LoopTarget, int, void*) {
+void loop_lora_add_f16(const uint16_t*, int, float*, int, int, int64_t, LoopTarget, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_lora_add_f16: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
@@ -79,11 +82,11 @@ void loop_gdn_ab_epilogue(const float*, const float*, const float*, const float*
     throw std::runtime_error("loop_gdn_ab_epilogue: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
-void loop_cd_hidden(const float*, const float*, float*, float, int, void*) {
+void loop_cd_hidden(const float*, const float*, float*, float, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_cd_hidden: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
-void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, int, void*) {
+void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_cd_hidden_per_tok: --loop-adapter is only supported on CUDA/HIP builds");
 }
 

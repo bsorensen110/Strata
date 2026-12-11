@@ -45,6 +45,14 @@ class RemoteExpertOpt;
 ///                  --prefill-tokens host RAM is then unused (reclaiming it means restarting the helper with 0).
 enum class D4PfMode : int { Off = 0, Model = 1, Always = 2, NoCompute = 3 };
 
+inline constexpr bool d4_path2_admission_required(D4PfMode mode) noexcept {
+    return mode != D4PfMode::Off;
+}
+
+inline constexpr bool d4_prompt_compute_enabled(D4PfMode mode) noexcept {
+    return mode == D4PfMode::Model || mode == D4PfMode::Always;
+}
+
 inline constexpr D4PfMode d4_pf_mode_from_env(int raw) noexcept {
     switch (raw) {
         case 0: return D4PfMode::Off;

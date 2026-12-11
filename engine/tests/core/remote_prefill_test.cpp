@@ -311,11 +311,20 @@ int main() {
     {
         using strata::core::D4PfMode;
         using strata::core::d4_pf_mode_from_env;
+        using strata::core::d4_path2_admission_required;
+        using strata::core::d4_prompt_compute_enabled;
         using strata::core::RemotePrefillTestAccess;
         CHECK(d4_pf_mode_from_env(0) == D4PfMode::Off);
         CHECK(d4_pf_mode_from_env(1) == D4PfMode::Model);
         CHECK(d4_pf_mode_from_env(2) == D4PfMode::Always);
         CHECK(d4_pf_mode_from_env(3) == D4PfMode::NoCompute);
+        CHECK(!d4_path2_admission_required(D4PfMode::Off));
+        CHECK(d4_path2_admission_required(D4PfMode::Model));
+        CHECK(d4_path2_admission_required(D4PfMode::Always));
+        CHECK(d4_path2_admission_required(D4PfMode::NoCompute));
+        CHECK(d4_prompt_compute_enabled(D4PfMode::Model));
+        CHECK(d4_prompt_compute_enabled(D4PfMode::Always));
+        CHECK(!d4_prompt_compute_enabled(D4PfMode::NoCompute));
         CHECK(d4_pf_mode_from_env(4) == D4PfMode::Model);
         CHECK(d4_pf_mode_from_env(99) == D4PfMode::Model);
         CHECK(d4_pf_mode_from_env(-1) == D4PfMode::Model);

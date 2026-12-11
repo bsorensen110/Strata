@@ -149,6 +149,26 @@ void test_loop_cache_keys() {
 }
 
 void test_loop_batch_mode_and_budget() {
+    using strata::kernels::LoopAdapterRole;
+    using strata::kernels::prefill_loop_role;
+    using strata::kernels::loop_adapter_role_index;
+    using strata::kernels::loop_adapter_roles_are_distinct;
+    using strata::kernels::loop_adapter_role_scratch_bytes;
+    using strata::kernels::loop_adapter_contexts_are_separate;
+    int verifier_context = 0, prefill_context = 0;
+    CHECK(loop_adapter_role_index(LoopAdapterRole::Verifier) == 0);
+    CHECK(loop_adapter_role_index(LoopAdapterRole::Prefill) == 1);
+    CHECK(prefill_loop_role(false, false) == LoopAdapterRole::Verifier);
+    CHECK(prefill_loop_role(false, true) == LoopAdapterRole::Verifier);
+    CHECK(prefill_loop_role(true, false) == LoopAdapterRole::Verifier);
+    CHECK(prefill_loop_role(true, true) == LoopAdapterRole::Prefill);
+    CHECK(loop_adapter_roles_are_distinct(LoopAdapterRole::Verifier, LoopAdapterRole::Prefill));
+    CHECK(loop_adapter_contexts_are_separate(&verifier_context, &prefill_context));
+    CHECK(!loop_adapter_contexts_are_separate(&verifier_context, &verifier_context));
+    CHECK(!loop_adapter_contexts_are_separate(nullptr, &prefill_context));
+    CHECK(loop_adapter_role_scratch_bytes(4, 10240, 0) == 21237760);
+    CHECK(loop_adapter_role_scratch_bytes(4, 10240, 8192) == 21237760 + 1024 * 8192);
+
     using strata::kernels::loop_batch_active;
     CHECK(!loop_batch_active(false, 2));
     CHECK(!loop_batch_active(true, 1));   // T=1 must select the stock batch bank even with an adapter loaded.

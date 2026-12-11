@@ -392,8 +392,9 @@ PrefillChoice RemoteExperts::prefill_choose(int64_t tokens, bool stream_all, int
     // Once 20k picks have been served, the expert process's own service time per pick replaces the pick rate AND the wire
     // term (its service time includes its copies in and out): measured beats estimated.
     const seabraid::Header* h = bl_->header();
-    if (pf_picks_ >= 20000 && h->pf_svc_ns > 0) {
-        c.pick_rate = (double) pf_picks_ / ((double) h->pf_svc_ns * 1e-9);
+    const uint64_t pf_svc_ns = seabraid::pf_service_ns_load(h);
+    if (pf_picks_ >= 20000 && pf_svc_ns > 0) {
+        c.pick_rate = (double) pf_picks_ / ((double) pf_svc_ns * 1e-9);
         c.wire_Bps = 1e30;
     }
     PrefillChoice r = prefill_cost(c);

@@ -1,6 +1,7 @@
 #include "strata/core/batch_concurrent_read.hpp"
 
 #include <cstdio>
+#include <initializer_list>
 #include <string>
 
 int main() {
@@ -27,6 +28,33 @@ int main() {
         std::fprintf(stderr, "valid Path 2 + batch_df2 admission failed: %s\n", err.c_str());
         return 1;
     }
+    s.remote_compute = false;
+    s.loop_batch = true;
+    for (int mode : {1, 2, 3}) {
+        s.d4_mode = mode;
+        s.loop_contexts_ready = false;
+        if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+            err.find("eager, isolated loop-adapter contexts") == std::string::npos) {
+            std::fprintf(stderr, "D4 mode %d admitted loop-batch Path 2 without eager contexts: %s\n", mode, err.c_str());
+            return 1;
+        }
+        s.loop_contexts_ready = true;
+        if (!strata::core::batch_concurrent_read::startup_allowed(s, err) || !err.empty()) {
+            std::fprintf(stderr, "D4 mode %d rejected loop-batch Path 2 with eager contexts: %s\n", mode, err.c_str());
+            return 1;
+        }
+        s.concurrent_read_enabled = false;
+        if (strata::core::batch_concurrent_read::startup_allowed(s, err) ||
+            err.find("STRATA_BATCH_CONCURRENT_READ=1") == std::string::npos) {
+            std::fprintf(stderr, "D4 mode %d admitted loop-batch without Path 2: %s\n", mode, err.c_str());
+            return 1;
+        }
+        s.concurrent_read_enabled = true;
+    }
+    s.d4_mode = 0;
+    s.remote_compute = true;
+    s.loop_batch = false;
+    s.loop_contexts_ready = false;
     bool Startup::*requirements[] = {&Startup::single_stage_lead, &Startup::no_peer,
                                      &Startup::exactly_one_named_helper, &Startup::no_private_helper,
                                      &Startup::expert_source, &Startup::concurrent_read_enabled,
