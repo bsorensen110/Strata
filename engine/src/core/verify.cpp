@@ -5469,22 +5469,29 @@ bool Verifier::capture_commit(std::string& err) {
         static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
 #endif
 #ifdef STRATA_WITH_LOOP
-        const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
-        const bool commit_batch_eff = commit_batch && !commit_loop_on;
+        const auto commit_plan = (cyclic() && !bypass_loaded_)
+                                     ? cyc_owner_steps()
+                                     : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
+        const LoopCommitMap cmap = build_loop_commit_map(commit_plan, g.qsa_interval, gdn_index, qsa_index);
 #endif
         bool gdn_batched = false;
-#ifdef STRATA_WITH_LOOP
-        if (commit_batch_eff) {
-#else
         if (commit_batch) {
-#endif
             int64_t n_gdn = 0;
             bool norms_ok = true;   // the per-layer loop checks each layer's ssm_norm.weight: keep that check
+#ifdef STRATA_WITH_LOOP
+            if (cmap.gdn_contiguous) {
+                n_gdn = (int64_t) cmap.gdn_layers.size();
+                for (int64_t l : cmap.gdn_layers) {
+                    if (!need(LayerView(*wt_, l), "ssm_norm.weight", err)) { norms_ok = false; break; }
+                }
+            }
+#else
             for (int64_t l = lb_; l < le_ && norms_ok; ++l)
                 if (!is_qsa_layer(g, l)) {
                     ++n_gdn;
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
+#endif
             if (!norms_ok) ok = false;
             else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
@@ -5496,15 +5503,31 @@ bool Verifier::capture_commit(std::string& err) {
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
-#ifdef STRATA_WITH_LOOP
-        if (commit_batch_eff && ok && !g_no_batch_kv) {
-#else
         if (commit_batch && ok && !g_no_batch_kv) {
-#endif
             QsaIndexerLayers il;
             int nq = 0;
             int64_t mc = -1;
             bool fits = true;
+#ifdef STRATA_WITH_LOOP
+            if (!cmap.qsa_contiguous) {
+                fits = false;
+            } else {
+                for (size_t i = 0; i < cmap.qsa_layers.size() && fits; ++i) {
+                    const int64_t l = cmap.qsa_layers[i];
+                    const int64_t qi = qsa_index + (int64_t) i;
+                    const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                    if (!wikn) { ok = false; fits = false; break; }
+                    const QsaState& st = ss.qsa_states[qi];
+                    if (nq >= QsaIndexerLayers::kMax || (mc >= 0 && st.max_cells != mc)) { fits = false; break; }
+                    mc = st.max_cells;
+                    il.gamma[nq] = (const float*) wikn->data;
+                    il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
+                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                    il.block_pos[nq] = st.idx_block_pos;
+                    ++nq;
+                }
+            }
+#else
             for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
@@ -5519,6 +5542,7 @@ bool Verifier::capture_commit(std::string& err) {
                 ++nq;
                 ++qi;
             }
+#endif
             if (ok && fits && nq > 0) {
                 native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
                                                        (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
@@ -5526,9 +5550,6 @@ bool Verifier::capture_commit(std::string& err) {
             }
         }
 #ifdef STRATA_WITH_LOOP
-        const auto commit_plan = (cyclic() && !bypass_loaded_)
-                                     ? cyc_owner_steps()
-                                     : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
         for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
             const LoopStep& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
@@ -7253,22 +7274,30 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
 #if defined(STRATA_GPU_METAL)
         const bool commit_batch = false;
 #else
-        static const bool commit_batch_env = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
-        const bool commit_batch = commit_batch_env
-#ifdef STRATA_WITH_LOOP
-                                  && !batch_loop_   // batched layer tables only describe the stock contiguous carve
+        static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
 #endif
-                                  ;
+#ifdef STRATA_WITH_LOOP
+        const auto replay = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, !batch_loop_);
+        const LoopCommitMap cmap = build_loop_commit_map(replay, g.qsa_interval, gdn_index, qsa_index);
 #endif
         bool gdn_batched = false;
         if (commit_batch) {
             int64_t n_gdn = 0;
             bool norms_ok = true;
+#ifdef STRATA_WITH_LOOP
+            if (cmap.gdn_contiguous) {
+                n_gdn = (int64_t) cmap.gdn_layers.size();
+                for (int64_t l : cmap.gdn_layers) {
+                    if (!need(LayerView(*wt_, l), "ssm_norm.weight", err)) { norms_ok = false; break; }
+                }
+            }
+#else
             for (int64_t l = lb_; l < le_ && norms_ok; ++l)
                 if (!is_qsa_layer(g, l)) {
                     ++n_gdn;
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
+#endif
             if (!norms_ok) ok = false;
             else if (n_gdn > 0) {
                 gdn_batched = true;
@@ -7291,6 +7320,29 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
         bool qsa_batched = false;
         if (commit_batch && ok && !g_no_batch_kv) {
             bool all_fits = true;
+#ifdef STRATA_WITH_LOOP
+            if (!cmap.qsa_contiguous) {
+                all_fits = false;
+            } else {
+                for (int t = 0; t < S && all_fits;) {
+                    const int first = t;
+                    while (t < S && rows[t] == rows[first]) ++t;
+                    SessionState& sx = *slots_[(size_t) rows[first]];
+                    int nq = 0;
+                    int64_t mc = -1;
+                    for (size_t i = 0; i < cmap.qsa_layers.size() && all_fits; ++i) {
+                        const int64_t l = cmap.qsa_layers[i];
+                        const int64_t qi = qsa_index + (int64_t) i;
+                        const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                        if (!wikn) { ok = false; all_fits = false; break; }
+                        const QsaState& st = sx.qsa_states[qi];
+                        if (nq >= QsaIndexerLayers::kMax || (mc >= 0 && st.max_cells != mc)) { all_fits = false; break; }
+                        mc = st.max_cells;
+                        ++nq;
+                    }
+                }
+            }
+#else
             for (int t = 0; t < S && all_fits;) {
                 const int first = t;
                 while (t < S && rows[t] == rows[first]) ++t;
@@ -7308,6 +7360,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                     ++qi;
                 }
             }
+#endif
             if (ok && all_fits) {
                 for (int t = 0; t < S;) {
                     const int first = t;
@@ -7317,6 +7370,20 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                     QsaIndexerLayers il;
                     int nq = 0;
                     int64_t mc = -1;
+#ifdef STRATA_WITH_LOOP
+                    for (size_t i = 0; i < cmap.qsa_layers.size(); ++i) {
+                        const int64_t l = cmap.qsa_layers[i];
+                        const int64_t qi = qsa_index + (int64_t) i;
+                        const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                        const QsaState& st = sx.qsa_states[qi];
+                        mc = st.max_cells;
+                        il.gamma[nq] = (const float*) wikn->data;
+                        il.tail_src[nq] = tail_snap_b_ + ((size_t) rows[first] * nQ + qi) * TS;
+                        il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                        il.block_pos[nq] = st.idx_block_pos;
+                        ++nq;
+                    }
+#else
                     for (int64_t l = lb_, qi = qsa_index; l < le_; ++l) {
                         if (!is_qsa_layer(g, l)) continue;
                         const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
@@ -7329,6 +7396,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
                         ++nq;
                         ++qi;
                     }
+#endif
                     if (nq > 0) {
                         native_qsa_indexer_append_steps_layers(
                             idx_raw_L_ + (size_t) (qsa_index * MT + first) * ID, MT * ID, keep + 2, 1,
@@ -7339,7 +7407,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, const std
             }
         }
 #ifdef STRATA_WITH_LOOP
-        const auto replay = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, !batch_loop_);
         for (const LoopStep& step : replay) {
             if (!ok) break;
             const int64_t l = step.layer, gi = step.gdn_slot, qi = step.qsa_slot;

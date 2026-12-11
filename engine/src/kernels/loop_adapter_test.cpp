@@ -601,6 +601,73 @@ void test_dflash_bridge_reference() {
     for (float v : zero) CHECK(v == 0.0f);
 }
 
+void test_loop_commit_map() {
+    using namespace strata::kernels;
+    // Construct a T=2 schedule matching Qwen3.8-Flash-Next (48 layers, qsa_interval=4, core=[16,32)):
+    //   pass 0 [0,32):  GDN 0..23, QSA 0..7
+    //   pass 1 [16,32): GDN 36..47, QSA 12..15
+    //   pass 0 [32,48): GDN 24..35, QSA 8..11
+    std::vector<LoopStep> plan;
+    int64_t g = 0, q = 0;
+    for (int64_t l = 0; l < 32; ++l) {
+        LoopStep s;
+        s.layer = l;
+        s.pass = 0;
+        if ((l % 4) == 3) s.qsa_slot = q++;
+        else s.gdn_slot = g++;
+        plan.push_back(s);
+    }
+    int64_t eg = 36, eq = 12;
+    for (int64_t l = 16; l < 32; ++l) {
+        LoopStep s;
+        s.layer = l;
+        s.pass = 1;
+        if ((l % 4) == 3) s.qsa_slot = eq++;
+        else s.gdn_slot = eg++;
+        plan.push_back(s);
+    }
+    for (int64_t l = 32; l < 48; ++l) {
+        LoopStep s;
+        s.layer = l;
+        s.pass = 0;
+        if ((l % 4) == 3) s.qsa_slot = q++;
+        else s.gdn_slot = g++;
+        plan.push_back(s);
+    }
+
+    const LoopCommitMap cmap = build_loop_commit_map(plan, 4, 0, 0);
+    CHECK(cmap.gdn_contiguous);
+    CHECK(cmap.qsa_contiguous);
+    CHECK(cmap.gdn_layers.size() == 48);
+    CHECK(cmap.qsa_layers.size() == 16);
+
+    // Base 0..35 GDN and 0..11 QSA match physical layers 0..47 in order.
+    int64_t gi = 0, qi = 0;
+    for (int64_t l = 0; l < 48; ++l) {
+        if ((l % 4) == 3) {
+            CHECK(cmap.qsa_layers[(size_t) qi++] == l);
+        } else {
+            CHECK(cmap.gdn_layers[(size_t) gi++] == l);
+        }
+    }
+    // Extra 36..47 GDN and 12..15 QSA match core [16,32) physical layers.
+    int64_t xgi = 36, xqi = 12;
+    for (int64_t l = 16; l < 32; ++l) {
+        if ((l % 4) == 3) {
+            CHECK(cmap.qsa_layers[(size_t) xqi++] == l);
+        } else {
+            CHECK(cmap.gdn_layers[(size_t) xgi++] == l);
+        }
+    }
+
+    // Non-contiguous slots must report contiguous=false so caller falls back safely.
+    std::vector<LoopStep> gap_plan = plan;
+    gap_plan[0].gdn_slot = 99;
+    const LoopCommitMap gap = build_loop_commit_map(gap_plan, 4, 0, 0);
+    CHECK(!gap.gdn_contiguous);
+    CHECK(gap.qsa_contiguous);
+}
+
 }  // namespace
 
 int main() {
@@ -614,6 +681,7 @@ int main() {
     test_vhead_reorder();
     test_dflash_bridges_inventory();
     test_dflash_bridge_reference();
+    test_loop_commit_map();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

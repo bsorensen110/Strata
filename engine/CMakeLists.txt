@@ -345,6 +345,13 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(decode_shared_helper_test PRIVATE cxx_std_20)
   add_test(NAME decode_shared_helper_test COMMAND decode_shared_helper_test)
 
+  if(STRATA_WITH_LOOP_BUILD)
+    add_executable(loop_commit_map_host_test src/kernels/loop_commit_map_host_test.cpp)
+    target_include_directories(loop_commit_map_host_test PRIVATE include)
+    target_compile_features(loop_commit_map_host_test PRIVATE cxx_std_17)
+    add_test(NAME loop_commit_map_host_test COMMAND loop_commit_map_host_test)
+  endif()
+
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
   target_include_directories(batch_telemetry_test PRIVATE include)
   add_test(NAME batch_telemetry_test COMMAND batch_telemetry_test)

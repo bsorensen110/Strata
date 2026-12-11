@@ -366,4 +366,60 @@ bool loop_sh_lora_swiglu(const float* x, int x_ld, float* gate, float* up, int n
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
 
+/// Layer-to-slot mapping for batched GDN/QSA commit (`gdn_commit_layers` / `native_qsa_indexer_append_steps_layers`).
+/// Both batched kernels index contiguous slot ranges `[base, base + n)`; for looped windows this reorders
+/// pass-0 and pass-1..T-1 steps by slot ordinal so slot `base + i` maps to the exact physical layer of `LoopStep`.
+struct LoopCommitMap {
+    int64_t gdn_base = 0;
+    int64_t qsa_base = 0;
+    std::vector<int64_t> gdn_layers;  ///< `gdn_layers[gdn_slot - gdn_base] = physical layer`
+    std::vector<int64_t> qsa_layers;  ///< `qsa_layers[qsa_slot - qsa_base] = physical layer`
+    bool gdn_contiguous = false;
+    bool qsa_contiguous = false;
+};
+
+inline LoopCommitMap build_loop_commit_map(const std::vector<LoopStep>& plan, int64_t qsa_interval,
+                                           int64_t gdn_base, int64_t qsa_base) {
+    LoopCommitMap out;
+    out.gdn_base = gdn_base;
+    out.qsa_base = qsa_base;
+    const int64_t I = std::max<int64_t>(qsa_interval, 1);
+    int64_t n_gdn = 0, n_qsa = 0;
+    int64_t max_gdn = gdn_base - 1, max_qsa = qsa_base - 1;
+    for (const LoopStep& stp : plan) {
+        if ((stp.layer % I) == (I - 1)) {
+            if (stp.qsa_slot < qsa_base) return out;
+            if (stp.qsa_slot > max_qsa) max_qsa = stp.qsa_slot;
+            ++n_qsa;
+        } else {
+            if (stp.gdn_slot < gdn_base) return out;
+            if (stp.gdn_slot > max_gdn) max_gdn = stp.gdn_slot;
+            ++n_gdn;
+        }
+    }
+    if (n_gdn > 0 && max_gdn - gdn_base + 1 == n_gdn) {
+        out.gdn_layers.assign((size_t) n_gdn, -1);
+        bool ok = true;
+        for (const LoopStep& stp : plan) {
+            if ((stp.layer % I) == (I - 1)) continue;
+            const size_t idx = (size_t) (stp.gdn_slot - gdn_base);
+            if (out.gdn_layers[idx] >= 0) { ok = false; break; }
+            out.gdn_layers[idx] = stp.layer;
+        }
+        out.gdn_contiguous = ok;
+    }
+    if (n_qsa > 0 && max_qsa - qsa_base + 1 == n_qsa) {
+        out.qsa_layers.assign((size_t) n_qsa, -1);
+        bool ok = true;
+        for (const LoopStep& stp : plan) {
+            if ((stp.layer % I) != (I - 1)) continue;
+            const size_t idx = (size_t) (stp.qsa_slot - qsa_base);
+            if (out.qsa_layers[idx] >= 0) { ok = false; break; }
+            out.qsa_layers[idx] = stp.layer;
+        }
+        out.qsa_contiguous = ok;
+    }
+    return out;
+}
+
 }  // namespace strata::kernels
