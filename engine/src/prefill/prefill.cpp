@@ -5094,12 +5094,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
-        auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
 #ifdef STRATA_WITH_LOOP
-            if (!kv_prefetch || p0 <= 0 || loop_on) return true;
-#else
+        auto kv_prefetch_after = [&](size_t sidx_next) -> bool {
             if (!kv_prefetch || p0 <= 0) return true;
-#endif
+            if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
+            for (size_t k = sidx_next; k < loop_plan.size(); ++k) {
+                const auto& next_stp = loop_plan[k];
+                if (!core::is_qsa_layer(g, next_stp.layer)) continue;
+                const int64_t ord = next_stp.qsa_slot;
+                const core::QsaState& state = ss.qsa_states[ord];
+                if (state.kv_mode != 1) continue;
+                // Reuse one KV pool only after its last attention reader completes. The next step's
+                // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
+                if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0) != cudaSuccess) {
+                    err = "prefill: releasing KV staging pool";
+                    return false;
+                }
+                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), state.host,
+                    core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                if (cudaPeekAtLastError() != cudaSuccess ||
+                    cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
+                    err = "prefill: enqueueing KV prefetch";
+                    return false;
+                }
+                kv_pending = ord;
+                ++kv_prefetches;
+                break;
+            }
+            return true;
+        };
+        if (!kv_prefetch_after(0)) return false;
+#else
+        auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
+            if (!kv_prefetch || p0 <= 0) return true;
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
@@ -5126,6 +5154,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return true;
         };
         if (!kv_prefetch_after(LB, qsa_index)) return false;
+#endif
         // step 3: this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -6021,7 +6050,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool staged = st.kv_mode == 1;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
+#ifdef STRATA_WITH_LOOP
+                        if (kv_pending == qi) {
+#else
                         if (kv_pending == qsa_index) {
+#endif
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
                                 err = "prefill: waiting for KV prefetch";
                                 return false;
@@ -6116,7 +6149,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // consumer left, so the layer ends here.
                     if (kva_state_only) {
                         ++qsa_index;
+#ifdef STRATA_WITH_LOOP
+                        if (!kv_prefetch_after(sidx + 1)) return false;
+#else
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
+#endif
                         // no expert is consumed here: release the stream entries so the issuer cannot stall
 #ifdef STRATA_WITH_LOOP
                         consumed = std::max(consumed, seq_start[sidx + 1]);
@@ -6358,7 +6395,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs, m.loop_role);
 #endif
                     ++qsa_index;
+#ifdef STRATA_WITH_LOOP
+                    if (!kv_prefetch_after(sidx + 1)) return false;
+#else
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
+#endif
                 } else {
                     // ======================= MoE =======================
                     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
