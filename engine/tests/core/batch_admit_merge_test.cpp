@@ -86,7 +86,7 @@ int main() {
     check(dflash2_ring_copy_slots(0, ring_slots) == 0, "empty ring copies 0 slots");
     check(dflash2_ring_copy_slots(62, ring_slots) == 62, "62-token conversation copies only its written slots");
     check(dflash2_ring_copy_slots(274, ring_slots) == 274, "274-token solo handoff copies only its written slots");
-    check(dflash2_ring_copy_slots(4712, ring_slots) == ring_slots, "wrapped ring copies full capacity");
+    check(dflash2_ring_copy_slots(ring_slots + 4712, ring_slots) == ring_slots, "wrapped ring copies full capacity");
 
     // 8. should_evict_batch_graph_for_vram prevents ROCm <512 MiB GTT paging (#2065).
     const size_t mib = 1024ULL * 1024ULL;
