@@ -565,7 +565,7 @@ bool Dflash2Drafter::configure_window(int pack_window) {
     window_ = pack_window;
     if (const char* w = std::getenv("STRATA_DF2_WINDOW"); w != nullptr && w[0] != '\0') {
         const int v = std::atoi(w);
-        if (v >= 16 && v < window_) {
+        if (v >= 16 && v <= kMaxWindow) {
             if (v != window_)
                 std::fprintf(stderr, "strata dflash2: STRATA_DF2_WINDOW=%d: the drafter attends the last %d context rows (pack: %d)\n",
                              v, v, window_);
