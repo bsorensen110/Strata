@@ -68,6 +68,8 @@ constexpr int32_t kLoopStickyClose = -2;
 struct LoopLoraPair {
     const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
     const float* b_eff = nullptr;  ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)
+    const uint16_t* a_bf16 = nullptr;      ///< optional BF16 mirror of `a` (STRATA_LOOP_WEIGHT_BF16=1)
+    const uint16_t* b_eff_bf16 = nullptr;  ///< optional BF16 mirror of `b_eff` (STRATA_LOOP_WEIGHT_BF16=1)
     int in_dim = 0;
     int out_dim = 0;
     int rank = 0;

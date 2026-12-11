@@ -41,6 +41,14 @@ bool loop_decode_fuse_cfg() {
     return enabled;
 }
 
+bool loop_weight_bf16_cfg() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_LOOP_WEIGHT_BF16");
+        return e != nullptr && e[0] == '1';
+    }();
+    return enabled;
+}
+
 inline bool is_vec4_ptr(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & uintptr_t{15}) == 0;
 }
@@ -143,11 +151,13 @@ struct WorkspaceEntryDev {
 };
 
 struct CrossPassMixerStepDev {
-    float* norm_w = nullptr;     // [hc_dim]
-    float* mix_a = nullptr;      // [mixer_rank, hc_dim]
-    float* mix_b = nullptr;      // [hc_dim, mixer_rank]
-    std::vector<float*> g_eff;   // per extra pass [hc_dim]
-    std::vector<float*> dk_eff;  // per extra pass [hc_dim]
+    float* norm_w = nullptr;        // [hc_dim]
+    float* mix_a = nullptr;         // [mixer_rank, hc_dim]
+    float* mix_b = nullptr;         // [hc_dim, mixer_rank]
+    uint16_t* mix_a_bf16 = nullptr; // optional BF16 mirror (STRATA_LOOP_WEIGHT_BF16=1)
+    uint16_t* mix_b_bf16 = nullptr; // optional BF16 mirror (STRATA_LOOP_WEIGHT_BF16=1)
+    std::vector<float*> g_eff;      // per extra pass [hc_dim]
+    std::vector<float*> dk_eff;     // per extra pass [hc_dim]
 };
 
 struct DflashBridgeDev {
@@ -266,6 +276,19 @@ struct LoopAdapterStore {
         float* p = static_cast<float*>(alloc_dev(v.size() * sizeof(float), err));
         if (!p) return nullptr;
         const cudaError_t e = cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            err = std::string("loop_adapter: cudaMemcpy failed: ") + cudaGetErrorString(e);
+            return nullptr;
+        }
+        return p;
+    }
+
+    uint16_t* upload_bf16(const std::vector<float>& v, std::string& err) {
+        std::vector<uint16_t> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) h[i] = bf16_from_f32(v[i]);
+        uint16_t* p = static_cast<uint16_t*>(alloc_dev(h.size() * sizeof(uint16_t), err));
+        if (!p) return nullptr;
+        const cudaError_t e = cudaMemcpy(p, h.data(), h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
         if (e != cudaSuccess) {
             err = std::string("loop_adapter: cudaMemcpy failed: ") + cudaGetErrorString(e);
             return nullptr;
@@ -402,17 +425,42 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     }
 }
 
+template <typename W>
+__device__ __forceinline__ float load_w(const W* p);
+template <>
+__device__ __forceinline__ float load_w<float>(const float* p) {
+    return *p;
+}
+template <>
+__device__ __forceinline__ float load_w<uint16_t>(const uint16_t* p) {
+    return f32_from_bf16(*p);
+}
+
+template <typename W>
+__device__ __forceinline__ float4 load_w4(const W* p);
+template <>
+__device__ __forceinline__ float4 load_w4<float>(const float* p) {
+    return *reinterpret_cast<const float4*>(p);
+}
+template <>
+__device__ __forceinline__ float4 load_w4<uint16_t>(const uint16_t* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(f32_from_bf16((uint16_t) (u.x & 0xFFFFu)), f32_from_bf16((uint16_t) (u.x >> 16)),
+                       f32_from_bf16((uint16_t) (u.y & 0xFFFFu)), f32_from_bf16((uint16_t) (u.y >> 16)));
+}
+
 // Project A: tmp[t, r] = sum_k x[t, k] * A[r, k]
 // Launch: grid(rank, n_tok), block(256)
-__global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
+template <typename W = float>
+__global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, const W* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
     const float* xr = x + (size_t) t * (size_t) x_ld;
-    const float* ar = a + (size_t) r * (size_t) in_dim;
+    const W* ar = a + (size_t) r * (size_t) in_dim;
     float sum = 0.0f;
-    for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * ar[k];
+    for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * load_w(ar + k);
     __shared__ float smem[8];
     const int lane = tid & 31, warp = tid >> 5;
     sum = warp_sum_f(sum);
@@ -425,17 +473,18 @@ __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, co
     }
 }
 
-__global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const float* __restrict__ a,
+template <typename W = float>
+__global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const W* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
     const uint16_t* xr = x_f16 + (size_t) t * (size_t) x_ld;
-    const float* ar = a + (size_t) r * (size_t) in_dim;
+    const W* ar = a + (size_t) r * (size_t) in_dim;
     float sum = 0.0f;
     for (int k = tid; k < in_dim; k += blockDim.x) {
         const float xv = __half2float(*reinterpret_cast<const __half*>(&xr[k]));
-        sum += xv * ar[k];
+        sum += xv * load_w(ar + k);
     }
     __shared__ float smem[8];
     const int lane = tid & 31, warp = tid >> 5;
@@ -478,15 +527,16 @@ __global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const floa
 
 // Project B and accumulate into y: y[t, o] += sum_r tmp[t, r] * b_eff[o, r]
 // Launch: grid((out_dim + 255) / 256, n_tok), block(256)
-__global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff,
+template <typename W = float>
+__global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const W* __restrict__ b_eff,
                                        float* __restrict__ y, int y_ld, int out_dim, int rank) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (o >= out_dim) return;
     const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = b_eff + (size_t) o * (size_t) rank;
+    const W* br = b_eff + (size_t) o * (size_t) rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    for (int r = 0; r < rank; ++r) acc += tr[r] * load_w(br + r);
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
 
@@ -518,8 +568,9 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
 //   delta[t, j] = sum_r tmp[t, r] * mix_b[j, r]
 //   R_out[t, j] = x[t, j] + dk_eff[j] * x[t, j] + g_eff[j] * delta
 // Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
+template <typename W = float>
 __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
-                                     const float* __restrict__ mix_b, const float* __restrict__ g_eff,
+                                     const W* __restrict__ mix_b, const float* __restrict__ g_eff,
                                      const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
                                      int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -528,9 +579,9 @@ __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* _
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float xv = x[idx];
     const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = mix_b + (size_t) j * (size_t) rank;
+    const W* br = mix_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    for (int r = 0; r < rank; ++r) delta += tr[r] * load_w(br + r);
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
 }
 
@@ -852,8 +903,9 @@ __global__ void workspace_combine_vec4_kernel(const float* __restrict__ anchor, 
     *reinterpret_cast<float4*>(R_out + idx) = out;
 }
 
+template <typename W = float>
 __global__ void mixer_combine_vec4_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
-                                          const float* __restrict__ mix_b, const float* __restrict__ g_eff,
+                                          const W* __restrict__ mix_b, const float* __restrict__ g_eff,
                                           const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
                                           int rank) {
     const int j4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -865,15 +917,16 @@ __global__ void mixer_combine_vec4_kernel(const float* __restrict__ x, const flo
     const float4 g4 = *reinterpret_cast<const float4*>(g_eff + j);
     const float4 dk4 = *reinterpret_cast<const float4*>(dk_eff + j);
     const float4* tr4 = reinterpret_cast<const float4*>(tmp + (size_t) t * (size_t) rank);
-    const float4* br0 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 0) * (size_t) rank);
-    const float4* br1 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 1) * (size_t) rank);
-    const float4* br2 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 2) * (size_t) rank);
-    const float4* br3 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 3) * (size_t) rank);
+    const W* br0 = mix_b + (size_t) (j + 0) * (size_t) rank;
+    const W* br1 = mix_b + (size_t) (j + 1) * (size_t) rank;
+    const W* br2 = mix_b + (size_t) (j + 2) * (size_t) rank;
+    const W* br3 = mix_b + (size_t) (j + 3) * (size_t) rank;
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     const int rank4 = rank >> 2;
     for (int r4 = 0; r4 < rank4; ++r4) {
         const float4 tv = tr4[r4];
-        const float4 b0 = br0[r4], b1 = br1[r4], b2 = br2[r4], b3 = br3[r4];
+        const float4 b0 = load_w4(br0 + (r4 << 2)), b1 = load_w4(br1 + (r4 << 2));
+        const float4 b2 = load_w4(br2 + (r4 << 2)), b3 = load_w4(br3 + (r4 << 2));
         d0 += tv.x * b0.x + tv.y * b0.y + tv.z * b0.z + tv.w * b0.w;
         d1 += tv.x * b1.x + tv.y * b1.y + tv.z * b1.z + tv.w * b1.w;
         d2 += tv.x * b2.x + tv.y * b2.y + tv.z * b2.z + tv.w * b2.w;
@@ -887,8 +940,8 @@ __global__ void mixer_combine_vec4_kernel(const float* __restrict__ x, const flo
     *reinterpret_cast<float4*>(R_out + idx) = out;
 }
 
-template <int R_CTA>
-__global__ void lora_proj_a_f32_vec4_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
+template <int R_CTA, typename W = float>
+__global__ void lora_proj_a_f32_vec4_kernel(const float* __restrict__ x, int x_ld, const W* __restrict__ a,
                                             float* __restrict__ tmp, int in_dim, int rank) {
     const int r0 = blockIdx.x * R_CTA;
     const int t = blockIdx.y;
@@ -902,7 +955,7 @@ __global__ void lora_proj_a_f32_vec4_kernel(const float* __restrict__ x, int x_l
         const float4 xv = xr4[k4];
 #pragma unroll
         for (int i = 0; i < R_CTA; ++i) {
-            const float4 av = reinterpret_cast<const float4*>(a + (size_t) (r0 + i) * (size_t) in_dim)[k4];
+            const float4 av = load_w4(a + (size_t) (r0 + i) * (size_t) in_dim + (k4 << 2));
             sums[i] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
         }
     }
@@ -924,22 +977,24 @@ __global__ void lora_proj_a_f32_vec4_kernel(const float* __restrict__ x, int x_l
     }
 }
 
-__global__ void lora_proj_b_add_vec4_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff,
+template <typename W = float>
+__global__ void lora_proj_b_add_vec4_kernel(const float* __restrict__ tmp, const W* __restrict__ b_eff,
                                             float* __restrict__ y, int y_ld, int out_dim, int rank) {
     const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int o = o4 << 2;
     const int t = blockIdx.y;
     if (o >= out_dim) return;
     const float4* tr4 = reinterpret_cast<const float4*>(tmp + (size_t) t * (size_t) rank);
-    const float4* br0 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 0) * (size_t) rank);
-    const float4* br1 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 1) * (size_t) rank);
-    const float4* br2 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 2) * (size_t) rank);
-    const float4* br3 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 3) * (size_t) rank);
+    const W* br0 = b_eff + (size_t) (o + 0) * (size_t) rank;
+    const W* br1 = b_eff + (size_t) (o + 1) * (size_t) rank;
+    const W* br2 = b_eff + (size_t) (o + 2) * (size_t) rank;
+    const W* br3 = b_eff + (size_t) (o + 3) * (size_t) rank;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     const int rank4 = rank >> 2;
     for (int r4 = 0; r4 < rank4; ++r4) {
         const float4 tv = tr4[r4];
-        const float4 b0 = br0[r4], b1 = br1[r4], b2 = br2[r4], b3 = br3[r4];
+        const float4 b0 = load_w4(br0 + (r4 << 2)), b1 = load_w4(br1 + (r4 << 2));
+        const float4 b2 = load_w4(br2 + (r4 << 2)), b3 = load_w4(br3 + (r4 << 2));
         a0 += tv.x * b0.x + tv.y * b0.y + tv.z * b0.z + tv.w * b0.w;
         a1 += tv.x * b1.x + tv.y * b1.y + tv.z * b1.z + tv.w * b1.w;
         a2 += tv.x * b2.x + tv.y * b2.y + tv.z * b2.z + tv.w * b2.w;
@@ -954,9 +1009,9 @@ __global__ void lora_proj_b_add_vec4_kernel(const float* __restrict__ tmp, const
     *y4 = cur;
 }
 
-template <int R_CTA>
-__global__ void lora_proj_a_pair_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a0,
-                                            float* __restrict__ tmp0, const float* __restrict__ a1,
+template <int R_CTA, typename W = float>
+__global__ void lora_proj_a_pair_f32_kernel(const float* __restrict__ x, int x_ld, const W* __restrict__ a0,
+                                            float* __restrict__ tmp0, const W* __restrict__ a1,
                                             float* __restrict__ tmp1, int in_dim, int rank) {
     const int r0 = blockIdx.x * R_CTA;
     const int t = blockIdx.y;
@@ -970,8 +1025,8 @@ __global__ void lora_proj_a_pair_f32_kernel(const float* __restrict__ x, int x_l
         const float4 xv = xr4[k4];
 #pragma unroll
         for (int i = 0; i < R_CTA; ++i) {
-            const float4 av0 = reinterpret_cast<const float4*>(a0 + (size_t) (r0 + i) * (size_t) in_dim)[k4];
-            const float4 av1 = reinterpret_cast<const float4*>(a1 + (size_t) (r0 + i) * (size_t) in_dim)[k4];
+            const float4 av0 = load_w4(a0 + (size_t) (r0 + i) * (size_t) in_dim + (k4 << 2));
+            const float4 av1 = load_w4(a1 + (size_t) (r0 + i) * (size_t) in_dim + (k4 << 2));
             s0[i] += xv.x * av0.x + xv.y * av0.y + xv.z * av0.z + xv.w * av0.w;
             s1[i] += xv.x * av1.x + xv.y * av1.y + xv.z * av1.z + xv.w * av1.w;
         }
@@ -1000,9 +1055,10 @@ __global__ void lora_proj_a_pair_f32_kernel(const float* __restrict__ x, int x_l
     }
 }
 
-__global__ void lora_proj_b_pair_add_vec4_kernel(const float* __restrict__ tmp0, const float* __restrict__ b0,
+template <typename W = float>
+__global__ void lora_proj_b_pair_add_vec4_kernel(const float* __restrict__ tmp0, const W* __restrict__ b0,
                                                  float* __restrict__ y0, int y0_ld, int out0,
-                                                 const float* __restrict__ tmp1, const float* __restrict__ b1,
+                                                 const float* __restrict__ tmp1, const W* __restrict__ b1,
                                                  float* __restrict__ y1, int y1_ld, int out1, int rank) {
     const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int o = o4 << 2;
@@ -1010,14 +1066,15 @@ __global__ void lora_proj_b_pair_add_vec4_kernel(const float* __restrict__ tmp0,
     const int rank4 = rank >> 2;
     if (o < out0) {
         const float4* tr4 = reinterpret_cast<const float4*>(tmp0 + (size_t) t * (size_t) rank);
-        const float4* br0 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 0) * (size_t) rank);
-        const float4* br1 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 1) * (size_t) rank);
-        const float4* br2 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 2) * (size_t) rank);
-        const float4* br3 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 3) * (size_t) rank);
+        const W* br0 = b0 + (size_t) (o + 0) * (size_t) rank;
+        const W* br1 = b0 + (size_t) (o + 1) * (size_t) rank;
+        const W* br2 = b0 + (size_t) (o + 2) * (size_t) rank;
+        const W* br3 = b0 + (size_t) (o + 3) * (size_t) rank;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int r4 = 0; r4 < rank4; ++r4) {
             const float4 tv = tr4[r4];
-            const float4 v0 = br0[r4], v1 = br1[r4], v2 = br2[r4], v3 = br3[r4];
+            const float4 v0 = load_w4(br0 + (r4 << 2)), v1 = load_w4(br1 + (r4 << 2));
+            const float4 v2 = load_w4(br2 + (r4 << 2)), v3 = load_w4(br3 + (r4 << 2));
             a0 += tv.x * v0.x + tv.y * v0.y + tv.z * v0.z + tv.w * v0.w;
             a1 += tv.x * v1.x + tv.y * v1.y + tv.z * v1.z + tv.w * v1.w;
             a2 += tv.x * v2.x + tv.y * v2.y + tv.z * v2.z + tv.w * v2.w;
@@ -1030,14 +1087,15 @@ __global__ void lora_proj_b_pair_add_vec4_kernel(const float* __restrict__ tmp0,
     }
     if (o < out1) {
         const float4* tr4 = reinterpret_cast<const float4*>(tmp1 + (size_t) t * (size_t) rank);
-        const float4* br0 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 0) * (size_t) rank);
-        const float4* br1 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 1) * (size_t) rank);
-        const float4* br2 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 2) * (size_t) rank);
-        const float4* br3 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 3) * (size_t) rank);
+        const W* br0 = b1 + (size_t) (o + 0) * (size_t) rank;
+        const W* br1 = b1 + (size_t) (o + 1) * (size_t) rank;
+        const W* br2 = b1 + (size_t) (o + 2) * (size_t) rank;
+        const W* br3 = b1 + (size_t) (o + 3) * (size_t) rank;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int r4 = 0; r4 < rank4; ++r4) {
             const float4 tv = tr4[r4];
-            const float4 v0 = br0[r4], v1 = br1[r4], v2 = br2[r4], v3 = br3[r4];
+            const float4 v0 = load_w4(br0 + (r4 << 2)), v1 = load_w4(br1 + (r4 << 2));
+            const float4 v2 = load_w4(br2 + (r4 << 2)), v3 = load_w4(br3 + (r4 << 2));
             a0 += tv.x * v0.x + tv.y * v0.y + tv.z * v0.z + tv.w * v0.w;
             a1 += tv.x * v1.x + tv.y * v1.y + tv.z * v1.z + tv.w * v1.w;
             a2 += tv.x * v2.x + tv.y * v2.y + tv.z * v2.z + tv.w * v2.w;
@@ -1050,9 +1108,10 @@ __global__ void lora_proj_b_pair_add_vec4_kernel(const float* __restrict__ tmp0,
     }
 }
 
-__global__ void lora_proj_b_gdn_ab_epilogue_kernel(const float* __restrict__ tmp_a, const float* __restrict__ b_a,
+template <typename W = float>
+__global__ void lora_proj_b_gdn_ab_epilogue_kernel(const float* __restrict__ tmp_a, const W* __restrict__ b_a,
                                                      int rank_a, const float* __restrict__ tmp_b,
-                                                     const float* __restrict__ b_b, int rank_b,
+                                                     const W* __restrict__ b_b, int rank_b,
                                                      const float* __restrict__ alpha, const float* __restrict__ beta,
                                                      const float* __restrict__ dt, const float* __restrict__ ssm_a,
                                                      float* __restrict__ gate_out, float* __restrict__ beta_out,
@@ -1064,14 +1123,14 @@ __global__ void lora_proj_b_gdn_ab_epilogue_kernel(const float* __restrict__ tmp
     float da = 0.0f;
     if (b_a != nullptr) {
         const float* ta = tmp_a + (size_t) t * (size_t) rank_a;
-        const float* ba = b_a + (size_t) h * (size_t) rank_a;
-        for (int r = 0; r < rank_a; ++r) da += ta[r] * ba[r];
+        const W* ba = b_a + (size_t) h * (size_t) rank_a;
+        for (int r = 0; r < rank_a; ++r) da += ta[r] * load_w(ba + r);
     }
     float db = 0.0f;
     if (b_b != nullptr) {
         const float* tb = tmp_b + (size_t) t * (size_t) rank_b;
-        const float* bb = b_b + (size_t) h * (size_t) rank_b;
-        for (int r = 0; r < rank_b; ++r) db += tb[r] * bb[r];
+        const W* bb = b_b + (size_t) h * (size_t) rank_b;
+        for (int r = 0; r < rank_b; ++r) db += tb[r] * load_w(bb + r);
     }
     const float a = alpha[idx] + da + dt[h];
     const float sp = (a > 20.0f) ? a : log1pf(expf(a));
@@ -1080,8 +1139,9 @@ __global__ void lora_proj_b_gdn_ab_epilogue_kernel(const float* __restrict__ tmp
     beta_out[idx] = 1.0f / (1.0f + expf(-b));
 }
 
-__global__ void lora_proj_b_pair_swiglu_vec4_kernel(const float* __restrict__ tmp_g, const float* __restrict__ b_g,
-                                                    const float* __restrict__ tmp_u, const float* __restrict__ b_u,
+template <typename W = float>
+__global__ void lora_proj_b_pair_swiglu_vec4_kernel(const float* __restrict__ tmp_g, const W* __restrict__ b_g,
+                                                    const float* __restrict__ tmp_u, const W* __restrict__ b_u,
                                                     float* __restrict__ gate, const float* __restrict__ up,
                                                     int n_ff, int rank) {
     const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1091,21 +1151,23 @@ __global__ void lora_proj_b_pair_swiglu_vec4_kernel(const float* __restrict__ tm
     const int rank4 = rank >> 2;
     const float4* tg4 = reinterpret_cast<const float4*>(tmp_g + (size_t) t * (size_t) rank);
     const float4* tu4 = reinterpret_cast<const float4*>(tmp_u + (size_t) t * (size_t) rank);
-    const float4* bg0 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 0) * (size_t) rank);
-    const float4* bg1 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 1) * (size_t) rank);
-    const float4* bg2 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 2) * (size_t) rank);
-    const float4* bg3 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 3) * (size_t) rank);
-    const float4* bu0 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 0) * (size_t) rank);
-    const float4* bu1 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 1) * (size_t) rank);
-    const float4* bu2 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 2) * (size_t) rank);
-    const float4* bu3 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 3) * (size_t) rank);
+    const W* bg0 = b_g + (size_t) (o + 0) * (size_t) rank;
+    const W* bg1 = b_g + (size_t) (o + 1) * (size_t) rank;
+    const W* bg2 = b_g + (size_t) (o + 2) * (size_t) rank;
+    const W* bg3 = b_g + (size_t) (o + 3) * (size_t) rank;
+    const W* bu0 = b_u + (size_t) (o + 0) * (size_t) rank;
+    const W* bu1 = b_u + (size_t) (o + 1) * (size_t) rank;
+    const W* bu2 = b_u + (size_t) (o + 2) * (size_t) rank;
+    const W* bu3 = b_u + (size_t) (o + 3) * (size_t) rank;
     float dg0 = 0.0f, dg1 = 0.0f, dg2 = 0.0f, dg3 = 0.0f;
     float du0 = 0.0f, du1 = 0.0f, du2 = 0.0f, du3 = 0.0f;
     for (int r4 = 0; r4 < rank4; ++r4) {
         const float4 vg = tg4[r4];
         const float4 vu = tu4[r4];
-        const float4 g0 = bg0[r4], g1 = bg1[r4], g2 = bg2[r4], g3 = bg3[r4];
-        const float4 u0 = bu0[r4], u1 = bu1[r4], u2 = bu2[r4], u3 = bu3[r4];
+        const float4 g0 = load_w4(bg0 + (r4 << 2)), g1 = load_w4(bg1 + (r4 << 2));
+        const float4 g2 = load_w4(bg2 + (r4 << 2)), g3 = load_w4(bg3 + (r4 << 2));
+        const float4 u0 = load_w4(bu0 + (r4 << 2)), u1 = load_w4(bu1 + (r4 << 2));
+        const float4 u2 = load_w4(bu2 + (r4 << 2)), u3 = load_w4(bu3 + (r4 << 2));
         dg0 += vg.x * g0.x + vg.y * g0.y + vg.z * g0.z + vg.w * g0.w;
         dg1 += vg.x * g1.x + vg.y * g1.y + vg.z * g1.z + vg.w * g1.w;
         dg2 += vg.x * g2.x + vg.y * g2.y + vg.z * g2.z + vg.w * g2.w;
@@ -1214,6 +1276,12 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
+    if (loop_weight_bf16_cfg()) {
+        dst.a_bf16 = st.upload_bf16(a_buf, err);
+        if (!dst.a_bf16) return false;
+        dst.b_eff_bf16 = st.upload_bf16(b_eff, err);
+        if (!dst.b_eff_bf16) return false;
+    }
     dst.in_dim = in_dim;
     dst.out_dim = out_dim;
     dst.rank = rank;
@@ -1289,6 +1357,11 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
         mx.mix_b = st.upload_f32(mb->data, err);
         float* g = st.upload_f32(gs, err);
         if (!mx.norm_w || !mx.mix_a || !mx.mix_b || !g) return false;
+        if (loop_weight_bf16_cfg()) {
+            mx.mix_a_bf16 = st.upload_bf16(ma->data, err);
+            mx.mix_b_bf16 = st.upload_bf16(mb->data, err);
+            if (!mx.mix_a_bf16 || !mx.mix_b_bf16) return false;
+        }
         mx.g_eff.assign((size_t) extra_p, g);
         mx.dk_eff.assign((size_t) extra_p, st.d_zero);
     }
@@ -1304,6 +1377,11 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
         dst.a = st.upload_f32(ta->data, err);
         dst.b_eff = st.upload_f32(b_eff, err);
         if (!dst.a || !dst.b_eff) return false;
+        if (loop_weight_bf16_cfg()) {
+            dst.a_bf16 = st.upload_bf16(ta->data, err);
+            dst.b_eff_bf16 = st.upload_bf16(b_eff, err);
+            if (!dst.a_bf16 || !dst.b_eff_bf16) return false;
+        }
         dst.rank = (int) ta->shape[0];
         dst.in_dim = (int) ta->shape[1];
         dst.out_dim = (int) tb->shape[0];
@@ -1450,6 +1528,11 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         mx.mix_a = st.upload_f32(ma->data, err);
         mx.mix_b = st.upload_f32(mb->data, err);
         if (!mx.norm_w || !mx.mix_a || !mx.mix_b) { st.reset(); return false; }
+        if (loop_weight_bf16_cfg()) {
+            mx.mix_a_bf16 = st.upload_bf16(ma->data, err);
+            mx.mix_b_bf16 = st.upload_bf16(mb->data, err);
+            if (!mx.mix_a_bf16 || !mx.mix_b_bf16) { st.reset(); return false; }
+        }
         mx.g_eff.resize((size_t) extra_p, nullptr);
         mx.dk_eff.resize((size_t) extra_p, nullptr);
         auto it_gp = find_opt(pfx + "gamma_pass");
@@ -1647,11 +1730,11 @@ bool loop_adapter_prepare_batch(std::string& err, bool with_concurrent_prefill) 
     };
 #define STRATA_LOOP_RESOLVE(fn) resolve(fn, #fn)
     if (!(STRATA_LOOP_RESOLVE(grouped_rmsnorm_kernel) &&
-          STRATA_LOOP_RESOLVE(lora_proj_a_f32_kernel) &&
+          STRATA_LOOP_RESOLVE(lora_proj_a_f32_kernel<float>) &&
           STRATA_LOOP_RESOLVE(workspace_proj_a_kernel) &&
-          STRATA_LOOP_RESOLVE(lora_proj_b_add_kernel) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_add_kernel<float>) &&
           STRATA_LOOP_RESOLVE(workspace_combine_kernel) &&
-          STRATA_LOOP_RESOLVE(mixer_combine_kernel) &&
+          STRATA_LOOP_RESOLVE(mixer_combine_kernel<float>) &&
           STRATA_LOOP_RESOLVE(workspace_combine_delta_kernel) &&
           STRATA_LOOP_RESOLVE(mixer_combine_delta_kernel) &&
           STRATA_LOOP_RESOLVE(gdn_ab_epilogue_kernel) &&
@@ -1662,15 +1745,29 @@ bool loop_adapter_prepare_batch(std::string& err, bool with_concurrent_prefill) 
           STRATA_LOOP_RESOLVE(workspace_dual_rmsnorm_kernel) &&
           STRATA_LOOP_RESOLVE(workspace_proj_a_vec4_kernel<4>) &&
           STRATA_LOOP_RESOLVE(workspace_combine_vec4_kernel) &&
-          STRATA_LOOP_RESOLVE(mixer_combine_vec4_kernel) &&
-          STRATA_LOOP_RESOLVE(lora_proj_a_f32_vec4_kernel<4>) &&
-          STRATA_LOOP_RESOLVE(lora_proj_a_f32_vec4_kernel<8>) &&
-          STRATA_LOOP_RESOLVE(lora_proj_b_add_vec4_kernel) &&
-          STRATA_LOOP_RESOLVE(lora_proj_a_pair_f32_kernel<4>) &&
-          STRATA_LOOP_RESOLVE(lora_proj_b_pair_add_vec4_kernel) &&
-          STRATA_LOOP_RESOLVE(lora_proj_b_gdn_ab_epilogue_kernel) &&
-          STRATA_LOOP_RESOLVE(lora_proj_b_pair_swiglu_vec4_kernel)))
+          STRATA_LOOP_RESOLVE(mixer_combine_vec4_kernel<float>) &&
+          STRATA_LOOP_RESOLVE((lora_proj_a_f32_vec4_kernel<4, float>)) &&
+          STRATA_LOOP_RESOLVE((lora_proj_a_f32_vec4_kernel<8, float>)) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_add_vec4_kernel<float>) &&
+          STRATA_LOOP_RESOLVE((lora_proj_a_pair_f32_kernel<4, float>)) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_pair_add_vec4_kernel<float>) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_gdn_ab_epilogue_kernel<float>) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_pair_swiglu_vec4_kernel<float>)))
         return false;
+    if (loop_weight_bf16_cfg()) {
+        if (!(STRATA_LOOP_RESOLVE(lora_proj_a_f32_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE(lora_proj_b_add_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE(mixer_combine_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE(mixer_combine_vec4_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE((lora_proj_a_f32_vec4_kernel<4, uint16_t>)) &&
+              STRATA_LOOP_RESOLVE((lora_proj_a_f32_vec4_kernel<8, uint16_t>)) &&
+              STRATA_LOOP_RESOLVE(lora_proj_b_add_vec4_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE((lora_proj_a_pair_f32_kernel<4, uint16_t>)) &&
+              STRATA_LOOP_RESOLVE(lora_proj_b_pair_add_vec4_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE(lora_proj_b_gdn_ab_epilogue_kernel<uint16_t>) &&
+              STRATA_LOOP_RESOLVE(lora_proj_b_pair_swiglu_vec4_kernel<uint16_t>)))
+            return false;
+    }
 #undef STRATA_LOOP_RESOLVE
     if (with_concurrent_prefill) {
         LoopAdapterStore& st = current_store();
@@ -2170,6 +2267,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const int hc = (int) la.hc;
     const int rank = la.mixer_rank;
     const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && ctx.blas != nullptr);
+    const bool use_bf16 = loop_weight_bf16_cfg() && mx.mix_a_bf16 != nullptr && mx.mix_b_bf16 != nullptr;
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(ctx.blas, cs);
 
@@ -2189,6 +2287,13 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                             rank, &zero, ctx.d_ws_na, hc_dim);
                 mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                     x_ptr, ctx.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+            } else if (use_bf16) {
+                lora_proj_a_f32_kernel<uint16_t><<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
+                    ctx.d_ws_ns, hc_dim, mx.mix_a_bf16, ctx.d_lora_tmp, hc_dim, rank);
+                silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(ctx.d_lora_tmp, nt * rank);
+                mixer_combine_kernel<uint16_t><<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, ctx.d_lora_tmp, mx.mix_b_bf16, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx],
+                    o_ptr, hc_dim, rank);
             } else {
                 lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                     ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
@@ -2218,15 +2323,34 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                 x_ptr, ctx.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
         } else if (loop_decode_fuse_cfg() && (hc_dim & 3) == 0 && (rank & 3) == 0 && is_vec4_ptr(x_ptr) &&
                    is_vec4_ptr(o_ptr)) {
-            if ((rank & 7) == 0 && rank >= 32) {
-                lora_proj_a_f32_vec4_kernel<8><<<dim3((unsigned) (rank / 8), (unsigned) nt), 256, 0, cs>>>(
-                    ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
+            if (use_bf16) {
+                if ((rank & 7) == 0 && rank >= 32) {
+                    lora_proj_a_f32_vec4_kernel<8, uint16_t><<<dim3((unsigned) (rank / 8), (unsigned) nt), 256, 0, cs>>>(
+                        ctx.d_ws_ns, hc_dim, mx.mix_a_bf16, ctx.d_lora_tmp, hc_dim, rank);
+                } else {
+                    lora_proj_a_f32_vec4_kernel<4, uint16_t><<<dim3((unsigned) (rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                        ctx.d_ws_ns, hc_dim, mx.mix_a_bf16, ctx.d_lora_tmp, hc_dim, rank);
+                }
+                mixer_combine_vec4_kernel<uint16_t><<<dim3((unsigned) (((hc_dim >> 2) + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, ctx.d_lora_tmp, mx.mix_b_bf16, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx],
+                    o_ptr, hc_dim, rank);
             } else {
-                lora_proj_a_f32_vec4_kernel<4><<<dim3((unsigned) (rank / 4), (unsigned) nt), 256, 0, cs>>>(
-                    ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
+                if ((rank & 7) == 0 && rank >= 32) {
+                    lora_proj_a_f32_vec4_kernel<8><<<dim3((unsigned) (rank / 8), (unsigned) nt), 256, 0, cs>>>(
+                        ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
+                } else {
+                    lora_proj_a_f32_vec4_kernel<4><<<dim3((unsigned) (rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                        ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
+                }
+                mixer_combine_vec4_kernel<<<dim3((unsigned) (((hc_dim >> 2) + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, ctx.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                    hc_dim, rank);
             }
-            mixer_combine_vec4_kernel<<<dim3((unsigned) (((hc_dim >> 2) + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, ctx.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+        } else if (use_bf16) {
+            lora_proj_a_f32_kernel<uint16_t><<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
+                ctx.d_ws_ns, hc_dim, mx.mix_a_bf16, ctx.d_lora_tmp, hc_dim, rank);
+            mixer_combine_kernel<uint16_t><<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                x_ptr, ctx.d_lora_tmp, mx.mix_b_bf16, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                 hc_dim, rank);
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
@@ -2250,6 +2374,7 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     float* tmp = is_sh ? ctx.d_sh_lora_tmp : ctx.d_lora_tmp;
     // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
     const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && ctx.blas != nullptr);
+    const bool use_bf16 = loop_weight_bf16_cfg() && lp->a_bf16 != nullptr && lp->b_eff_bf16 != nullptr;
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(ctx.blas, cs);
 
@@ -2264,20 +2389,43 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
                         lp->rank, &one, yp, y_ld);
         } else if (loop_decode_fuse_cfg() && (lp->in_dim & 3) == 0 && (x_ld & 3) == 0 && (lp->rank & 3) == 0 &&
                    is_vec4_ptr(xp) && is_vec4_ptr(lp->a)) {
-            if ((lp->rank & 7) == 0 && lp->rank >= 32) {
-                lora_proj_a_f32_vec4_kernel<8><<<dim3((unsigned) (lp->rank / 8), (unsigned) nt), 256, 0, cs>>>(
-                    xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
+            if (use_bf16) {
+                if ((lp->rank & 7) == 0 && lp->rank >= 32) {
+                    lora_proj_a_f32_vec4_kernel<8, uint16_t><<<dim3((unsigned) (lp->rank / 8), (unsigned) nt), 256, 0, cs>>>(
+                        xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+                } else {
+                    lora_proj_a_f32_vec4_kernel<4, uint16_t><<<dim3((unsigned) (lp->rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                        xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+                }
+                if ((lp->out_dim & 3) == 0 && (y_ld & 3) == 0 && is_vec4_ptr(yp) && is_vec4_ptr(lp->b_eff_bf16)) {
+                    lora_proj_b_add_vec4_kernel<uint16_t><<<dim3((unsigned) (((lp->out_dim >> 2) + 255) / 256), (unsigned) nt),
+                                                            256, 0, cs>>>(tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim,
+                                                                          lp->rank);
+                } else {
+                    lora_proj_b_add_kernel<uint16_t><<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                        tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank);
+                }
             } else {
-                lora_proj_a_f32_vec4_kernel<4><<<dim3((unsigned) (lp->rank / 4), (unsigned) nt), 256, 0, cs>>>(
-                    xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
+                if ((lp->rank & 7) == 0 && lp->rank >= 32) {
+                    lora_proj_a_f32_vec4_kernel<8><<<dim3((unsigned) (lp->rank / 8), (unsigned) nt), 256, 0, cs>>>(
+                        xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
+                } else {
+                    lora_proj_a_f32_vec4_kernel<4><<<dim3((unsigned) (lp->rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                        xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
+                }
+                if ((lp->out_dim & 3) == 0 && (y_ld & 3) == 0 && is_vec4_ptr(yp) && is_vec4_ptr(lp->b_eff)) {
+                    lora_proj_b_add_vec4_kernel<<<dim3((unsigned) (((lp->out_dim >> 2) + 255) / 256), (unsigned) nt),
+                                                  256, 0, cs>>>(tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+                } else {
+                    lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                        tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+                }
             }
-            if ((lp->out_dim & 3) == 0 && (y_ld & 3) == 0 && is_vec4_ptr(yp) && is_vec4_ptr(lp->b_eff)) {
-                lora_proj_b_add_vec4_kernel<<<dim3((unsigned) (((lp->out_dim >> 2) + 255) / 256), (unsigned) nt), 256,
-                                              0, cs>>>(tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
-            } else {
-                lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                    tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
-            }
+        } else if (use_bf16) {
+            lora_proj_a_f32_kernel<uint16_t><<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_kernel<uint16_t><<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank);
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -2299,6 +2447,7 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     float* tmp = is_sh ? ctx.d_sh_lora_tmp : ctx.d_lora_tmp;
     const bool use_blas = (n_tok >= kCublasMinTok && ctx.blas != nullptr && ctx.d_f16_tmp != nullptr &&
                            lp->in_dim <= st.max_f16_in_dim);
+    const bool use_bf16 = loop_weight_bf16_cfg() && lp->a_bf16 != nullptr && lp->b_eff_bf16 != nullptr;
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(ctx.blas, cs);
 
@@ -2314,6 +2463,11 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
                         ctx.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
             cublasSgemm(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
+        } else if (use_bf16) {
+            lora_proj_a_f16_kernel<uint16_t><<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_kernel<uint16_t><<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank);
         } else {
             lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -2341,6 +2495,7 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     float* tmp = ctx.d_lora_tmp;
     const bool use_blas = (!g_batch_capture && n_tok >= kCublasMinTok && ctx.blas != nullptr);
+    const bool use_bf16 = loop_weight_bf16_cfg() && lp->a_bf16 != nullptr && lp->b_eff_bf16 != nullptr;
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(ctx.blas, cs);
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
@@ -2350,6 +2505,9 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
         if (use_blas)
             cublasSgemm(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
                         &zero, tmp, lp->rank);
+        else if (use_bf16)
+            lora_proj_a_f32_kernel<uint16_t><<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
         else
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -2359,6 +2517,9 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
         if (use_blas)
             cublasSgemm(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
+        else if (use_bf16)
+            lora_proj_b_add_kernel<uint16_t><<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank);
         else
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
@@ -2417,11 +2578,21 @@ void loop_lora_add_pair(const float* x, int x_ld, float* y0, int y0_ld, LoopTarg
                         t1 == LoopTarget::kShGate || t1 == LoopTarget::kShUp || t1 == LoopTarget::kShDown);
     float* tmp0 = is_sh ? ctx.d_sh_lora_tmp : ctx.d_lora_tmp;
     float* tmp1 = tmp0 + (size_t) n_tok * (size_t) lp0->rank;
-    lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lp0->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
-        x, x_ld, lp0->a, tmp0, lp1->a, tmp1, lp0->in_dim, lp0->rank);
     const int max_out4 = std::max(lp0->out_dim, lp1->out_dim) >> 2;
-    lora_proj_b_pair_add_vec4_kernel<<<dim3((unsigned) ((max_out4 + 255) / 256), (unsigned) n_tok), 256, 0, cs>>>(
-        tmp0, lp0->b_eff, y0, y0_ld, lp0->out_dim, tmp1, lp1->b_eff, y1, y1_ld, lp1->out_dim, lp0->rank);
+    const bool use_bf16 = loop_weight_bf16_cfg() && lp0->a_bf16 != nullptr && lp1->a_bf16 != nullptr &&
+                          lp0->b_eff_bf16 != nullptr && lp1->b_eff_bf16 != nullptr;
+    if (use_bf16) {
+        lora_proj_a_pair_f32_kernel<4, uint16_t><<<dim3((unsigned) (lp0->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lp0->a_bf16, tmp0, lp1->a_bf16, tmp1, lp0->in_dim, lp0->rank);
+        lora_proj_b_pair_add_vec4_kernel<uint16_t><<<dim3((unsigned) ((max_out4 + 255) / 256), (unsigned) n_tok), 256,
+                                                     0, cs>>>(tmp0, lp0->b_eff_bf16, y0, y0_ld, lp0->out_dim, tmp1,
+                                                              lp1->b_eff_bf16, y1, y1_ld, lp1->out_dim, lp0->rank);
+    } else {
+        lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lp0->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lp0->a, tmp0, lp1->a, tmp1, lp0->in_dim, lp0->rank);
+        lora_proj_b_pair_add_vec4_kernel<<<dim3((unsigned) ((max_out4 + 255) / 256), (unsigned) n_tok), 256, 0, cs>>>(
+            tmp0, lp0->b_eff, y0, y0_ld, lp0->out_dim, tmp1, lp1->b_eff, y1, y1_ld, lp1->out_dim, lp0->rank);
+    }
 }
 
 void loop_gdn_ab_lora_epilogue(const float* x, int x_ld, float* alpha, float* beta, const float* dt, const float* ssm_a,
@@ -2444,12 +2615,22 @@ void loop_gdn_ab_lora_epilogue(const float* x, int x_ld, float* alpha, float* be
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     float* tmp_a = ctx.d_lora_tmp;
     float* tmp_b = tmp_a + (size_t) n_tok * (size_t) lpa->rank;
-    lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lpa->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
-        x, x_ld, lpa->a, tmp_a, lpb->a, tmp_b, lpa->in_dim, lpa->rank);
     const int n = n_tok * hv;
-    lora_proj_b_gdn_ab_epilogue_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, cs>>>(
-        tmp_a, lpa->b_eff, lpa->rank, tmp_b, lpb->b_eff, lpb->rank, alpha, beta, dt, ssm_a, gate_out, beta_out, hv,
-        n_tok);
+    const bool use_bf16 = loop_weight_bf16_cfg() && lpa->a_bf16 != nullptr && lpb->a_bf16 != nullptr &&
+                          lpa->b_eff_bf16 != nullptr && lpb->b_eff_bf16 != nullptr;
+    if (use_bf16) {
+        lora_proj_a_pair_f32_kernel<4, uint16_t><<<dim3((unsigned) (lpa->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lpa->a_bf16, tmp_a, lpb->a_bf16, tmp_b, lpa->in_dim, lpa->rank);
+        lora_proj_b_gdn_ab_epilogue_kernel<uint16_t><<<(unsigned) ((n + 127) / 128), 128, 0, cs>>>(
+            tmp_a, lpa->b_eff_bf16, lpa->rank, tmp_b, lpb->b_eff_bf16, lpb->rank, alpha, beta, dt, ssm_a, gate_out,
+            beta_out, hv, n_tok);
+    } else {
+        lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lpa->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lpa->a, tmp_a, lpb->a, tmp_b, lpa->in_dim, lpa->rank);
+        lora_proj_b_gdn_ab_epilogue_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, cs>>>(
+            tmp_a, lpa->b_eff, lpa->rank, tmp_b, lpb->b_eff, lpb->rank, alpha, beta, dt, ssm_a, gate_out, beta_out, hv,
+            n_tok);
+    }
 }
 
 bool loop_sh_lora_swiglu(const float* x, int x_ld, float* gate, float* up, int n_ff, int pass, int64_t layer,
@@ -2470,10 +2651,20 @@ bool loop_sh_lora_swiglu(const float* x, int x_ld, float* gate, float* up, int n
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     float* tmp_g = ctx.d_sh_lora_tmp;
     float* tmp_u = tmp_g + (size_t) n_tok * (size_t) lpg->rank;
-    lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lpg->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
-        x, x_ld, lpg->a, tmp_g, lpu->a, tmp_u, lpg->in_dim, lpg->rank);
-    lora_proj_b_pair_swiglu_vec4_kernel<<<dim3((unsigned) (((n_ff >> 2) + 127) / 128), (unsigned) n_tok), 128, 0, cs>>>(
-        tmp_g, lpg->b_eff, tmp_u, lpu->b_eff, gate, up, n_ff, lpg->rank);
+    const bool use_bf16 = loop_weight_bf16_cfg() && lpg->a_bf16 != nullptr && lpu->a_bf16 != nullptr &&
+                          lpg->b_eff_bf16 != nullptr && lpu->b_eff_bf16 != nullptr;
+    if (use_bf16) {
+        lora_proj_a_pair_f32_kernel<4, uint16_t><<<dim3((unsigned) (lpg->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lpg->a_bf16, tmp_g, lpu->a_bf16, tmp_u, lpg->in_dim, lpg->rank);
+        lora_proj_b_pair_swiglu_vec4_kernel<uint16_t><<<dim3((unsigned) (((n_ff >> 2) + 127) / 128), (unsigned) n_tok),
+                                                        128, 0, cs>>>(tmp_g, lpg->b_eff_bf16, tmp_u, lpu->b_eff_bf16,
+                                                                      gate, up, n_ff, lpg->rank);
+    } else {
+        lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lpg->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lpg->a, tmp_g, lpu->a, tmp_u, lpg->in_dim, lpg->rank);
+        lora_proj_b_pair_swiglu_vec4_kernel<<<dim3((unsigned) (((n_ff >> 2) + 127) / 128), (unsigned) n_tok), 128, 0,
+                                              cs>>>(tmp_g, lpg->b_eff, tmp_u, lpu->b_eff, gate, up, n_ff, lpg->rank);
+    }
     return true;
 }
 
