@@ -343,6 +343,24 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream,
                     LoopAdapterRole role = LoopAdapterRole::Verifier);
 
+/// True when decode-window LoRA/workspace kernel fusion is active (`STRATA_LOOP_DECODE_FUSE` unset or non-zero).
+bool loop_decode_fuse_active();
+
+/// Add paired LoRA deltas `y0 += (x @ A0^T) @ B0^T` and `y1 += (x @ A1^T) @ B1^T` sharing input `x`.
+void loop_lora_add_pair(const float* x, int x_ld, float* y0, int y0_ld, LoopTarget t0, float* y1, int y1_ld,
+                        LoopTarget t1, int pass, int64_t layer, int n_tok, void* stream,
+                        LoopAdapterRole role = LoopAdapterRole::Verifier);
+
+/// Fused GDN alpha/beta LoRA deltas + softplus/sigmoid epilogue into `gate_out` and `beta_out`.
+void loop_gdn_ab_lora_epilogue(const float* x, int x_ld, float* alpha, float* beta, const float* dt, const float* ssm_a,
+                               float* gate_out, float* beta_out, int hv, int pass, int64_t layer, int n_tok,
+                               void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
+
+/// Fused shared-expert gate/up LoRA deltas + SwiGLU (`gate = silu(gate + d_gate) * (up + d_up)`).
+/// Returns true if both LoRA deltas and SwiGLU were applied; false leaves `gate`/`up` untouched for fallback.
+bool loop_sh_lora_swiglu(const float* x, int x_ld, float* gate, float* up, int n_ff, int pass, int64_t layer,
+                         int n_tok, void* stream, LoopAdapterRole role = LoopAdapterRole::Verifier);
+
 /// CUDA-graph-safe per-token ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]`.
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,

@@ -2911,6 +2911,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 bool gdn_z_done = false;
+                bool gdn_z_lora_done = false;
 #ifdef STRATA_WITH_LOOP
                 const bool gdn_side_p = gdn_side_proj;
                 const bool gdn_b = gdn_br;
@@ -2936,7 +2937,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
                     if (!gdn_z_done) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 }
 #ifdef STRATA_WITH_LOOP
-                if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                if (has_gdn_l) {
+                    if (gdn_z_done && loop_decode_fuse_active()) {
+                        loop_lora_add_pair(xm, (int) N, qkv + (size_t) tb * C, (int) C, LoopTarget::kGdnQkv,
+                                           z_ + (size_t) tb * ZV, (int) ZV, LoopTarget::kGdnZ, pass, l, n, cs);
+                        gdn_z_lora_done = true;
+                    } else {
+                        loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                    }
+                }
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -3020,11 +3029,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
                 if (has_ab_l) {
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
-                    loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
-                    loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs);
-                    loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
-                                         (const float*) wdt->data, (const float*) wsa->data,
-                                         gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
+                    if (loop_decode_fuse_active()) {
+                        loop_gdn_ab_lora_epilogue(xm, (int) N, ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
+                                                  (const float*) wdt->data, (const float*) wsa->data,
+                                                  gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, pass, l, n,
+                                                  cs);
+                    } else {
+                        loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
+                        loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs);
+                        loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
+                                             (const float*) wdt->data, (const float*) wsa->data,
+                                             gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
+                    }
                 } else if (!fuse_ab && !gdn_sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
 #else
                 if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
@@ -3044,7 +3060,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #endif
                 }
 #ifdef STRATA_WITH_LOOP
-                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                if (has_gdn_l && !gdn_z_lora_done) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
@@ -3675,10 +3691,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #endif
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
-                    loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
-                                  LoopTarget::kQsaK, n, cs);
-                    loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
-                                  LoopTarget::kQsaV, n, cs);
+                    if (loop_decode_fuse_active()) {
+                        loop_lora_add_pair(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                                           LoopTarget::kQsaK, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                                           LoopTarget::kQsaV, pass, l, n, cs);
+                    } else {
+                        loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                      LoopTarget::kQsaK, n, cs);
+                        loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                      LoopTarget::kQsaV, n, cs);
+                    }
                 }
 #endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
@@ -4184,7 +4206,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
         const bool sg_aux_ok = !sh_offload && g_lfuse() && g_lfuse_gate() && (!sh_fork || sh_fork_late) &&
                                (lfuse_on(n) || (dec_batch && n > 1 && n <= kVerifyMaxT && shared_expert_native_bf16_enabled()));
 #ifdef STRATA_WITH_LOOP
-        const WeightRef* w_sgi = (!has_gate_l && sg_aux_ok) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi =
+            ((!has_gate_l || loop_decode_fuse_active()) && sg_aux_ok) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #else
         const WeightRef* w_sgi = sg_aux_ok ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
@@ -4204,8 +4227,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
             try {
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
+                if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                    sg_aux = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                           logits_ + tb * NE, NE, N, NE, n,
+                                                           (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                if (!sg_aux)
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                              NE, N, NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
                 if (native_router_enabled() && NE == 512 && K == 10)

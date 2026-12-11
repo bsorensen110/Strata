@@ -827,13 +827,21 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                 else native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
             }
 #ifdef STRATA_WITH_LOOP
-            if (has_sh_lora) {
+            const bool sh_lora_swiglu_done =
+                has_sh_lora && loop_decode_fuse_active() &&
+                loop_sh_lora_swiglu(x, (int) n_embd, gate, up, (int) n_ff, loop_pass, loop_layer, n_tok, stream);
+            if (has_sh_lora && !sh_lora_swiglu_done) {
                 loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
                 loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
             }
+#else
+            constexpr bool sh_lora_swiglu_done = false;
 #endif
             const int n = (int) (n_ff * n_tok);
-            if (fused_swiglu_q81_enabled() && !has_down_lora) {
+            if (sh_lora_swiglu_done) {
+                if (down_il) native_quantize_q8_1_il(gate, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
+                else native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+            } else if (fused_swiglu_q81_enabled() && !has_down_lora) {
                 if (down_il) native_swiglu_quantize_q8_1_il(gate, up, nw.q8_1, nw.q8_il, (int) n_ff, n_tok, stream);
                 else native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
             } else {

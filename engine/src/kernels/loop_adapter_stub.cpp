@@ -86,6 +86,22 @@ void loop_cd_hidden(const float*, const float*, float*, float, int, void*, LoopA
     throw std::runtime_error("loop_cd_hidden: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
+bool loop_decode_fuse_active() { return false; }
+
+void loop_lora_add_pair(const float*, int, float*, int, LoopTarget, float*, int, LoopTarget, int, int64_t, int, void*,
+                        LoopAdapterRole) {
+    throw std::runtime_error("loop_lora_add_pair: --loop-adapter is only supported on CUDA/HIP builds");
+}
+
+void loop_gdn_ab_lora_epilogue(const float*, int, float*, float*, const float*, const float*, float*, float*, int, int,
+                               int64_t, int, void*, LoopAdapterRole) {
+    throw std::runtime_error("loop_gdn_ab_lora_epilogue: --loop-adapter is only supported on CUDA/HIP builds");
+}
+
+bool loop_sh_lora_swiglu(const float*, int, float*, float*, int, int, int64_t, int, void*, LoopAdapterRole) {
+    throw std::runtime_error("loop_sh_lora_swiglu: --loop-adapter is only supported on CUDA/HIP builds");
+}
+
 void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, int, void*, LoopAdapterRole) {
     throw std::runtime_error("loop_cd_hidden_per_tok: --loop-adapter is only supported on CUDA/HIP builds");
 }

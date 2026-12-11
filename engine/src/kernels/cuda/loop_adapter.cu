@@ -33,6 +33,18 @@ constexpr int kCublasMinTok = 8;
 thread_local bool g_batch_capture = false;
 constexpr float kRmsEps = 1e-6f;
 
+bool loop_decode_fuse_cfg() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_LOOP_DECODE_FUSE");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return enabled;
+}
+
+inline bool is_vec4_ptr(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & uintptr_t{15}) == 0;
+}
+
 struct HostTensor {
     std::vector<int64_t> shape;
     std::vector<float> data;
@@ -716,6 +728,407 @@ __global__ void scale_rows_flag_kernel(float* __restrict__ tmp, int rank, int ro
     if (flag[idx / rank] > 0.5f) tmp[idx] *= cd;
 }
 
+// Fused dual RMSNorm for WorkspaceEntry: bx in [0, hc) norms m_prev -> ns, bx in [hc, 2*hc) norms anchor -> na + rms.
+// Launch: grid(2 * hc, n_tok), block(256)
+__global__ void workspace_dual_rmsnorm_kernel(const float* __restrict__ s_ptr, const float* __restrict__ a_ptr,
+                                              const float* __restrict__ norm_s_w, const float* __restrict__ norm_a_w,
+                                              float* __restrict__ ns_out, float* __restrict__ na_out,
+                                              float* __restrict__ rms_out, int n_embd, int hc, float eps) {
+    const int bx = blockIdx.x;
+    const bool is_a = bx >= hc;
+    const int c = is_a ? (bx - hc) : bx;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float* xr = (is_a ? a_ptr : s_ptr) + base;
+    const float* wr = (is_a ? norm_a_w : norm_s_w) + (size_t) c * (size_t) n_embd;
+    float* yr = (is_a ? na_out : ns_out) + base;
+
+    float sum = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float v = xr[i];
+        sum += v * v;
+    }
+    __shared__ float smem[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) {
+            const float ms = tot / (float) n_embd + eps;
+            smem[0] = rsqrtf(ms);
+            if (is_a && rms_out != nullptr) rms_out[(size_t) t * (size_t) hc + (size_t) c] = sqrtf(ms);
+        }
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        yr[i] = xr[i] * inv * wr[i];
+    }
+}
+
+template <int R_CTA>
+__global__ void workspace_proj_a_vec4_kernel(const float* __restrict__ ns, const float* __restrict__ na,
+                                             const float* __restrict__ entry_a, float* __restrict__ tmp, int hc_dim,
+                                             int rank) {
+    const int r0 = blockIdx.x * R_CTA;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int hc_dim4 = hc_dim >> 2;
+    const float4* nsr4 = reinterpret_cast<const float4*>(ns + (size_t) t * (size_t) hc_dim);
+    const float4* nar4 = reinterpret_cast<const float4*>(na + (size_t) t * (size_t) hc_dim);
+    float sums[R_CTA];
+#pragma unroll
+    for (int i = 0; i < R_CTA; ++i) sums[i] = 0.0f;
+    for (int k4 = tid; k4 < hc_dim4; k4 += blockDim.x) {
+        const float4 vn = nsr4[k4];
+        const float4 va = nar4[k4];
+#pragma unroll
+        for (int i = 0; i < R_CTA; ++i) {
+            const float* ar = entry_a + (size_t) (r0 + i) * (size_t) (2 * hc_dim);
+            const float4 al = reinterpret_cast<const float4*>(ar)[k4];
+            const float4 ar_r = reinterpret_cast<const float4*>(ar + hc_dim)[k4];
+            sums[i] += vn.x * al.x + vn.y * al.y + vn.z * al.z + vn.w * al.w;
+            sums[i] += va.x * ar_r.x + va.y * ar_r.y + va.z * ar_r.z + va.w * ar_r.w;
+        }
+    }
+    __shared__ float smem[R_CTA][8];
+    const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+    for (int i = 0; i < R_CTA; ++i) {
+        sums[i] = warp_sum_f(sums[i]);
+        if (lane == 0) smem[i][warp] = sums[i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < R_CTA; ++i) {
+            float tot = (tid < (int) (blockDim.x >> 5)) ? smem[i][tid] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) (r0 + i)] = tot;
+        }
+    }
+}
+
+__global__ void workspace_combine_vec4_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
+                                              const float* __restrict__ rms_a, const float* __restrict__ tmp,
+                                              const float* __restrict__ entry_b, const float* __restrict__ gs_eff,
+                                              const float* __restrict__ gm_eff, float* __restrict__ R_out, int n_embd,
+                                              int hc, int hc_dim, int rank) {
+    const int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = j4 << 2;
+    const int t = blockIdx.y;
+    if (j >= hc_dim) return;
+    const int c = j / n_embd;
+    const float rms = rms_a[(size_t) t * (size_t) hc + (size_t) c];
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float4 a4 = *reinterpret_cast<const float4*>(anchor + idx);
+    const float4 s4 = *reinterpret_cast<const float4*>(ns + idx);
+    const float4 gs4 = *reinterpret_cast<const float4*>(gs_eff + j);
+    const float4 gm4 = *reinterpret_cast<const float4*>(gm_eff + j);
+    const float4* tr4 = reinterpret_cast<const float4*>(tmp + (size_t) t * (size_t) rank);
+    const float4* br0 = reinterpret_cast<const float4*>(entry_b + (size_t) (j + 0) * (size_t) rank);
+    const float4* br1 = reinterpret_cast<const float4*>(entry_b + (size_t) (j + 1) * (size_t) rank);
+    const float4* br2 = reinterpret_cast<const float4*>(entry_b + (size_t) (j + 2) * (size_t) rank);
+    const float4* br3 = reinterpret_cast<const float4*>(entry_b + (size_t) (j + 3) * (size_t) rank);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int rank4 = rank >> 2;
+    for (int r4 = 0; r4 < rank4; ++r4) {
+        const float4 tv = tr4[r4];
+        const float4 b0 = br0[r4], b1 = br1[r4], b2 = br2[r4], b3 = br3[r4];
+        d0 += tv.x * b0.x + tv.y * b0.y + tv.z * b0.z + tv.w * b0.w;
+        d1 += tv.x * b1.x + tv.y * b1.y + tv.z * b1.z + tv.w * b1.w;
+        d2 += tv.x * b2.x + tv.y * b2.y + tv.z * b2.z + tv.w * b2.w;
+        d3 += tv.x * b3.x + tv.y * b3.y + tv.z * b3.z + tv.w * b3.w;
+    }
+    float4 out;
+    out.x = a4.x + gs4.x * (s4.x * rms - a4.x) + gm4.x * d0;
+    out.y = a4.y + gs4.y * (s4.y * rms - a4.y) + gm4.y * d1;
+    out.z = a4.z + gs4.z * (s4.z * rms - a4.z) + gm4.z * d2;
+    out.w = a4.w + gs4.w * (s4.w * rms - a4.w) + gm4.w * d3;
+    *reinterpret_cast<float4*>(R_out + idx) = out;
+}
+
+__global__ void mixer_combine_vec4_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
+                                          const float* __restrict__ mix_b, const float* __restrict__ g_eff,
+                                          const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
+                                          int rank) {
+    const int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = j4 << 2;
+    const int t = blockIdx.y;
+    if (j >= hc_dim) return;
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float4 x4 = *reinterpret_cast<const float4*>(x + idx);
+    const float4 g4 = *reinterpret_cast<const float4*>(g_eff + j);
+    const float4 dk4 = *reinterpret_cast<const float4*>(dk_eff + j);
+    const float4* tr4 = reinterpret_cast<const float4*>(tmp + (size_t) t * (size_t) rank);
+    const float4* br0 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 0) * (size_t) rank);
+    const float4* br1 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 1) * (size_t) rank);
+    const float4* br2 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 2) * (size_t) rank);
+    const float4* br3 = reinterpret_cast<const float4*>(mix_b + (size_t) (j + 3) * (size_t) rank);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int rank4 = rank >> 2;
+    for (int r4 = 0; r4 < rank4; ++r4) {
+        const float4 tv = tr4[r4];
+        const float4 b0 = br0[r4], b1 = br1[r4], b2 = br2[r4], b3 = br3[r4];
+        d0 += tv.x * b0.x + tv.y * b0.y + tv.z * b0.z + tv.w * b0.w;
+        d1 += tv.x * b1.x + tv.y * b1.y + tv.z * b1.z + tv.w * b1.w;
+        d2 += tv.x * b2.x + tv.y * b2.y + tv.z * b2.z + tv.w * b2.w;
+        d3 += tv.x * b3.x + tv.y * b3.y + tv.z * b3.z + tv.w * b3.w;
+    }
+    float4 out;
+    out.x = x4.x + dk4.x * x4.x + g4.x * d0;
+    out.y = x4.y + dk4.y * x4.y + g4.y * d1;
+    out.z = x4.z + dk4.z * x4.z + g4.z * d2;
+    out.w = x4.w + dk4.w * x4.w + g4.w * d3;
+    *reinterpret_cast<float4*>(R_out + idx) = out;
+}
+
+template <int R_CTA>
+__global__ void lora_proj_a_f32_vec4_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
+                                            float* __restrict__ tmp, int in_dim, int rank) {
+    const int r0 = blockIdx.x * R_CTA;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int in_dim4 = in_dim >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(x + (size_t) t * (size_t) x_ld);
+    float sums[R_CTA];
+#pragma unroll
+    for (int i = 0; i < R_CTA; ++i) sums[i] = 0.0f;
+    for (int k4 = tid; k4 < in_dim4; k4 += blockDim.x) {
+        const float4 xv = xr4[k4];
+#pragma unroll
+        for (int i = 0; i < R_CTA; ++i) {
+            const float4 av = reinterpret_cast<const float4*>(a + (size_t) (r0 + i) * (size_t) in_dim)[k4];
+            sums[i] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+        }
+    }
+    __shared__ float smem[R_CTA][8];
+    const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+    for (int i = 0; i < R_CTA; ++i) {
+        sums[i] = warp_sum_f(sums[i]);
+        if (lane == 0) smem[i][warp] = sums[i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < R_CTA; ++i) {
+            float tot = (tid < (int) (blockDim.x >> 5)) ? smem[i][tid] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) (r0 + i)] = tot;
+        }
+    }
+}
+
+__global__ void lora_proj_b_add_vec4_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff,
+                                            float* __restrict__ y, int y_ld, int out_dim, int rank) {
+    const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int o = o4 << 2;
+    const int t = blockIdx.y;
+    if (o >= out_dim) return;
+    const float4* tr4 = reinterpret_cast<const float4*>(tmp + (size_t) t * (size_t) rank);
+    const float4* br0 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 0) * (size_t) rank);
+    const float4* br1 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 1) * (size_t) rank);
+    const float4* br2 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 2) * (size_t) rank);
+    const float4* br3 = reinterpret_cast<const float4*>(b_eff + (size_t) (o + 3) * (size_t) rank);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const int rank4 = rank >> 2;
+    for (int r4 = 0; r4 < rank4; ++r4) {
+        const float4 tv = tr4[r4];
+        const float4 b0 = br0[r4], b1 = br1[r4], b2 = br2[r4], b3 = br3[r4];
+        a0 += tv.x * b0.x + tv.y * b0.y + tv.z * b0.z + tv.w * b0.w;
+        a1 += tv.x * b1.x + tv.y * b1.y + tv.z * b1.z + tv.w * b1.w;
+        a2 += tv.x * b2.x + tv.y * b2.y + tv.z * b2.z + tv.w * b2.w;
+        a3 += tv.x * b3.x + tv.y * b3.y + tv.z * b3.z + tv.w * b3.w;
+    }
+    float4* y4 = reinterpret_cast<float4*>(y + (size_t) t * (size_t) y_ld + (size_t) o);
+    float4 cur = *y4;
+    cur.x += a0;
+    cur.y += a1;
+    cur.z += a2;
+    cur.w += a3;
+    *y4 = cur;
+}
+
+template <int R_CTA>
+__global__ void lora_proj_a_pair_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a0,
+                                            float* __restrict__ tmp0, const float* __restrict__ a1,
+                                            float* __restrict__ tmp1, int in_dim, int rank) {
+    const int r0 = blockIdx.x * R_CTA;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int in_dim4 = in_dim >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(x + (size_t) t * (size_t) x_ld);
+    float s0[R_CTA], s1[R_CTA];
+#pragma unroll
+    for (int i = 0; i < R_CTA; ++i) { s0[i] = 0.0f; s1[i] = 0.0f; }
+    for (int k4 = tid; k4 < in_dim4; k4 += blockDim.x) {
+        const float4 xv = xr4[k4];
+#pragma unroll
+        for (int i = 0; i < R_CTA; ++i) {
+            const float4 av0 = reinterpret_cast<const float4*>(a0 + (size_t) (r0 + i) * (size_t) in_dim)[k4];
+            const float4 av1 = reinterpret_cast<const float4*>(a1 + (size_t) (r0 + i) * (size_t) in_dim)[k4];
+            s0[i] += xv.x * av0.x + xv.y * av0.y + xv.z * av0.z + xv.w * av0.w;
+            s1[i] += xv.x * av1.x + xv.y * av1.y + xv.z * av1.z + xv.w * av1.w;
+        }
+    }
+    __shared__ float sm0[R_CTA][8], sm1[R_CTA][8];
+    const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+    for (int i = 0; i < R_CTA; ++i) {
+        s0[i] = warp_sum_f(s0[i]);
+        s1[i] = warp_sum_f(s1[i]);
+        if (lane == 0) { sm0[i][warp] = s0[i]; sm1[i][warp] = s1[i]; }
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < R_CTA; ++i) {
+            float t0 = (tid < (int) (blockDim.x >> 5)) ? sm0[i][tid] : 0.0f;
+            float t1 = (tid < (int) (blockDim.x >> 5)) ? sm1[i][tid] : 0.0f;
+            t0 = warp_sum_f(t0);
+            t1 = warp_sum_f(t1);
+            if (tid == 0) {
+                tmp0[(size_t) t * (size_t) rank + (size_t) (r0 + i)] = t0;
+                tmp1[(size_t) t * (size_t) rank + (size_t) (r0 + i)] = t1;
+            }
+        }
+    }
+}
+
+__global__ void lora_proj_b_pair_add_vec4_kernel(const float* __restrict__ tmp0, const float* __restrict__ b0,
+                                                 float* __restrict__ y0, int y0_ld, int out0,
+                                                 const float* __restrict__ tmp1, const float* __restrict__ b1,
+                                                 float* __restrict__ y1, int y1_ld, int out1, int rank) {
+    const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int o = o4 << 2;
+    const int t = blockIdx.y;
+    const int rank4 = rank >> 2;
+    if (o < out0) {
+        const float4* tr4 = reinterpret_cast<const float4*>(tmp0 + (size_t) t * (size_t) rank);
+        const float4* br0 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 0) * (size_t) rank);
+        const float4* br1 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 1) * (size_t) rank);
+        const float4* br2 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 2) * (size_t) rank);
+        const float4* br3 = reinterpret_cast<const float4*>(b0 + (size_t) (o + 3) * (size_t) rank);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int r4 = 0; r4 < rank4; ++r4) {
+            const float4 tv = tr4[r4];
+            const float4 v0 = br0[r4], v1 = br1[r4], v2 = br2[r4], v3 = br3[r4];
+            a0 += tv.x * v0.x + tv.y * v0.y + tv.z * v0.z + tv.w * v0.w;
+            a1 += tv.x * v1.x + tv.y * v1.y + tv.z * v1.z + tv.w * v1.w;
+            a2 += tv.x * v2.x + tv.y * v2.y + tv.z * v2.z + tv.w * v2.w;
+            a3 += tv.x * v3.x + tv.y * v3.y + tv.z * v3.z + tv.w * v3.w;
+        }
+        float4* yp4 = reinterpret_cast<float4*>(y0 + (size_t) t * (size_t) y0_ld + (size_t) o);
+        float4 cur = *yp4;
+        cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
+        *yp4 = cur;
+    }
+    if (o < out1) {
+        const float4* tr4 = reinterpret_cast<const float4*>(tmp1 + (size_t) t * (size_t) rank);
+        const float4* br0 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 0) * (size_t) rank);
+        const float4* br1 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 1) * (size_t) rank);
+        const float4* br2 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 2) * (size_t) rank);
+        const float4* br3 = reinterpret_cast<const float4*>(b1 + (size_t) (o + 3) * (size_t) rank);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int r4 = 0; r4 < rank4; ++r4) {
+            const float4 tv = tr4[r4];
+            const float4 v0 = br0[r4], v1 = br1[r4], v2 = br2[r4], v3 = br3[r4];
+            a0 += tv.x * v0.x + tv.y * v0.y + tv.z * v0.z + tv.w * v0.w;
+            a1 += tv.x * v1.x + tv.y * v1.y + tv.z * v1.z + tv.w * v1.w;
+            a2 += tv.x * v2.x + tv.y * v2.y + tv.z * v2.z + tv.w * v2.w;
+            a3 += tv.x * v3.x + tv.y * v3.y + tv.z * v3.z + tv.w * v3.w;
+        }
+        float4* yp4 = reinterpret_cast<float4*>(y1 + (size_t) t * (size_t) y1_ld + (size_t) o);
+        float4 cur = *yp4;
+        cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
+        *yp4 = cur;
+    }
+}
+
+__global__ void lora_proj_b_gdn_ab_epilogue_kernel(const float* __restrict__ tmp_a, const float* __restrict__ b_a,
+                                                     int rank_a, const float* __restrict__ tmp_b,
+                                                     const float* __restrict__ b_b, int rank_b,
+                                                     const float* __restrict__ alpha, const float* __restrict__ beta,
+                                                     const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                     float* __restrict__ gate_out, float* __restrict__ beta_out,
+                                                     int hv, int n_tok) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tok * hv) return;
+    const int t = idx / hv;
+    const int h = idx % hv;
+    float da = 0.0f;
+    if (b_a != nullptr) {
+        const float* ta = tmp_a + (size_t) t * (size_t) rank_a;
+        const float* ba = b_a + (size_t) h * (size_t) rank_a;
+        for (int r = 0; r < rank_a; ++r) da += ta[r] * ba[r];
+    }
+    float db = 0.0f;
+    if (b_b != nullptr) {
+        const float* tb = tmp_b + (size_t) t * (size_t) rank_b;
+        const float* bb = b_b + (size_t) h * (size_t) rank_b;
+        for (int r = 0; r < rank_b; ++r) db += tb[r] * bb[r];
+    }
+    const float a = alpha[idx] + da + dt[h];
+    const float sp = (a > 20.0f) ? a : log1pf(expf(a));
+    gate_out[idx] = sp * ssm_a[h];
+    const float b = beta[idx] + db;
+    beta_out[idx] = 1.0f / (1.0f + expf(-b));
+}
+
+__global__ void lora_proj_b_pair_swiglu_vec4_kernel(const float* __restrict__ tmp_g, const float* __restrict__ b_g,
+                                                    const float* __restrict__ tmp_u, const float* __restrict__ b_u,
+                                                    float* __restrict__ gate, const float* __restrict__ up,
+                                                    int n_ff, int rank) {
+    const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int o = o4 << 2;
+    const int t = blockIdx.y;
+    if (o >= n_ff) return;
+    const int rank4 = rank >> 2;
+    const float4* tg4 = reinterpret_cast<const float4*>(tmp_g + (size_t) t * (size_t) rank);
+    const float4* tu4 = reinterpret_cast<const float4*>(tmp_u + (size_t) t * (size_t) rank);
+    const float4* bg0 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 0) * (size_t) rank);
+    const float4* bg1 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 1) * (size_t) rank);
+    const float4* bg2 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 2) * (size_t) rank);
+    const float4* bg3 = reinterpret_cast<const float4*>(b_g + (size_t) (o + 3) * (size_t) rank);
+    const float4* bu0 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 0) * (size_t) rank);
+    const float4* bu1 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 1) * (size_t) rank);
+    const float4* bu2 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 2) * (size_t) rank);
+    const float4* bu3 = reinterpret_cast<const float4*>(b_u + (size_t) (o + 3) * (size_t) rank);
+    float dg0 = 0.0f, dg1 = 0.0f, dg2 = 0.0f, dg3 = 0.0f;
+    float du0 = 0.0f, du1 = 0.0f, du2 = 0.0f, du3 = 0.0f;
+    for (int r4 = 0; r4 < rank4; ++r4) {
+        const float4 vg = tg4[r4];
+        const float4 vu = tu4[r4];
+        const float4 g0 = bg0[r4], g1 = bg1[r4], g2 = bg2[r4], g3 = bg3[r4];
+        const float4 u0 = bu0[r4], u1 = bu1[r4], u2 = bu2[r4], u3 = bu3[r4];
+        dg0 += vg.x * g0.x + vg.y * g0.y + vg.z * g0.z + vg.w * g0.w;
+        dg1 += vg.x * g1.x + vg.y * g1.y + vg.z * g1.z + vg.w * g1.w;
+        dg2 += vg.x * g2.x + vg.y * g2.y + vg.z * g2.z + vg.w * g2.w;
+        dg3 += vg.x * g3.x + vg.y * g3.y + vg.z * g3.z + vg.w * g3.w;
+        du0 += vu.x * u0.x + vu.y * u0.y + vu.z * u0.z + vu.w * u0.w;
+        du1 += vu.x * u1.x + vu.y * u1.y + vu.z * u1.z + vu.w * u1.w;
+        du2 += vu.x * u2.x + vu.y * u2.y + vu.z * u2.z + vu.w * u2.w;
+        du3 += vu.x * u3.x + vu.y * u3.y + vu.z * u3.z + vu.w * u3.w;
+    }
+    const size_t idx = (size_t) t * (size_t) n_ff + (size_t) o;
+    float4* g4p = reinterpret_cast<float4*>(gate + idx);
+    const float4* u4p = reinterpret_cast<const float4*>(up + idx);
+    const float4 gv = *g4p;
+    const float4 uv = *u4p;
+    const float gx = gv.x + dg0, gy = gv.y + dg1, gz = gv.z + dg2, gw = gv.w + dg3;
+    float4 out;
+    out.x = __fdividef(gx, 1.0f + __expf(-gx)) * (uv.x + du0);
+    out.y = __fdividef(gy, 1.0f + __expf(-gy)) * (uv.y + du1);
+    out.z = __fdividef(gz, 1.0f + __expf(-gz)) * (uv.z + du2);
+    out.w = __fdividef(gw, 1.0f + __expf(-gw)) * (uv.w + du3);
+    *g4p = out;
+}
+
 std::string g_coda_sel = "universal";
 
 const char* target_suffix(LoopTarget t) {
@@ -1245,7 +1658,18 @@ bool loop_adapter_prepare_batch(std::string& err, bool with_concurrent_prefill) 
           STRATA_LOOP_RESOLVE(loop_cd_hidden_per_tok_kernel) &&
           STRATA_LOOP_RESOLVE(dual_mix_norm_kernel) &&
           STRATA_LOOP_RESOLVE(silu_inplace_kernel) &&
-          STRATA_LOOP_RESOLVE(scale_rows_flag_kernel)))
+          STRATA_LOOP_RESOLVE(scale_rows_flag_kernel) &&
+          STRATA_LOOP_RESOLVE(workspace_dual_rmsnorm_kernel) &&
+          STRATA_LOOP_RESOLVE(workspace_proj_a_vec4_kernel<4>) &&
+          STRATA_LOOP_RESOLVE(workspace_combine_vec4_kernel) &&
+          STRATA_LOOP_RESOLVE(mixer_combine_vec4_kernel) &&
+          STRATA_LOOP_RESOLVE(lora_proj_a_f32_vec4_kernel<4>) &&
+          STRATA_LOOP_RESOLVE(lora_proj_a_f32_vec4_kernel<8>) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_add_vec4_kernel) &&
+          STRATA_LOOP_RESOLVE(lora_proj_a_pair_f32_kernel<4>) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_pair_add_vec4_kernel) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_gdn_ab_epilogue_kernel) &&
+          STRATA_LOOP_RESOLVE(lora_proj_b_pair_swiglu_vec4_kernel)))
         return false;
 #undef STRATA_LOOP_RESOLVE
     if (with_concurrent_prefill) {
@@ -1687,6 +2111,25 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
         const float* s_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
 
+        const bool fuse_ws = !use_blas && loop_decode_fuse_cfg() && (hc_dim & 3) == 0 && (n_embd & 3) == 0 &&
+                             (rank & 3) == 0 && is_vec4_ptr(a_ptr) && is_vec4_ptr(s_ptr) && is_vec4_ptr(o_ptr);
+        if (fuse_ws) {
+            workspace_dual_rmsnorm_kernel<<<dim3((unsigned) (2 * hc), (unsigned) nt), 256, 0, cs>>>(
+                s_ptr, a_ptr, st.we.norm_s_w, st.we.norm_a_w, ctx.d_ws_ns, ctx.d_ws_na, ctx.d_ws_rms, n_embd, hc,
+                kRmsEps);
+            if ((rank & 3) == 0) {
+                workspace_proj_a_vec4_kernel<4><<<dim3((unsigned) (rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                    ctx.d_ws_ns, ctx.d_ws_na, st.we.entry_a, ctx.d_lora_tmp, hc_dim, rank);
+            } else {
+                workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
+                    ctx.d_ws_ns, ctx.d_ws_na, st.we.entry_a, ctx.d_lora_tmp, hc_dim, rank);
+            }
+            workspace_combine_vec4_kernel<<<dim3((unsigned) (((hc_dim >> 2) + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                a_ptr, ctx.d_ws_ns, ctx.d_ws_rms, ctx.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
+                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
+            continue;
+        }
+
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             s_ptr, st.we.norm_s_w, ctx.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
@@ -1773,6 +2216,18 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                         &zero, ctx.d_ws_na, hc_dim);
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, ctx.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+        } else if (loop_decode_fuse_cfg() && (hc_dim & 3) == 0 && (rank & 3) == 0 && is_vec4_ptr(x_ptr) &&
+                   is_vec4_ptr(o_ptr)) {
+            if ((rank & 7) == 0 && rank >= 32) {
+                lora_proj_a_f32_vec4_kernel<8><<<dim3((unsigned) (rank / 8), (unsigned) nt), 256, 0, cs>>>(
+                    ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
+            } else {
+                lora_proj_a_f32_vec4_kernel<4><<<dim3((unsigned) (rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                    ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
+            }
+            mixer_combine_vec4_kernel<<<dim3((unsigned) (((hc_dim >> 2) + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                x_ptr, ctx.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                hc_dim, rank);
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 ctx.d_ws_ns, hc_dim, mx.mix_a, ctx.d_lora_tmp, hc_dim, rank);
@@ -1807,6 +2262,22 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
                         &zero, tmp, lp->rank);
             cublasSgemm(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
+        } else if (loop_decode_fuse_cfg() && (lp->in_dim & 3) == 0 && (x_ld & 3) == 0 && (lp->rank & 3) == 0 &&
+                   is_vec4_ptr(xp) && is_vec4_ptr(lp->a)) {
+            if ((lp->rank & 7) == 0 && lp->rank >= 32) {
+                lora_proj_a_f32_vec4_kernel<8><<<dim3((unsigned) (lp->rank / 8), (unsigned) nt), 256, 0, cs>>>(
+                    xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
+            } else {
+                lora_proj_a_f32_vec4_kernel<4><<<dim3((unsigned) (lp->rank / 4), (unsigned) nt), 256, 0, cs>>>(
+                    xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
+            }
+            if ((lp->out_dim & 3) == 0 && (y_ld & 3) == 0 && is_vec4_ptr(yp) && is_vec4_ptr(lp->b_eff)) {
+                lora_proj_b_add_vec4_kernel<<<dim3((unsigned) (((lp->out_dim >> 2) + 255) / 256), (unsigned) nt), 256,
+                                              0, cs>>>(tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            } else {
+                lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            }
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -1919,6 +2390,91 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
     loop_cd_hidden_per_tok_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0,
                                     static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
                                                                          (int) la.n_embd, (int) la.hc);
+}
+
+bool loop_decode_fuse_active() { return g_batch_capture && loop_decode_fuse_cfg(); }
+
+void loop_lora_add_pair(const float* x, int x_ld, float* y0, int y0_ld, LoopTarget t0, float* y1, int y1_ld,
+                        LoopTarget t1, int pass, int64_t layer, int n_tok, void* stream, LoopAdapterRole role) {
+    const LoopLoraPair* lp0 = g_pub.lora(pass, layer, t0);
+    const LoopLoraPair* lp1 = g_pub.lora(pass, layer, t1);
+    if (!lp0 && !lp1) return;
+    if (n_tok <= 0) return;
+    if (!lp0 || !lp1 || !loop_decode_fuse_cfg() || (!g_batch_capture && n_tok >= kCublasMinTok) ||
+        n_tok > kChunkTok || lp0->in_dim != lp1->in_dim || lp0->rank != lp1->rank ||
+        (lp0->rank & 3) != 0 || 2 * lp0->rank > kMaxRank || (lp0->in_dim & 3) != 0 || (x_ld & 3) != 0 ||
+        (lp0->out_dim & 3) != 0 || (lp1->out_dim & 3) != 0 || (y0_ld & 3) != 0 || (y1_ld & 3) != 0 ||
+        !is_vec4_ptr(x) || !is_vec4_ptr(lp0->a) || !is_vec4_ptr(lp1->a) || !is_vec4_ptr(lp0->b_eff) ||
+        !is_vec4_ptr(lp1->b_eff) || !is_vec4_ptr(y0) || !is_vec4_ptr(y1)) {
+        if (lp0) loop_lora_add(x, x_ld, y0, y0_ld, pass, layer, t0, n_tok, stream, role);
+        if (lp1) loop_lora_add(x, x_ld, y1, y1_ld, pass, layer, t1, n_tok, stream, role);
+        return;
+    }
+    LoopAdapterStore& st = current_store();
+    LoopAdapterExecCtx& ctx = require_role(st, role);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const bool is_sh = (t0 == LoopTarget::kShGate || t0 == LoopTarget::kShUp || t0 == LoopTarget::kShDown ||
+                        t1 == LoopTarget::kShGate || t1 == LoopTarget::kShUp || t1 == LoopTarget::kShDown);
+    float* tmp0 = is_sh ? ctx.d_sh_lora_tmp : ctx.d_lora_tmp;
+    float* tmp1 = tmp0 + (size_t) n_tok * (size_t) lp0->rank;
+    lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lp0->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+        x, x_ld, lp0->a, tmp0, lp1->a, tmp1, lp0->in_dim, lp0->rank);
+    const int max_out4 = std::max(lp0->out_dim, lp1->out_dim) >> 2;
+    lora_proj_b_pair_add_vec4_kernel<<<dim3((unsigned) ((max_out4 + 255) / 256), (unsigned) n_tok), 256, 0, cs>>>(
+        tmp0, lp0->b_eff, y0, y0_ld, lp0->out_dim, tmp1, lp1->b_eff, y1, y1_ld, lp1->out_dim, lp0->rank);
+}
+
+void loop_gdn_ab_lora_epilogue(const float* x, int x_ld, float* alpha, float* beta, const float* dt, const float* ssm_a,
+                               float* gate_out, float* beta_out, int hv, int pass, int64_t layer, int n_tok,
+                               void* stream, LoopAdapterRole role) {
+    if (n_tok <= 0 || hv <= 0) return;
+    const LoopLoraPair* lpa = g_pub.lora(pass, layer, LoopTarget::kGdnA);
+    const LoopLoraPair* lpb = g_pub.lora(pass, layer, LoopTarget::kGdnB);
+    if (!lpa || !lpb || !loop_decode_fuse_cfg() || (!g_batch_capture && n_tok >= kCublasMinTok) ||
+        n_tok > kChunkTok || lpa->in_dim != lpb->in_dim || lpa->rank != lpb->rank || (lpa->rank & 3) != 0 ||
+        2 * lpa->rank > kMaxRank || (lpa->in_dim & 3) != 0 || (x_ld & 3) != 0 || lpa->out_dim != hv ||
+        lpb->out_dim != hv || !is_vec4_ptr(x) || !is_vec4_ptr(lpa->a) || !is_vec4_ptr(lpb->a)) {
+        if (lpa) loop_lora_add(x, x_ld, alpha, hv, pass, layer, LoopTarget::kGdnA, n_tok, stream, role);
+        if (lpb) loop_lora_add(x, x_ld, beta, hv, pass, layer, LoopTarget::kGdnB, n_tok, stream, role);
+        loop_gdn_ab_epilogue(alpha, beta, dt, ssm_a, gate_out, beta_out, hv, n_tok, stream);
+        return;
+    }
+    LoopAdapterStore& st = current_store();
+    LoopAdapterExecCtx& ctx = require_role(st, role);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    float* tmp_a = ctx.d_lora_tmp;
+    float* tmp_b = tmp_a + (size_t) n_tok * (size_t) lpa->rank;
+    lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lpa->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+        x, x_ld, lpa->a, tmp_a, lpb->a, tmp_b, lpa->in_dim, lpa->rank);
+    const int n = n_tok * hv;
+    lora_proj_b_gdn_ab_epilogue_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, cs>>>(
+        tmp_a, lpa->b_eff, lpa->rank, tmp_b, lpb->b_eff, lpb->rank, alpha, beta, dt, ssm_a, gate_out, beta_out, hv,
+        n_tok);
+}
+
+bool loop_sh_lora_swiglu(const float* x, int x_ld, float* gate, float* up, int n_ff, int pass, int64_t layer,
+                         int n_tok, void* stream, LoopAdapterRole role) {
+    if (n_tok <= 0 || n_ff <= 0 || !loop_decode_fuse_cfg() || (!g_batch_capture && n_tok >= kCublasMinTok) ||
+        n_tok > kChunkTok)
+        return false;
+    const LoopLoraPair* lpg = g_pub.lora(pass, layer, LoopTarget::kShGate);
+    const LoopLoraPair* lpu = g_pub.lora(pass, layer, LoopTarget::kShUp);
+    if (!lpg || !lpu || lpg->in_dim != lpu->in_dim || lpg->rank != lpu->rank || (lpg->rank & 3) != 0 ||
+        2 * lpg->rank > kMaxRank || (lpg->in_dim & 3) != 0 || (x_ld & 3) != 0 || (n_ff & 3) != 0 ||
+        lpg->out_dim != n_ff || lpu->out_dim != n_ff || !is_vec4_ptr(x) || !is_vec4_ptr(lpg->a) ||
+        !is_vec4_ptr(lpu->a) || !is_vec4_ptr(lpg->b_eff) || !is_vec4_ptr(lpu->b_eff) || !is_vec4_ptr(gate) ||
+        !is_vec4_ptr(up))
+        return false;
+    LoopAdapterStore& st = current_store();
+    LoopAdapterExecCtx& ctx = require_role(st, role);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    float* tmp_g = ctx.d_sh_lora_tmp;
+    float* tmp_u = tmp_g + (size_t) n_tok * (size_t) lpg->rank;
+    lora_proj_a_pair_f32_kernel<4><<<dim3((unsigned) (lpg->rank / 4), (unsigned) n_tok), 256, 0, cs>>>(
+        x, x_ld, lpg->a, tmp_g, lpu->a, tmp_u, lpg->in_dim, lpg->rank);
+    lora_proj_b_pair_swiglu_vec4_kernel<<<dim3((unsigned) (((n_ff >> 2) + 127) / 128), (unsigned) n_tok), 128, 0, cs>>>(
+        tmp_g, lpg->b_eff, tmp_u, lpu->b_eff, gate, up, n_ff, lpg->rank);
+    return true;
 }
 
 }  // namespace strata::kernels
