@@ -13,7 +13,7 @@
 //
 // One place maps a pack's target ids to the layer a stage of a layer split taps, so the capture, the gathered row (slot0) and the
 // count the drafter allocated can never disagree.  The vLLM ring/KV and selector notes do not apply here: Strata's drafter keeps its
-// own fixed K/V ring (kRing slots) and its selector reads only the rows it computed.
+// own runtime-sized K/V ring and its selector reads only the rows it computed.
 #pragma once
 
 #include <string>

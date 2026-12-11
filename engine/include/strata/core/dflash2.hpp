@@ -43,7 +43,8 @@ public:
     static constexpr int kBatchMaxSlots = 8;
     static constexpr int kBatchMaxRows = kBatchMaxSlots * kDrafts;
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
-    static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
+    static constexpr int kMaxWindow = 8192;
+    static constexpr int kRing = kMaxWindow + 16;  ///< maximum K/V slots per layer, including rows written ahead of a rejection
 
     struct BatchSlotItem {
         Dflash2Drafter* slot = nullptr; ///< cloned slot drafter (must share this parent's device and head)
@@ -95,6 +96,9 @@ public:
     int device() const { return device_; }
     int n_taps() const { return (int) taps_.size(); }
     int64_t ring_hi() const { return ring_hi_; }
+    int window() const noexcept { return window_; }
+    int ring_slots() const noexcept { return ring_; }
+    bool configure_window(int pack_window);
 
     /// DEFERRED CONTEXT (batch slots): a round with no spare window rows needs no draft, so a slot's drafter skips its forward work for that round.  The committed
     /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, allocated at the first deferral); catch_up replays
@@ -106,7 +110,7 @@ public:
     int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
     const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
-    /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
+    /// Replays the held rows below `upto` (at most the last window_ - 1 of them) into the ring and drops them from the run (rows from `upto` on stay held).
     bool catch_up(int64_t upto, std::string& err);
     void clear_deferred() { dpend_lo_ = dpend_hi_ = 0; }
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
@@ -115,10 +119,10 @@ public:
     /// A new request: the ring is empty again.
     void reset();
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
-    /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
+    /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the last `window_`
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:
     ///   - the live lineage's history agrees with ids[0, resume) (a conversation going on, a repeated or rewound prefix): the ring slots a later, longer turn
-    ///     overwrote (the ring wraps every 2064 positions) are rebuilt from the log;
+    ///     overwrote (the ring wraps at `ring_` slots) are rebuilt from the log;
     ///   - a parked lineage (kept in the stash when another conversation took over) agrees: it is swapped in and the window rebuilt from its log;
     ///   - neither: the ring starts over and `*cold` is set (the drafts are poor for the first rounds, never wrong: the verify decides).
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
@@ -248,6 +252,7 @@ public:
         int I = 7680;
         int rank = 256;
         int n_taps = 5;
+        int window = 2048;
         int batch_slots = 1;    ///< <= 1: solo/clones (kRows = 8, kDrafts = 7); > 1: multi-slot batch (64 rows, 16 logit rows)
         bool blob_shared = false;
     };
@@ -276,7 +281,7 @@ public:
     int64_t have_ctx() const noexcept { return have_ctx_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
-    /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
+    /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][ring_ slots][128]) and its slot tags (epoch << 32 | position, -1 none).
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
@@ -329,6 +334,7 @@ private:
     int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
     // DF2P v1 Flash-Next defaults; cfg records override these before allocation.
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int ring_ = 2064;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -441,7 +447,7 @@ private:
     float* h_logd_ = nullptr;       ///< ... and scales [kRows][N_ / 32], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
-    int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
+    std::vector<int64_t> slot_pos_;  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
     uint8_t* rb_q_ = nullptr;       ///< rebuild scratch (device): the window's codes, scales and positions
     float* rb_d_ = nullptr;
     int32_t* rb_pos_ = nullptr;
