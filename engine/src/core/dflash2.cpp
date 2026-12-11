@@ -1940,7 +1940,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     clear_precomputed_context();
     const size_t rows = pos.size();
     const size_t blocks = N_ / 32;
-    const size_t cap = (size_t) kRing;   // maximum ring capacity, including write-ahead slots
+    const size_t cap = (size_t) ring_;   // one more row than the maximum active window, plus 15 write-ahead slots
     if (rb_q_ == nullptr) {
         if (cudaMalloc((void**) &rb_q_, (cap + kRows) * N_) != cudaSuccess || cudaMalloc((void**) &rb_d_, (cap + kRows) * blocks * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess) {
