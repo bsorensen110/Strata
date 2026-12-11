@@ -48,7 +48,7 @@ public:
     struct BatchSlotItem {
         Dflash2Drafter* slot = nullptr; ///< cloned slot drafter (must share this parent's device and head)
         const float* taps = nullptr;    ///< device pointer to this slot's committed tap rows [n_new][n_taps * N]
-        int n_new = 0;                  ///< committed tap rows (1 .. kRows)
+        int n_new = 0;                  ///< committed tap rows (1 or more; wide items flush a prefix before the batch body)
         int64_t pos0 = 0;               ///< position of the first committed row
         int32_t anchor = 0;             ///< last committed token (the block's row 0 token)
         int k_want = kDrafts;           ///< proposals to produce for this slot (1 .. kDrafts)

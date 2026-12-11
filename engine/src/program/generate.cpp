@@ -20883,6 +20883,15 @@ int main(int argc, char** argv) try {
                 int first_row = 0;
             };
             std::vector<Df2LaunchEntry> df2_launched;   // batch DFlash2: slots to draft this round
+            auto gather_df2_context = [&](strata::core::Dflash2Drafter& d, int first_row, int n_rows,
+                                          int64_t pos0) -> bool {
+                for (int r0 = 0; r0 < n_rows; r0 += (int) strata::core::Dflash2Drafter::kRows) {
+                    const int chunk = std::min((int) strata::core::Dflash2Drafter::kRows, n_rows - r0);
+                    if (!ver.gather_taps(d.landing(), d.device(), first_row + r0, chunk, 0, d.stream(), err) ||
+                        !d.context(d.landing(), chunk, pos0 + r0, err)) return false;
+                }
+                return true;
+            };
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
             // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
             static const bool batch_mtp_fused = [] {
@@ -20952,9 +20961,27 @@ int main(int argc, char** argv) try {
                                 sl.p += 1;
                                 const size_t tap_stride = (size_t) d.tap_layers().size() * (size_t) g.n_embd;
                                 const float* slot_taps = nullptr;
+                                int launch_kp = fin_kp;
+                                int64_t launch_pos0 = pos[first[t]];
+                                int launch_first = first[t];
                                 if (stages.empty() && A >= 1 &&
-                                    df2.has_precomputed_context(ver.tap_dev() + (size_t) first[t] * tap_stride, fin_kp, pos[first[t]])) {
+                                    ver.tap_dev() != nullptr &&
+                                    (fin_kp > strata::core::Dflash2Drafter::kRows ||
+                                     df2.has_precomputed_context(ver.tap_dev() + (size_t) first[t] * tap_stride,
+                                                                 fin_kp, pos[first[t]]))) {
                                     slot_taps = ver.tap_dev() + (size_t) first[t] * tap_stride;
+                                } else if (fin_kp > strata::core::Dflash2Drafter::kRows) {
+                                    const int prefix = fin_kp - (int) strata::core::Dflash2Drafter::kRows;
+                                    if (!gather_df2_context(d, first[t], prefix, pos[first[t]]) ||
+                                        !ver.gather_taps(d.landing(), d.device(), first[t] + prefix,
+                                                         (int) strata::core::Dflash2Drafter::kRows, 0, d.stream(), err)) {
+                                        std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                        return false;
+                                    }
+                                    slot_taps = d.landing();
+                                    launch_kp = (int) strata::core::Dflash2Drafter::kRows;
+                                    launch_pos0 += prefix;
+                                    launch_first += prefix;
                                 } else {
                                     if (!ver.gather_taps(d.landing(), d.device(), first[t], fin_kp, 0, d.stream(), err)) {
                                         std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -20962,7 +20989,19 @@ int main(int argc, char** argv) try {
                                     }
                                     slot_taps = d.landing();
                                 }
-                                df2_launched.push_back({b, fin_kp, pos[first[t]], y, slot_taps, first[t]});
+                                df2_launched.push_back({b, launch_kp, launch_pos0, y, slot_taps, launch_first});
+                            } else if (fin_kp > strata::core::Dflash2Drafter::kRows &&
+                                       stages.empty() && ver.tap_dev() != nullptr) {
+                                const size_t tap_stride = (size_t) d.tap_layers().size() * (size_t) g.n_embd;
+                                if (!d.context(ver.tap_dev() + (size_t) first[t] * tap_stride, fin_kp, pos[first[t]], err)) {
+                                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
+                            } else if (fin_kp > strata::core::Dflash2Drafter::kRows) {
+                                if (!gather_df2_context(d, first[t], fin_kp, pos[first[t]])) {
+                                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
                             } else if (!ver.gather_taps(d.landing(), d.device(), first[t], fin_kp, 0, d.stream(), err) ||
                                        !d.context(d.landing(), fin_kp, pos[first[t]], err)) {
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -21001,9 +21040,26 @@ int main(int argc, char** argv) try {
                         d.clear_deferred();
                         const size_t tap_stride = (size_t) d.tap_layers().size() * (size_t) g.n_embd;
                         const float* slot_taps = nullptr;
+                        int launch_kp = kp;
+                        int64_t launch_pos0 = pos[first[t]];
+                        int launch_first = first[t];
                         if (stages.empty() && A >= 1 &&
-                            df2.has_precomputed_context(ver.tap_dev() + (size_t) first[t] * tap_stride, kp, pos[first[t]])) {
+                            ver.tap_dev() != nullptr &&
+                            (kp > strata::core::Dflash2Drafter::kRows ||
+                             df2.has_precomputed_context(ver.tap_dev() + (size_t) first[t] * tap_stride, kp, pos[first[t]]))) {
                             slot_taps = ver.tap_dev() + (size_t) first[t] * tap_stride;
+                        } else if (kp > strata::core::Dflash2Drafter::kRows) {
+                            const int prefix = kp - (int) strata::core::Dflash2Drafter::kRows;
+                            if (!gather_df2_context(d, first[t], prefix, pos[first[t]]) ||
+                                !ver.gather_taps(d.landing(), d.device(), first[t] + prefix,
+                                                 (int) strata::core::Dflash2Drafter::kRows, 0, d.stream(), err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            slot_taps = d.landing();
+                            launch_kp = (int) strata::core::Dflash2Drafter::kRows;
+                            launch_pos0 += prefix;
+                            launch_first += prefix;
                         } else {
                             if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err)) {
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -21011,7 +21067,7 @@ int main(int argc, char** argv) try {
                             }
                             slot_taps = d.landing();
                         }
-                        df2_launched.push_back({b, kp, pos[first[t]], outb[first[t] + kp - 1], slot_taps, first[t]});
+                        df2_launched.push_back({b, launch_kp, launch_pos0, outb[first[t] + kp - 1], slot_taps, launch_first});
                     } else {
                         // Flush before exceeding DFlash2's 2048-row host ring so consecutive suffix commits never overwrite unlogged rows.
                         const int64_t p0 = pos[first[t]];
@@ -21100,16 +21156,23 @@ int main(int argc, char** argv) try {
                 df2.clear_precomputed_context();
                 for (const Df2LaunchEntry& le : df2_launched) {
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) le.b];
-                    if (le.taps != d.landing()) {
-                        if (!ver.gather_taps(d.landing(), d.device(), le.first_row, le.kp, 0, d.stream(), err)) {
+                    if (le.kp > strata::core::Dflash2Drafter::kRows && le.taps != d.landing()) {
+                        if (!d.draft_launch(le.taps, le.kp, le.pos0, le.anchor, err)) {
+                            std::fprintf(stderr, "strata batch ERR DFlash2 slot %d: %s\n", le.b, err.c_str());
                             std::printf("ERR batch DFlash2 slot %d: %s\n", le.b, err.c_str());
                             return false;
                         }
-                    }
-                    if (!d.draft_launch(d.landing(), le.kp, le.pos0, le.anchor, err)) {
-                        std::fprintf(stderr, "strata batch ERR DFlash2 slot %d: %s\n", le.b, err.c_str());
-                        std::printf("ERR batch DFlash2 slot %d: %s\n", le.b, err.c_str());
-                        return false;
+                    } else {
+                        if (le.taps != d.landing() &&
+                            !ver.gather_taps(d.landing(), d.device(), le.first_row, le.kp, 0, d.stream(), err)) {
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", le.b, err.c_str());
+                            return false;
+                        }
+                        if (!d.draft_launch(d.landing(), le.kp, le.pos0, le.anchor, err)) {
+                            std::fprintf(stderr, "strata batch ERR DFlash2 slot %d: %s\n", le.b, err.c_str());
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", le.b, err.c_str());
+                            return false;
+                        }
                     }
                 }
             }
