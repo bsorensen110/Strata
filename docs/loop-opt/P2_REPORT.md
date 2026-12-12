@@ -10,8 +10,10 @@ default bits.
 ## Commits
 
 - Base inspected: `f665281cdf30374e64c4219b7074f4c5bd1f031b`.
-- P2 documentation commit: this doc-only commit on `feat/p2-slot-pack` (exact
-  commit id is in repository history).
+- P2 documentation commit: `037ed320b` (`[Engine] document P2
+  slot-packing zero-land review`).
+- This report records the documentation commit above; its own synchronization
+  commit is the subsequent doc-only commit in repository history.
 
 ## Files
 
