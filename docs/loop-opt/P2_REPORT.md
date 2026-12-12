@@ -26,8 +26,9 @@ machinery.
 - `037ed320bb34afedf2da26f6cbf4c1a92a31fc27` — initial P2 zero-land design
   and evidence.
 - `8af3a7a986471efcee1608be15dc3ff0293e7d59` — recorded initial report commit.
-- Correction update: documented and committed after this report edit; its
-  exact id is in repository history.
+- `4b3cc701a` — corrected per-arm verdicts, citations, and savings ledger.
+- This report's commit-id synchronization is the following doc-only commit
+  in repository history.
 
 ## Per-arm evidence
 
