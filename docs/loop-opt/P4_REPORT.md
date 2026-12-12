@@ -84,4 +84,4 @@ remains unchanged.
 
 ## Commit
 
-Pending validation and commit.
+Implementation commit: `eff72b14a` (`[Engine] scaffold adaptive loop depth verification`).
