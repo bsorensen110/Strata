@@ -1,93 +1,98 @@
-# P2 pass-state slot packing report
+# P2 live-slot packing / conservative KV sharing report
 
 ## Verdict
 
-**Partial-N: zero code landed.** The pass-1 GDN/QSA state cannot be safely
-packed into another pass's state based on current lifetime evidence. Keeping
-the existing separate slot allocation preserves the current arithmetic and
-default bits.
+**Partial-N: neither arm landed; no production code changed.** The in-tree
+`SPEC.md` distinguishes Huginn live-slot packing (section 2) from conservative
+pass-0-separate KV sharing (section 5 and the P2 priority note). Each was
+re-evaluated independently:
+
+- **Arm A, live-slot packing: parked.** Strata's pass-1 GDN/QSA ordinal ranges
+  have no dead rows: each is a persistent recurrent/KV state used on every
+  token. Within-pass compaction would alias state, not reclaim dead scratch.
+- **Arm B, cross-pass sharing: parked.** With the specified T=2 schedule,
+  pass 0 separate leaves only one later pass, so no pass-1+ pair can share.
+  Sharing pass 1 with pass 0 violates the requirement. Extending to T>2 would
+  require a shared-read/private-write design not represented by these state
+  objects or kernels.
+
+These are scope-specific findings, not a blanket claim that the paper ideas
+cannot be implemented in a different schedule or with new read/write
+machinery.
 
 ## Commits
 
-- Base inspected: `f665281cdf30374e64c4219b7074f4c5bd1f031b`.
-- P2 documentation commit: `037ed320b` (`[Engine] document P2
-  slot-packing zero-land review`).
-- This report records the documentation commit above; its own synchronization
-  commit is the subsequent doc-only commit in repository history.
+- Base: `f665281cdf30374e64c4219b7074f4c5bd1f031b`.
+- `037ed320bb34afedf2da26f6cbf4c1a92a31fc27` — initial P2 zero-land design
+  and evidence.
+- `8af3a7a986471efcee1608be15dc3ff0293e7d59` — recorded initial report commit.
+- Correction update: documented and committed after this report edit; its
+  exact id is in repository history.
 
-## Files
+## Per-arm evidence
 
-- `docs/loop-opt/P2_DESIGN.md` — inventory, lifetime finding, rejected design,
-  example slot math and fallback requirements.
-- `docs/loop-opt/P2_REPORT.md` — this evidence and gate record.
+SPEC.md section 2 identifies Huginn's GDN 36..47 / QSA 12..15 as its own
+ordinal example for eliminating dead depth slots. Strata's T=2 mapping happens
+to use the same ordinal values, as confirmed by
+`engine/src/kernels/loop_commit_map_host_test.cpp:18-69`. But
+`engine/src/kernels/cuda/loop_adapter.cu:1968-1986,2037-2051` allocates and
+emits a pass-1 step for every core GDN/QSA layer, while
+`engine/src/core/session.cpp:39-45,111-152` allocates independent persistent
+GDN/QSA state per slot. The verifier selects and updates pass-specific state
+at `engine/src/core/verify.cpp:2804-2810,3210-3217,5564-5582`, and sequence
+reset clears it at `session.cpp:276-284`. No within-pass dead interval was
+found; all 12 GDN and 4 QSA extra rows remain live into later tokens. Arm A
+therefore has zero safe slots to pack.
 
-No production allocator, schedule, verifier, or RAM-backup code changed.
+SPEC.md section 5 plus the P2 priority note asks for pass-0-separate sharing
+of pass-1+ reads. Under T=2, only pass 1 follows pass 0, so such sharing has
+no peer pass; pass 1 cannot share pass 0 without breaking the requirement.
+For broader pass counts, QSA state currently owns each pass's KV/indexer
+buffers (`engine/src/core/session.cpp:131-152`). QSA writes append into the
+selected state's K/V and indexer buffers
+(`engine/src/core/layer.cpp:1655-1667`) and attention reads that state
+(`layer.cpp:1684-1698`). No shared prefix/last-read view exists. A future
+T>2 implementation would need distinct shared-read and private-write
+semantics; that is not a slot-index-only change.
 
-## Measured source-derived math
+## Source-derived memory ledger
 
-No runtime measurement was made. For the compiled geometry in
-`engine/include/strata/core/geometry.hpp:23-38` and the formula in
-`engine/src/core/session.cpp:39-45`, one GDN state is 817,152 floats =
-3,268,608 bytes = 3.1171875 MiB. The T=2 pass-1 range of 12 rows is
-39,223,296 bytes = 37.40625 MiB.
+The compiled geometry and state formulas are
+`engine/include/strata/core/geometry.hpp:23-38` and
+`engine/src/core/session.cpp:39-45`. One GDN row is
+`(128 * 48 * 128 + 10,240 * (4 - 1)) * 4 = 3,268,608` bytes
+(`3.1171875 MiB`). Twelve pass-1 rows contain 39,223,296 bytes
+(`37.40625 MiB`), but none are safely reclaimable under Arm A.
 
-At 262,144 cells, fully resident fp16 KV and without a duplicate RoPE table,
-the source formula in `engine/src/core/layer.cpp:1112-1128` yields about
-544.25 MiB per QSA state (512 MiB KV and about 32 MiB indexer rows, with small
-metadata); four pass-1 states are about 2,177 MiB. This is illustrative and
-varies with KV type, context, streaming, and elastic allocation. These are
-theoretical bytes held by the distinct rows, not savings safely available to
-slot packing. Actual P2 savings are zero.
+At 262,144 cells, fully resident fp16 KV and borrowed RoPE, the formula at
+`engine/src/core/layer.cpp:1112-1128` gives about 2,177 MiB across four
+pass-1 QSA states (512 MiB of KV plus roughly 32 MiB pooled indexer rows per
+state and small metadata). Actual size varies with KV encoding, streaming,
+elastic allocation, and context. This is allocated memory, not a safe Arm B
+saving.
 
-## Inventory, lifetime, and tests
+**Ledger line:** Arm A safe saving = 0 GDN + 0 QSA slots / 0 MiB; Arm B safe
+saving = 0 QSA slots / 0 MiB for T=2. The state-size figures above are not
+reclaimable savings.
 
-The mapping anchors in the requested brief are confirmed:
-`engine/src/kernels/loop_commit_map_host_test.cpp:18-69` has pass-1 GDN
-36..47 and QSA 12..15, while
-`engine/src/kernels/cuda/loop_adapter.cu:2021-2051` assigns extra slots after
-the base range. `engine/src/core/session.cpp:55-90,107-152` sizes and carves
-them; `engine/src/core/session.cpp:276-284` resets all owned state at sequence
-start; `engine/src/core/verify.cpp:2804-2810,3210-3217,5564-5582` reads and
-commits the pass-indexed histories. The relevant host test already checks the
-slot mapping and rejects a non-contiguous slot plan
-(`engine/src/kernels/loop_commit_map_host_test.cpp:18-99`). No new behavior
-was added, so no additional test was introduced or run.
+## Fallback, tests, and gates
 
-The #879 backup/fallback arms were inspected and remain byte-for-byte
-untouched: `engine/src/program/generate.cpp:15245-15283` and
-`engine/src/program/generate.cpp:25291-25333`. Their default-on
-`STRATA_LEND_RAM_BACKUP` condition, RAM loan-slot reservation, device-to-host
-copy, and activation logic remain present. This is static source validation
-only; no live service or runtime validation was performed.
+The `#879` RAM-backup arms in
+`engine/src/program/generate.cpp:15245-15283,25291-25333` remain unchanged;
+they retain `STRATA_LEND_RAM_BACKUP`, its default-on condition, and backup
+copies. No allocator, kernel, or fallback code changed.
 
-The two external references named in the request could not be accessed, so
-their original anchor claims and exact path:line corrections could not be
-compared. Repository anchors were re-verified above. The provided
-GDN/QSA-extra-slot values match this tree.
+The existing host test
+`engine/src/kernels/loop_commit_map_host_test.cpp:18-99` already validates
+the pass-slot mapping and non-contiguous fallback. No new behavior was
+implemented, so it was not run and no new test was added. `g++ -fsyntax-only`
+was not applicable because no C++ source changed. `git diff --check` passed
+for the committed documentation. Builds, GPU tests, service contact, runtime
+measurements, and pushes were not performed.
 
-## Gate results
-
-- Workspace gate: matched exactly. Physical path was
-  `/home/soren/scratch/wt-p2-slotpack`; repository root was the same;
-  branch `feat/p2-slot-pack`; base commit
-  `f665281cdf30374e64c4219b7074f4c5bd1f031b`; tree clean.
-- Default-bit parity: preserved by making no code changes. No feature gate or
-  altered numerical path landed.
-- RAM-backup interlock: retained; no edits to the `#879` paths.
-- `g++ -fsyntax-only`: not run; there are no changed host-compilable source
-  files.
-- Builds, GPU tests, service contact, runtime measurements: not run, as
-  required.
-
-## Not landed
-
-- Pass-1 GDN slot reuse: rejected because the recurrence and convolution rows
-  persist across tokens and are independently indexed and committed.
-- Pass-1 QSA/KV sharing: rejected because each pass's KV/indexer history
-  persists across tokens; shared writes would mix histories used by later
-  attention.
-- New opt-in switch: not added because there is no safe variant to gate.
-- Cross-pass KV sharing with pass 0 separate: not landed for the same
-  persistent-history reason.
-
-No implementation partial-N exists beyond the documentation/evidence record.
+Workspace at start of correction: `/home/soren/scratch/wt-p2-slotpack`,
+branch `feat/p2-slot-pack`, HEAD `8af3a7a986471efcee1608be15dc3ff0293e7d59`;
+the only pre-existing worktree item was the user-provided untracked
+`docs/loop-opt/SPEC.md`. The initial state was otherwise clean. The final
+correction commit keeps SPEC.md untracked and changes only the P2 design and
+report documents.

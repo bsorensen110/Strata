@@ -1,100 +1,101 @@
-# P2: pass-state slot packing review
+# P2: live-slot packing and conservative KV sharing
 
-## Verdict
+## Per-arm verdict
 
-No slot packing or cross-pass KV sharing is landed. The pass-1 slots hold
-sequence state, not reusable step scratch. Every decode token revisits that
-state, so a last-read analysis of one token's execution schedule does not make
-the state dead. Reusing pass-0 or another pass's slot would change model
-semantics and output bits.
+Neither arm is landed. This is not a blanket claim that slot packing or
+cross-pass sharing is inherently unsafe: the two ideas were checked
+independently against the current T=2 Strata schedule.
 
-The smallest safe fallback is the existing allocation: give each loop pass
-its own GDN recurrence/conv state and QSA KV/indexer state. No new switch or
-allocation path is introduced. If a later implementation proves a narrower
-sharing invariant, it must be explicitly opt-in (default off) and retain this
-separate-slot path as its fallback.
+### Arm A: Huginn live-slot packing — parked
 
-## Inventory
+SPEC.md section 2 describes Huginn's live-slot packing to avoid "dead depth
+layers." Its GDN 36..47 / QSA 12..15 example is a Huginn model's ordinal
+mapping, not proof those ordinals are dead in Strata. The same numbers happen
+to match Strata's T=2 pass-1 schedule, but here each ordinal maps to one
+recurrent layer's persistent state.
 
-The base geometry is 48 layers, QSA every fourth layer, hence 36 GDN and 12 QSA
-layers (`engine/include/strata/core/geometry.hpp:23-38,65-67`). For a T=2
-loop over core `[16,32)`, pass 0 uses base state and pass 1 occupies GDN slots
-36..47 and QSA slots 12..15. The existing host test records the exact mapping
-(`engine/src/kernels/loop_commit_map_host_test.cpp:18-69`).
+For the full core `[16,32)`, `engine/src/kernels/cuda/loop_adapter.cu:2037-2051`
+creates one step for every GDN/QSA layer on each extra pass. The allocator
+counts those exact layers (`loop_adapter.cu:1968-1986`) and reserves/initializes
+one GDN row or QSA state per ordinal (`engine/src/core/session.cpp:39-45,
+111-152`). The verifier selects those states by ordinal
+(`engine/src/core/verify.cpp:2804-2810,3210-3217`). GDN rows are recurrent and
+conv state retained across tokens; QSA state owns KV and indexer history.
+There is no unused live-slot interval in this schedule, and ordinal reuse
+would alias persistent histories. "Last loop read" within one token does not
+retire state needed by the next token.
 
-The schedule allocates extra pass slots immediately after each stage's base
-range (`engine/src/kernels/cuda/loop_adapter.cu:1968-1986,2021-2051`).
-`session_bytes` includes those extra rows and `session_init` carves them into
-the GDN and QSA state arenas (`engine/src/core/session.cpp:55-90,107-152`).
-Pass-specific `LoopStep` entries carry their slot ordinals
-(`engine/include/strata/kernels/loop_adapter.hpp:41-60`); the verifier indexes
-the GDN state by that ordinal and reads the matching QSA state
-(`engine/src/core/verify.cpp:2804-2810,3210-3217`).
+Huginn-style packing could apply if a Strata schedule had depth slots unused
+for their entire state lifetime. This T=2 schedule has none among pass-1's
+12 GDN and 4 QSA rows. Within-pass slot compaction therefore has no safe
+target and saves no memory.
 
-The actual lifetimes rule out ordinary last-use packing:
+### Arm B: conservative cross-pass KV sharing — parked
 
-- GDN recurrence and convolution history are sequence state. The geometry
-  helper sizes each layer's state as
-  `state_size * v_heads * state_size + conv_channels * (d_conv - 1)` floats,
-  and documents that layers cannot share it
-  (`engine/src/core/session.cpp:39-45`). `session_zero` clears all owned
-  rows at sequence start, not after a pass
-  (`engine/src/core/session.cpp:276-284`). The verifier commits recurrent
-  results back into the state row selected by the pass's slot ordinal
-  (`engine/src/core/verify.cpp:5564-5582`).
-- QSA state includes each layer's KV pool, page table, indexer tail/dead/pooled
-  rows and position state (`engine/src/core/layer.cpp:1112-1128`). Each pass
-  writes its own key/value and indexer history; merging it with pass 0 would
-  make subsequent reads see a mixed history.
-- The pass-0 state is not a disposable temporary: it remains the history used
-  by pass 0 on subsequent tokens. Likewise, pass-1 state remains live for its
-  next-token pass. The schedule's `materialize_after` / `pending_before` flags
-  describe hidden-workspace boundaries, not the lifetime of those state
-  histories (`engine/include/strata/kernels/loop_adapter.hpp:41-60`).
+SPEC.md section 5 and the P2 priority note propose keeping pass 0 separate and
+sharing reads across pass 1+; the "Closing the Loop" and ELR rows describe
+the motivating model-side techniques. This is distinct from merging pass 0
+and pass 1, which remains rejected.
 
-## Candidate memory arithmetic
+The specified Strata configuration is T=2. It has only one pass after pass 0,
+so there is no pair of pass-1+ iterations to share while keeping pass 0
+separate. Sharing pass 1 with pass 0 violates the proposal's explicit
+pass-0-separate condition. For T>2, the current tree has no shared-prefix /
+last-read view: every extra pass has independent QSA pools and indexer state
+(`engine/src/core/session.cpp:131-152`); decode appends K/V and indexer state
+to the selected state (`engine/src/core/layer.cpp:1655-1667`), and attention
+reads that state's indexer and KV (`layer.cpp:1684-1698`). Reusing a state
+would make writes from one pass visible as historical reads in another.
+Implementing the paper idea needs an explicit shared-read/private-write
+scheme and tests for the changed numerics. The current allocator and kernels
+do not express such a read window, and there is no code-proven safe window or
+memory saving to gate.
+
+No P2 gate or allocation rewrite was added. Existing distinct state is the
+fallback for both arms. Any later variant that differs in bits must be
+explicitly opt-in (default off) and retain that fallback.
+
+## Inventory and state-size ledger
+
+The compiled geometry is 48 layers, QSA every fourth layer, hence 36 GDN and
+12 QSA layers (`engine/include/strata/core/geometry.hpp:23-38,65-67`). The
+pass-1 slot mapping is covered by
+`engine/src/kernels/loop_commit_map_host_test.cpp:18-69`. The schedule's
+extra slots follow the stage's base range
+(`engine/src/kernels/cuda/loop_adapter.cu:2021-2051`), and
+`engine/src/core/session.cpp:55-90,107-152` sizes and carves the state arenas.
+`session_zero` clears owned state at sequence start, not between passes
+(`session.cpp:276-284`); verifier updates the pass-indexed GDN state
+(`engine/src/core/verify.cpp:5564-5582`).
 
 For the compiled Qwen3.8 geometry, one GDN state row is
 `(128 * 48 * 128 + 10,240 * (4 - 1)) * 4 = 3,268,608` bytes, or
-`3.1171875 MiB`. The 12 T=2 pass-1 rows therefore account for
-`39,223,296` bytes (`37.40625 MiB`).
+`3.1171875 MiB`. The 12 T=2 pass-1 rows contain
+`39,223,296` bytes (`37.40625 MiB`), all persistent; safe Arm A savings are
+zero slots.
 
-QSA state size depends on context, KV encoding, and streaming. The source
-formula is `qsa_state_bytes` (`engine/src/core/layer.cpp:1112-1128`). As one
-explicit example, with 262,144 cells, fully resident fp16 KV and a borrowed
-RoPE table (`with_rope=false`), the 4 pass-1 states are about 2,177 MiB
-combined: 512 MiB of KV plus about 32 MiB of pooled indexer rows per state,
-plus page-table and small metadata terms. This is a hypothetical upper bound
-for removing all four allocations, not an achievable or safe saving proven by
-this review. Streaming, quantized KV, and elastic KV change the amount.
+QSA bytes depend on context and KV encoding. The source formula is
+`qsa_state_bytes` (`engine/src/core/layer.cpp:1112-1128`). At 262,144 cells,
+fully resident fp16 KV and borrowed RoPE (`with_rope=false`), four pass-1
+states are about 2,177 MiB combined (512 MiB KV plus about 32 MiB pooled
+indexer rows per state and small metadata). This is allocated memory, not
+recoverable savings. Streaming, quantized KV, and elastic KV change the
+amount. Safe Arm B savings in T=2 are zero slots: pass 0 cannot be shared and
+only one pass remains.
 
-Current safe saving is zero slots / zero MiB. These state rows are distinct
-across passes because their contents persist and are consumed on later tokens.
-Reducing memory would require a model-level semantic change (for example,
-explicitly copying/reinitializing state with proven equivalent reads), not
-relabeling slot indexes.
+**Ledger:** safely reclaimable slots = 0 GDN + 0 QSA; safely reclaimable
+memory = 0 MiB for either arm. The row-size calculations above describe
+current allocations only.
 
-## Fallback and opt-in
+## Fallback interlock
 
-No P2 gate was added. Existing loop behavior remains unchanged; the loop
-adapter itself remains an explicit feature selection. A future packing
-experiment would need its own default-off switch (for example,
-`STRATA_LOOP_SLOT_PACK=1`) and must select the existing distinct-slot
-allocation when unset or when any proof/eligibility check fails. That name is
-only a proposal, not an implemented setting.
-
-The separate `#879` RAM-backup logic is outside this change and remains
-untouched. Its checked source arms are
+The separate `#879` RAM-backup logic is untouched. Its source arms are
 `engine/src/program/generate.cpp:15245-15283` and
 `engine/src/program/generate.cpp:25291-25333`; both retain
-`STRATA_LEND_RAM_BACKUP` with default-on behavior and the host backup-copy
-path. No arena rewrite or backup removal is bundled here.
+`STRATA_LEND_RAM_BACKUP` with default-on behavior and host backup copies. No
+arena rewrite or backup removal is bundled here.
 
-## Evidence limits
-
-The cited literature sweep and helper-note files were not readable in this
-execution environment. The slot anchors above were re-verified against this
-checkout. The user-provided 36..47 / 12..15 anchors match
-`loop_commit_map_host_test.cpp:18-69`; the implementation points are
-`loop_adapter.cu:2021-2051` and `session.cpp:111-152`. No external anchor
-correction could be checked without the unavailable source files.
+SPEC.md section 2 and section 5 are now available in-tree. Huginn's ordinal
+example is not evidence that Strata's equally numbered pass-1 state is dead:
+in this code those ordinals are persistent per-layer histories. The relevant
+Strata path:line evidence for both arms is recorded above.
