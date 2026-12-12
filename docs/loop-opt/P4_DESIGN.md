@@ -4,12 +4,12 @@
 
 This change adds an inert, default-off depth controller and host-side greedy
 verification bookkeeping. It does not change `Verifier`, the decode schedule,
-or KV/state handling. The adaptive loop is parked until the verifier has an
-authoritative cross-pass state against which shallow drafts can be checked.
+or KV/state handling. The adaptive loop is parked: existing pass-0 KV is not
+a shared cross-pass verification view, and the full-depth reference also
+requires valid loop-specific GDN and QSA indexer state.
 
-The local literature sweep and `REPORT3.md` named in the task were not
-accessible from this worktree, so this design uses only evidence in the
-checked-out source.
+The literature sweep is now available as `docs/loop-opt/SPEC.md`. `REPORT3.md`
+was not available for this audit.
 
 ## Current decode and the state hole
 
@@ -21,15 +21,59 @@ the coda. Every extra GDN and QSA visit is assigned a new state slot
 (`stp.gdn_slot` around line 2809 and `stp.qsa_slot` around line 3212), and
 executes every entry of `loop_plan` for every row (around line 4913).
 `capture_commit` likewise iterates the complete commit plan (around line
-5553). A row that exits after a shallow pass therefore has no computed state
-for later pass slots. The current commit and attention paths cannot treat
-those absent values as valid pass-0 KV.
+5553). A row that exits after a shallow pass therefore has no computed GDN,
+QSA indexer, or KV updates for later pass slots. These are distinct issues:
+GDN recurrent state is not KV, and QSA state contains both KV and indexer
+state. The missing later-pass updates cannot be inferred merely from the
+existence of pass-0 KV rows.
 
-The materialized `R_m0_` and `R_mprev_` checkpoints are loop residuals, not a
-shared KV cache. The existing prefetch is also not cross-pass state sharing:
-`STRATA_L2_PF` optionally prefetches next-layer dense weights into L2 while
-the verify graph waits for CPU experts (`verify.cpp` around lines 2284-2337
-and 4597/4699). It does not copy, alias, or validate GDN/QSA state.
+## KV rows versus state and L4
+
+The paper table in `SPEC.md` distinguishes approximate cross-loop KV reuse
+for drafting from exact loop-specific verification (LoopCache); its WFD
+entry describes cross-recurrence KV sharing. Mapping item 1 refers to
+pass-0 activations / final-loop prefix KV, while item 5 and P2 discuss
+keeping pass 0 separate from shared later-pass reads. P4 is explicitly
+conditional on solving the state hole by cross-pass sharing. These are
+proposals, not evidence that the checked-out engine has such a shared view
+or that pass-0 KV reproduces full-depth attention.
+
+Pass-0 QSA KV does exist. `QsaState` contains K/V pool pointers, a page table
+and, in streamed mode, an authoritative host copy
+(`engine/include/strata/core/layer.hpp:210-245`). The pass-0 schedule uses
+base QSA ordinals and later visits use extra ordinals
+(`engine/src/kernels/cuda/loop_adapter.cu:1996-2046`).
+`session_init` carves separate QSA allocations and shares their RoPE table,
+not their KV (`engine/src/core/session.cpp:131-151`).
+`qsa_attn_pools` exposes the selected state's pools
+(`engine/src/core/layer.cpp:1404-1417`), so pass-0 data can be addressed as
+pass-0 data; streamed pages must first be resolved. This does not make that
+data authoritative for a later pass of the existing full-depth model.
+
+L4 is `STRATA_KV_PREFETCH`, not `STRATA_L2_PF`. In
+`engine/src/prefill/prefill.cpp:4705-4724,5090-5127`, its optional prefill
+path finds the next loop step's QSA ordinal and stages *that ordinal's*
+immutable host prefix `[0,p0)` into a single reusable staging pool, with
+events to protect its lifetime. At `:6011-6031,6048-6066,6096-6110`, the
+same step selects its own `QsaState`, computes pass-dependent K/V, consumes
+that staged prefix and appends the new rows. Later staging can overwrite
+the pool. L4 is not a persistent read-only pass-0 view for decode verification.
+Separately, `STRATA_L2_PF` prefetches dense weights in the verifier
+(`engine/src/core/verify.cpp:2284-2289`).
+
+In the verifier, `:3212-3216` selects the current step's QSA state;
+`:3688-3703` applies pass-specific K/V LoRA; `:3843-3879` appends to that
+state's pools; and `:4063-4077` resolves and reads that same state for
+attention. Batched append and attention also select each session's current
+`qi` (`:3817-3839,3909-3925`). The QSA indexer snapshot and append likewise
+use `qi` (`:3312-3322,3358-3364`); batched commit builds the full replay
+and uses its step ordinals (`:7277-7282,7410-7412,7476-7485`).
+There is no use of a pass-0 pool as the authoritative later-pass view in
+these paths. Aliasing one into the other can change inputs to attention
+and does not by itself repair GDN or indexer history.
+
+The materialized `R_m0_` and `R_mprev_` checkpoints are loop residuals, not
+a shared KV cache.
 
 The cited approximate anchors correct to:
 
@@ -49,12 +93,12 @@ predicate may stop recurrence for that token. This is only policy scaffolding:
 there is no production caller, runtime setting, draft-score threshold, or
 changed decode path in this patch.
 
-Once state is shared safely, the intended flow is:
+Once a safe state/verification design is implemented, the intended flow is:
 
 1. Draft a token at a selected shallow depth, without publishing its
    pass-specific state as committed state.
 2. Score each proposal against the authoritative full-depth continuation for
-   the same accepted prefix.
+   the same accepted prefix, with that reference's required per-pass state.
 3. Keep only the verified prefix; on the first mismatch, commit the
    verifier's token and stop using the remaining drafts.
 4. Advance persistent GDN/QSA state only from the accepted authoritative
@@ -81,11 +125,12 @@ Two designs could provide a sound reference:
   authoritative scorer/state and run shallow passes only to propose tokens.
   Verify proposals with the existing greedy semantics before accepting them.
   This is simplest to reason about but may duplicate compute.
-- **Last-loop-read/shared state:** define pass-aware KV/state ownership so a
-  shared entry is read by all required loop visits before a commit can replace
-  or advance it. The verifier must prove which pass is the final reader for
-  every token and restore/commit only the verified prefix. No such sharing or
-  last-reader bookkeeping exists in this tree.
+- **Last-loop-read/shared KV:** define pass-aware ownership for shared KV
+  rows and prove when each reader is done before replacing them. Separately
+  maintain or reconstruct all GDN and QSA indexer state needed by the
+  full-depth reference. Prove that the reference remains the original
+  deep-decode reference; using pass-0 rows in place of later-pass rows can
+  change model results. L4's staging lifetime is not this protocol.
 
 Do not treat a missing later-pass slot as a cache hit, or weaken the existing
 verifier to accommodate it.
