@@ -350,6 +350,11 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(loop_commit_map_host_test PRIVATE include)
     target_compile_features(loop_commit_map_host_test PRIVATE cxx_std_17)
     add_test(NAME loop_commit_map_host_test COMMAND loop_commit_map_host_test)
+
+    add_executable(loop_adaptive_depth_host_test src/kernels/loop_adaptive_depth_host_test.cpp)
+    target_include_directories(loop_adaptive_depth_host_test PRIVATE include)
+    target_compile_features(loop_adaptive_depth_host_test PRIVATE cxx_std_17)
+    add_test(NAME loop_adaptive_depth_host_test COMMAND loop_adaptive_depth_host_test)
   endif()
 
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
