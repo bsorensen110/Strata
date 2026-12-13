@@ -1,0 +1,34 @@
+# P1 — DF2 multi-block cross-depth verification
+
+## Gate 1: current-path inventory
+
+- **Draft entry and verification:** `engine/src/program/generate.cpp:1750-1816` gathers committed verifier tap rows, then calls `Dflash2Drafter::draft()`. The serial decode path calls this at `generate.cpp:27601` and passes candidate tokens into the next window; `Verifier::run()` executes that window at `generate.cpp:28132`. The batch path launches a DF2 draft from the slot's committed rows at `generate.cpp:21169-21180` and completes it at `generate.cpp:21320`.
+- **Pass-0 / loop taps:** `engine/include/strata/kernels/loop_adapter.hpp:283-312` defines loop ordering and the last-core-pass predicate. Output taps use that predicate at `engine/src/core/verify.cpp:4828-4836`. Correction to the previous report: the block-input copy at `verify.cpp:2671-2675` is not filtered by pass; only its bridge operation is filtered at `2676-2677`. Repeated block-input writes use the same row-and-layer slot, not distinct depth slots.
+- **DF2 versus target KV:** `engine/src/core/dflash2.cpp:966-1053` projects target taps through DF2 weights and writes the result to the DF2 ring. `engine/include/strata/core/dflash2.hpp:7-15` says that ring contains committed context rows and keeps the draft block's keys outside it. It is not shown to be the target's pass-0 or final-loop QSA KV. Thus rejected draft rows do not need rollback from this DF2 ring.
+- **Layer-split tap gathers and waits:** `engine/src/core/verify.cpp:1096-1132` copies each stage's tap rows to the drafter's landing buffer, records a per-stage event, and makes the drafter stream wait on it. The expert/MoE path's host publication waits are in `verify.cpp:4619-4639` (GPU plan), `4657-4670` (PCIe share), and `4706-4723` (GPU/CPU result rows), before the grouped expert work consumes those buffers.
+- **Existing DF2 proposal shape:** `engine/include/strata/core/dflash2.hpp:1-9, 173-191` describes one 8-row block producing at most seven sequential drafts from one draft forward pass. `draft()`/`draft_finish()` expose one token/probability per draft row; optional selector candidate tables are diagnostics or sampled-walk inputs, not recurrence-depth candidates.
+- **Serial and batch parity surface:** the serial helper is shared by the one-shot and serving paths (`generate.cpp:27601`, `30508`); batch slot drafting is a separate launch/finish route (`generate.cpp:20894-21010`, `21169-21320`). Any runtime implementation must cover both or explicitly refuse batch mode.
+
+## Reassessment against the in-tree sweep
+
+This is unconfirmed static analysis, not a measured result. The prior access blocker is superseded: `docs/loop-opt/SPEC.md` has now been read. It is a literature summary, not a full algorithm specification:
+
+- **Shallow multi-block drafts:** `SPEC.md:13,30-36` describes shallow target-weight drafting and several blocks per full-depth verification. Existing DF2 instead runs one anchor-plus-mask block using a separately loaded pack and returns at most seven drafts (`engine/include/strata/core/dflash2.hpp:1-15,41-42`; `engine/src/core/dflash2.cpp:1065-1124,2385-2428`). Retaining more taps alone neither creates additional dependent blocks nor implements target-weight shallow drafting.
+- **Prefix KV identity:** `SPEC.md:13,32-35` says final-loop prefix KV; its priority note says pass-0 KV at `SPEC.md:107-108`. It does not specify how these relate. Target loop passes have distinct GDN/QSA slots (`engine/src/kernels/cuda/loop_adapter.cu:2021-2052`), consumed as separate recurrent and attention states at `engine/src/core/verify.cpp:2805-2812,3212-3216`. DF2's independently projected ring (`engine/src/core/dflash2.cpp:966-1053`) is not established to be either target KV. Changing tap indices cannot by itself supply or prove the required cross-pass target state, including GDN state.
+- **Verification and acceptance:** `SPEC.md:13,34-36` asks for several blocks in one full-depth verify pass but does not define candidate dependencies, scoring, or acceptance/rollback. The serving path accepts a single contiguous token chain (`engine/src/program/generate.cpp:28195-28198,28339-28355`); batch uses a separate per-slot contiguous-prefix commit (`generate.cpp:20815-20846`). A separate tree path exists for one-shot generation (`generate.cpp:30804-30805,30843-30882`), but `engine/src/core/verify.cpp:6805-6827` limits it to at most eight rows and a single GPU. These are useful substrates, not evidence that arbitrary multi-block cross-depth candidates or batch acceptance already work.
+- **Context gate:** `SPEC.md:90-93,107-108` warns of added PCIe/miss work and calls for context gating. No P1 runtime gate or threshold was added. Neither a threshold nor expected speedup is established by this static review.
+
+The decision remains to park runtime work: the source summary does not define enough to map candidate dependencies or acceptance faithfully, and the current ring alone does not provide the requested target per-pass state. An implementation would need changes to draft execution, verifier/state handling and both acceptance paths, not just additive tap retention. This does not prove that no correct implementation is possible. No engine code, CPU bookkeeping tests, or runtime flag was added.
+
+Ledger: **partial-2** — inventory and provisional design only. Default behavior is unchanged by construction: only documentation was committed, not tested for GPU bit parity.
+
+## Files and commits
+
+P1 changes since base are `docs/loop-opt/P1_DESIGN.md` and `docs/loop-opt/P1_REPORT.md`; the user-supplied `SPEC.md` was read but not modified or included in these commits. The initial inventory/design commit is `365fa4d3a`; use `git log --oneline f665281cd..HEAD` for the complete commit list, including this report update.
+
+## Required implementation and validation still outstanding
+
+- Obtain the full method and reconcile final-loop versus pass-0 KV; define multi-block dependency, target-state mapping, scoring and exact acceptance before implementing per-depth candidate indexing or shared-ring execution.
+- Add an explicit opt-in gate (default off) and a context-length cap chosen from measurements; do not enable extra verification rows based on an unmeasured threshold.
+- Add host-only candidate-ring/depth-index tests, then run `g++ -fsyntax-only` on every changed host-compilable C++ source/header. No C++ files changed in this P1 work, so no source syntax checks apply.
+- Later merged-tree validation: run `python tools/check`, the new host bookkeeping test (no target exists yet), plus default-off bit-parity and opt-in correctness tests across solo/batch, rejection, rewind, context-gate boundaries and relevant HIP backends. Exact commands for the new tests cannot be named until targets and fixtures exist. No builds or GPU tests were run here per task constraints.
