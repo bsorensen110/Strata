@@ -26618,7 +26618,7 @@ int main(int argc, char** argv) try {
                     py_rs.exact = py_exact;
                     py_rs.writers = batch_on();
                     py_rs.text_only = req_imgs.empty();
-                    py_rs.other_concurrent = conc1;
+                    py_rs.other_concurrent = concurrent_read_enabled;
                     py_rs.lends_experts = !o.no_prefill_borrow;
                     py_rs.grid = planned ? plan.chunk : C;
                     const int64_t py_piece = pyr::sub_piece(py_rs);
@@ -26631,7 +26631,7 @@ int main(int argc, char** argv) try {
                         int64_t q = a0;
                         while (q < b0) {
                             const int64_t r = pyr::piece_end(q, b0, py_piece);
-                            if (!run(q, r)) return false;
+                            if (!run(q, r, e)) return false;
                             ++py_pieces;
                             q = r;
                             if (q >= b0) break;

@@ -15,6 +15,9 @@ project(strata VERSION 0.1.79 LANGUAGES CXX)
 # Strata adapter (adapters/strata/wire) and included from there, never copied into this tree: the engine's remote tier,
 # the helper and the adapter then compile one definition of the bytes they share.  Set before any target is defined.
 set(SEABRAID_WIRE_INCLUDE "" CACHE PATH "Seabraid adapters/strata/wire (empty: derived from SEABRAID_STRATA_SOURCE_DIR)")
+if(NOT SEABRAID_STRATA_SOURCE_DIR AND STRATA_SEABRAID_SOURCE_DIR)
+  set(SEABRAID_STRATA_SOURCE_DIR "${STRATA_SEABRAID_SOURCE_DIR}/compat/strata")
+endif()
 set(_seabraid_wire "${SEABRAID_WIRE_INCLUDE}")
 if(NOT _seabraid_wire AND SEABRAID_STRATA_SOURCE_DIR)
   get_filename_component(_seabraid_wire "${SEABRAID_STRATA_SOURCE_DIR}/../../adapters/strata/wire" ABSOLUTE)

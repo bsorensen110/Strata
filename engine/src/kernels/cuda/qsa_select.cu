@@ -4377,8 +4377,8 @@ bool topk_sample_on() {
     if (ok[dev] == 1) return true;
     if (ok[dev] == 3) return qsa_lsa_scan_enabled();
     return false;
-}
 #endif
+}
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
