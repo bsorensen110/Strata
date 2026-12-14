@@ -1,0 +1,28 @@
+Configure: `cmake -S /home/soren/scratch/Strata-merge-0230/engine -B /home/soren/scratch/build-merge-0230-20261214 -G Ninja` with the requested HIP, loop-build, Seabraid, and host-test options.
+Configure result: rc=0. The fork's Seabraid root is mapped to `compat/strata`; the adapter wire headers resolve under `adapters/strata/wire`.
+
+Build: `ninja -C /home/soren/scratch/build-merge-0230-20261214 -j12`
+Final full-build result: rc=0; output lines=8214.
+Successful build tail:
+
+```text
+[777/778] Linking HIP executable strata
+```
+
+Final up-to-date check: rc=0.
+
+```text
+ninja: Entering directory `/home/soren/scratch/build-merge-0230-20261214'
+[0/2] Re-checking globbed directories...
+ninja: no work to do.
+```
+
+Binary stat:
+
+```text
+File: /home/soren/scratch/build-merge-0230-20261214/strata
+Size: 98219832
+Modify: 2026-12-14 01:00:00.647957465 -0500
+```
+
+No device tests or ctest cases were run.
