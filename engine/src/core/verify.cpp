@@ -45,7 +45,13 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/q4s_expert.hpp"
+#else
+#include "strata/kernels/iq_kernels.hpp"
+#endif
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -156,7 +162,7 @@ const float* window_logits(void* w, int t);   // row t of the last window's head
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
 bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
-bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err);   // dflash2.inc
+bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err, bool block_input = false);   // dflash2.inc
 }  // namespace strata::metal_engine
 #endif
 
@@ -937,6 +943,9 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
+    if (tap_ready_ev_) cudaEventDestroy(tap_ready_ev_);
+    if (tap_ev_) cudaEventDestroy(tap_ev_);
+    if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
@@ -1093,11 +1102,70 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
     return true;
 }
 
+void Verifier::set_split_tap_forward(float* landing, int landing_device) {
+    tap_fwd_landing_ = landing;
+    tap_fwd_dev_ = landing_device;
+    tap_fwd_rows_ = 0;
+    if (next_ != nullptr) next_->set_split_tap_forward(landing, landing_device);
+}
+
+void Verifier::forward_stage_taps(int rows, bool wait_cs) {
+    tap_fwd_rows_ = 0;
+    if (tap_fwd_landing_ == nullptr || !tap_on_ || tap_layers_.empty() || device_ == tap_fwd_dev_ || batch_rec_ || rows <= 0) return;
+    const OnDevice on_stage(device_);
+    if (tap_cs_ == nullptr &&
+        (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (wait_cs) {
+        if (tap_ready_ev_ == nullptr && cudaEventCreateWithFlags(&tap_ready_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        if (cudaEventRecord(tap_ready_ev_, cs_) != cudaSuccess || cudaStreamWaitEvent(tap_cs_, tap_ready_ev_, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    const int64_t N = g_->n_embd;
+    const int nt_all = tap_total();
+    const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+                                                    (int) lb_, (int) g_->n_layers);
+    const int64_t nv = (int64_t) tap_layers_.size();
+    for (int r = 0; r < rows; ++r) {
+        const float* src = tap_dev_ + (size_t) r * (size_t) (nv * N);
+        float* dst = tap_fwd_landing_ + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+        if (cudaMemcpyPeerAsync(dst, tap_fwd_dev_, src, device_, (size_t) (nv * N) * 4, tap_cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    if (cudaEventRecord(tap_ev_, tap_cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    tap_fwd_rows_ = rows;
+}
+
 bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (!v->tap_layers_.empty() && v->tap_on_) {
+            const bool eager_hit = v->tap_fwd_landing_ == landing && v->tap_fwd_dev_ == landing_device &&
+                                   row0 == 0 && dst_row0 == 0 && rows <= v->tap_fwd_rows_ && v->tap_ev_ != nullptr;
+            v->tap_fwd_rows_ = 0;
+            if (eager_hit) {
+                const OnDevice on_dst(landing_device);
+                if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) {
+                    err = "verify: the drafter stream cannot wait on an eagerly forwarded stage's taps";
+                    return false;
+                }
+                if (v->le_ >= g_->n_layers) break;
+                continue;
+            }
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
                 (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -1252,6 +1320,7 @@ uint64_t Verifier::carve_arena(Verifier* self, uint8_t* base, const ModelGeometr
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
+    const auto& lay = strata::kernels::cpu::expert_layout();
 
     Bump b{base, 0};
 #define STRATA_CARVE(field, ElemT, count_expr) \
@@ -1339,12 +1408,24 @@ uint64_t Verifier::carve_arena(Verifier* self, uint8_t* base, const ModelGeometr
         STRATA_CARVE(hip_h_, float, T * K * (uint64_t) g.n_ff);
     }
 #endif
+#if defined(STRATA_HAVE_Q4S)
+    const bool q4s_any = lay.sk;
+    if (had_gu_any || q4s_any) STRATA_CARVE(nat_xr_, float, T * N);
+    else if (self != nullptr) self->nat_xr_ = nullptr;
+    STRATA_CARVE(hit_scratch_, uint8_t,
+                 std::max<uint64_t>(
+                     std::max<uint64_t>(
+                         strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+                         strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)),
+                     q4s_any ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (T * K), g.n_ff) : 0ull));
+#else
     if (had_gu_any) STRATA_CARVE(nat_xr_, float, T * N);
     else if (self != nullptr) self->nat_xr_ = nullptr;
     STRATA_CARVE(hit_scratch_, uint8_t,
                  std::max<uint64_t>(
                      strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
                      strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+#endif
     STRATA_CARVE(head_mixed_, float, T * N);
     STRATA_CARVE(head_inj_, float, HC);
     STRATA_CARVE(sh_bf16_, uint16_t, T * N);
@@ -1418,7 +1499,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_, err)) return false;
     if (!tap_req_.empty()) {   // DFlash2: the Metal window writes the taps itself (metal/src/engine/dflash2.inc); tap_dev() is its unified-memory buffer
         const float* tp = nullptr;
-        if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err)) return false;
+        if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err, tap_block_)) return false;
         tap_layers_ = tap_req_;
         tap_dev_ = const_cast<float*>(tp);
         tap_on_ = true;
@@ -1752,23 +1833,125 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.ctx = this;
     }
 
-    // APR: the rotated copy of the expert input (nat_xr_, T x N floats) only where a layer's gate/up is
-    // Hadamard-folded; its one reader is that layer's f.had_gu branch in the expert-input step below
     const auto& lay = strata::kernels::cpu::expert_layout();
     bool had_gu_any = false;
-    for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
-    const uint64_t arena_bytes_needed = carve_arena(
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        this,
+#if defined(STRATA_HAVE_Q4S)
+    // APR / Q4S: the rotated copy of the expert input (nat_xr_, T x N floats) where a layer's gate/up is
+    // Hadamard-folded or Q4S FWHT-128 rotated; xm itself stays unrotated for shared experts, CPU doorbell, and taps.
+    bool q4s_any = false;
+    {
+        q4s_any = lay.sk;
+        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) {
+            had_gu_any = had_gu_any || lay.fmt[l].had_gu;
+            if (lay.fmt[l].gu_type == strata::core::kNativeTypeQ4s &&
+                lay.fmt[l].d_type == strata::core::kNativeTypeQ4s) {
+                q4s_any = true;
+            }
+        }
+    }
+    // Pre-capture warmup: upload Q4S E8P / S1.5 device tables before any CUDA/HIP graph capture begins.
+    if (q4s_any && !strata::kernels::q4s_init(device_)) {
+        err = "verify: Q4S device table initialization failed";
+        return false;
 #else
-        nullptr,
+    // APR: the rotated copy of the expert input (nat_xr_, T x N floats) only where a layer's gate/up is
+    // Hadamard-folded; its one reader is that layer's f.had_gu branch in the expert-input step below
+    for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
 #endif
-        nullptr, g, max_blocks_, cap_, attn_scratch_floats_, plan_i32_, n_vocab_, ss.k, lay.max_blob, had_gu_any, max_t);
-    if (cudaMalloc(&arena_, arena_bytes_needed) != cudaSuccess) {
-        err = "verify: the device arena (" + std::to_string(arena_bytes_needed >> 20) + " MiB) does not fit";
+    // ---- the device arena: the same sequence counted, then carved
+    auto carve = [&](Bump& b) {
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
+        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
+        ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+#ifdef STRATA_WITH_LOOP
+        if (strata::kernels::loop_adapter().loaded()) {
+            R_anchor_ = b.take<float>(T * HC * N);
+            R_mprev_ = b.take<float>(T * HC * N);
+            R_m0_ = b.take<float>(T * HC * N);
+            ab_alpha_ = b.take<float>(T * HV);
+            ab_beta_ = b.take<float>(T * HV);
+            cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
+        }
+#endif
+        mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
+        inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
+        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
+        // the q8_1 activations of one token group (or one column chunk of the head): at most kVerifyMaxT columns
+        const int qcols = (int) std::min<uint64_t>(T, (uint64_t) strata::kernels::kVerifyMaxT);
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
+        sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
+        sh_xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));
+        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
+        qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
+        gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
+        z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
+        qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
+        kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
+        idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
+        scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+        if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
+            topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
+        attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
+        attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
+        tail_snap_ = b.take<float>(nQ * TS);
+        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
+        plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
+        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const bool hip8 = std::any_of(hip_tables_.begin(), hip_tables_.end(), [](const auto& t) { return t.gu != nullptr; });
+        const auto hip_modes = hip_projection_modes_;
+        const bool hip_proj = !hip_projection_weights_.empty() || hip_modes.x4 || hip_modes.dot4;
+        if (hip_proj) {
+            const uint64_t cols = std::max({N, ZV, NH * HD});
+            hip_proj_x_ = b.take<strata::prefill::iu8::Block>(T * (cols / 128));
+        }
+        if (hip8) {
+            hip_x_ = b.take<strata::prefill::iu8::Block>(T * (N / 128));
+            hip_d_ = b.take<strata::prefill::iu8::Block>(T * K * ((uint64_t) g.n_ff / 128));
+            hip_gu_ = b.take<float>(T * K * 2 * (uint64_t) g.n_ff);
+            hip_h_ = b.take<float>(T * K * (uint64_t) g.n_ff);
+        }
+#endif
+#if defined(STRATA_HAVE_Q4S)
+        nat_xr_ = (had_gu_any || q4s_any) ? b.take<float>(T * N) : nullptr;
+        hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
+            std::max<uint64_t>(
+                strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+                strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)),
+            q4s_any ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (T * K), g.n_ff) : 0ull));
+#else
+        nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
+        hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
+            strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+#endif
+        head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
+        sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
+        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
+        head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
+        one_ = b.take<int32_t>(4);
+        d_tree_parent_ = b.take<int32_t>(2 * strata::spec::TreePlan::kMaxT);
+        d_tree_anc_ = b.take<uint32_t>(strata::spec::TreePlan::kMaxT);
+        step_tree_attn_ = b.take<int32_t>(strata::spec::TreePlan::kMaxT * strata::kernels::kStepCount);
+        d_tree_commit_ = b.take<int32_t>(16);
+        hist_snap_ = b.take<float>(T * HS);
+        ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+    };
+    Bump count;
+    carve(count);
+    const uint64_t arena_bytes_needed = count.used;
+    if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
+        err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
-    cudaMemset(arena_, 0, arena_bytes_needed);
+    Bump arena{(uint8_t*) arena_, 0};
+    carve(arena);
+    cudaMemset(arena_, 0, count.used);
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -1809,8 +1992,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
-    (void) carve_arena(this, (uint8_t*) arena_, g, max_blocks_, cap_, attn_scratch_floats_, plan_i32_, n_vocab_, ss.k,
-                       lay.max_blob, had_gu_any, max_t);
     {
         const int32_t one = 1;
         if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -4161,6 +4342,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
             if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
+#if defined(STRATA_HAVE_Q4S)
+                lay_sh9.fmt[(size_t) l].gu_type != strata::core::kNativeTypeQ4s &&
+#endif
                 lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
                 !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d &&
 #ifdef STRATA_WITH_LOOP
@@ -4370,12 +4554,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
         stamp(l, 17, grp);
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         {
+            const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                            *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+            if (!wgi || !wsg || !wsu || !wsd) return false;
+            if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+                !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+                return false;
             // STRATA_VERIFY_QDEDUP=1 (or by default when STRATA_QFUSE_HC already wrote nat_xq_ in gr_read_group and the
             // shared expert runs on the same stream): the shared expert's gate/up reuse nat_xq_ directly instead of
             // launching a second native_quantize_q8_1(xm) pass per layer (quantize_q8_1_rows and native_quantize_q8_1
             // write the same bytes)
             bool ffn_il_ready = q8_ffn && want_ffn_il && il_ffn_wrote;
+ #if defined(STRATA_HAVE_Q4S)
+            const bool is_q4s_layer =
+                strata::kernels::cpu::expert_layout().native &&
+                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s &&
+                strata::kernels::cpu::expert_layout().fmt[(size_t) l].d_type == strata::core::kNativeTypeQ4s;
+            qdedup = g_qdedup(q8_ffn) && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s_layer;
+ #else
             qdedup = g_qdedup(q8_ffn) && !sh_fork && strata::kernels::cpu::expert_layout().native;
+ #endif
             if (qdedup && !q8_ffn) {
                 if (want_ffn_il_wide) {
                     strata::kernels::native_quantize_q8_1_il(xm, nat_xq_ + (size_t) tb * (N / 32) * 36, xil_, (int) N, n, cs);
@@ -4454,7 +4653,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
             // STRATA_QFUSE / STRATA_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+#if defined(STRATA_HAVE_Q4S)
+            if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
+                strata::kernels::q4s_fwht128(xm, nat_xr_ + (size_t) tb * N, n, (int) N, cs);
+            } else if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
+#else
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
+#endif
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             } else if (!qdedup && !q8_ffn) {
@@ -4540,6 +4745,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
             }
 #endif
             if (lay.native) {
+#if defined(STRATA_HAVE_Q4S)
+                const auto& f = lay.fmt[(size_t) l];
+                if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
+                    strata::kernels::q4s_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                        nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
+                                                        (int) f.n_embd, (int) f.n_ff, cs, gy);
+                } else {
+                    // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
+#if STRATA_EXPERT_NIBBLE_BUILT
+                    NativeExpertLayout L = vram && strata::core::nibble::layer(l).on
+                                               ? native_expert_layout_nib(f.gu_type, f.d_type, f.n_embd, f.n_ff)
+                                               : native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+#else
+                    (void) vram;
+                    NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+#endif
+                    if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                          nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+                }
+#else
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -4555,6 +4781,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
                 native_expert_grouped(L, gp, gs, gn, replay ? replay->dst : p_dst, replay ? replay->tok : p_tok,
                                       replay ? (n + 3) / 4 : cap, replay ? n : cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+#endif
             } else {
                 moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
@@ -6354,6 +6581,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!nl.join(err)) return false;
         nl.handed = true;
         ++windows;
+        if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, true);
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -6425,6 +6653,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
 #endif
         ++windows;
+        if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, false);
         if (next_ != nullptr && !next_->run(T, tokens, pos0, pool, next_user_, out, err)) return false;
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
