@@ -418,6 +418,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   if(NOT WIN32)
+    add_executable(loop_state_bridge_test tests/core/loop_state_bridge_test.cpp)
+    target_link_libraries(loop_state_bridge_test PRIVATE strata_engine)
+    add_test(NAME loop_state_bridge_test COMMAND loop_state_bridge_test)
+    set_tests_properties(loop_state_bridge_test PROPERTIES TIMEOUT 60)
     # --remote-expert-opt across a seabraid helper process: per-token weighted sums against an in-process fake helper on a
     # real shm channel.  CPU only (RemoteExpertOpt::init_host_only): no GPU, no CUDA context, no model.
     add_executable(remote_experts_seabraid_opt_test tests/core/remote_experts_seabraid_opt_test.cpp)
