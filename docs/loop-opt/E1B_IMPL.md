@@ -33,7 +33,7 @@ of these layouts; the bridge remains unconnected to the verifier.
 - The requested T1/T2 details do not match the current read-only helper/client
   contract. A timeout, malformed response or echo drift immediately poisons
   `LoopClient`; `ready()` refuses further requests and `loop_abort()` calls
-  `ready()` (`loop_client.hpp:126-167,295-304`). Thus a second malformed
+  `ready()` (`loop_client.hpp:126-167,283-293`). Thus a second malformed
   response on that client, or an abort sent through it after a timeout, cannot
   occur. A stale generation is rejected before cancel by the helper
   (`compat/strata/strata-ext/src/helper_serve.cpp:285-300,357-359`).
