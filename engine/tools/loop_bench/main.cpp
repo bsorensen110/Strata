@@ -1,9 +1,11 @@
 #include "fixture.hpp"
+#include "strata/kernels/loop_traversal.hpp"
 
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <cstdlib>
 
 int main(int argc, char** argv) {
     using namespace strata::loop_bench;
@@ -24,8 +26,44 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "--bench") {
-        std::fprintf(stderr, "LOOP_BENCH_UNSUPPORTED: eager range traversal is not implemented\n");
-        return 1;
+        const char* window = std::getenv("STRATA_LOOP_BENCH_WINDOW");
+        if (window == nullptr || window[0] != '1') {
+            std::fprintf(stderr, "LOOP_BENCH_WINDOW_REFUSED: set STRATA_LOOP_BENCH_WINDOW=1 only in the authorized GPU window\n");
+            return 1;
+        }
+        if (!run_bench(dir, error)) {
+            std::fprintf(stderr, "LOOP_BENCH_RUNTIME: %s\n", error.c_str());
+            return 1;
+        }
+        std::printf("LOOP_BENCH_OK\n");
+        return 0;
+    }
+    if (mode == "--selfcheck-log") {
+        std::string error;
+        std::vector<strata::kernels::LoopStep> plan;
+        for (int64_t l = 16; l < 32; ++l) {
+            strata::kernels::LoopStep step;
+            step.layer = l;
+            step.pass = 1;
+            plan.push_back(step);
+        }
+        strata::kernels::LoopRangeContext ctx;
+        ctx.lo = 16;
+        ctx.hi = 32;
+        ctx.tokens = 16;
+        strata::kernels::loop_range_traverse_mock(strata::kernels::LoopRangeMode::CaptureSim,
+                                                   ctx, plan, 1, error);
+        const auto capture = strata::kernels::loop_launch_records();
+        strata::kernels::loop_launch_mock(false);
+        strata::kernels::loop_range_traverse_mock(strata::kernels::LoopRangeMode::EagerSim,
+                                                   ctx, plan, 1, error);
+        const auto eager = strata::kernels::loop_launch_records();
+        if (capture != eager) {
+            std::fprintf(stderr, "LOOP_BENCH_SELFCHECK_FAILED: capture/eager launch logs differ\n");
+            return 1;
+        }
+        std::printf("LOOP_BENCH_SELFCHECK_OK\n");
+        return 0;
     }
     if (mode != "--make-fixture") {
         std::fprintf(stderr, "LOOP_BENCH_ARGUMENT: unknown mode or arguments\n");

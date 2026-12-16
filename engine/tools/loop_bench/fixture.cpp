@@ -1,7 +1,12 @@
 #include "fixture.hpp"
 
 #include "strata/core/family_layout.hpp"
+#include "strata/core/weights.hpp"
 #include "strata/core/loop_bootstrap_v2.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/loop_traversal.hpp"
+#include "lpb1.hpp"
+#include "stg1.hpp"
 #include "loop_session.hpp"
 #include "../../src/mgpu/json_lite.hpp"
 
@@ -14,6 +19,7 @@
 #include <map>
 #include <sstream>
 #include <string_view>
+#include <set>
 #include <vector>
 
 namespace strata::loop_bench {
@@ -255,6 +261,144 @@ bool validate_fixture(const fs::path& dir, std::string& error) {
     for (const auto& pos : records) {
         if (pos.position_base != 0) { error = "unsupported position base"; return false; }
     }
+    return true;
+}
+
+bool run_bench(const fs::path& dir, std::string& error) {
+    if (!validate_fixture(dir, error)) return false;
+    const fs::path in = dir / "inputs";
+    std::string geometry_text, meta_text;
+    BenchGeometry geometry{};
+    if (!read_text(in / "geometry.json", geometry_text, error) ||
+        !parse_geometry_json(geometry_text, geometry, error) ||
+        !read_text(in / "bench_meta.json", meta_text, error)) return false;
+    json::Value meta;
+    if (!json::Parser(meta_text).parse(meta, error) || meta.type != json::Value::Object) {
+        if (error.empty()) error = "bench_meta.json must be an object";
+        return false;
+    }
+    const fs::path model = meta.str_or("model", "");
+    const fs::path pack = meta.str_or("pack", "");
+    const fs::path adapter = meta.str_or("adapter", "");
+    core::ModelGeometry model_geometry;
+    strata::kernels::RopeScaling rope;
+    if (!model_config(model, model_geometry, rope, error)) return false;
+
+    // Production pack entries, expert layout and adapter loader, in the same
+    // entry functions used by serve: WeightTable::pool_bytes,
+    // cpu::expert_layout_load and loop_adapter_load.
+    std::set<std::string> skip;
+    uint64_t arena_bytes = 0;
+    if (!core::WeightTable::index_shape_only(pack.string(), skip, error) ||
+        !core::WeightTable::pool_bytes(pack.string(), arena_bytes, error,
+                                        skip.empty() ? nullptr : &skip)) return false;
+    std::string expert_error;
+    if (!strata::kernels::cpu::expert_layout_load(pack.string(), model_geometry.n_layers,
+                                                   model_geometry.n_expert_used, expert_error)) {
+        error = expert_error;
+        return false;
+    }
+    std::string summary;
+    if (!strata::kernels::loop_adapter_load(adapter.string(), 2, 0.0f,
+                                             model_geometry.n_layers, model_geometry.n_embd,
+                                             model_geometry.hc, summary, error)) return false;
+
+    std::vector<uint8_t> image, acts;
+    if (!read_file(in / "state.lsb2", core::loop_bootstrap_v2_bytes(), image, error) ||
+        image.size() != core::loop_bootstrap_v2_bytes()) return false;
+    HostState state;
+    if (!core::loop_state_restore(model_geometry, state.state, geometry.generation,
+                                  geometry.pass,
+                                  image.data() + core::kLoopBootstrapV2HeaderBytes,
+                                  core::loop_state_image_bytes(), nullptr, copy_host, error))
+        return false;
+
+    const size_t act_bytes = size_t(geometry.tokens) * 2 * 4 * 2560 * 4;
+    if (!read_file(in / "activations.bin", act_bytes, acts, error) ||
+        acts.size() != act_bytes) return false;
+    std::vector<int32_t> pos_logical((size_t) geometry.tokens);
+    std::vector<int32_t> pos_rope((size_t) geometry.tokens);
+    for (int i = 0; i < geometry.tokens; ++i) {
+        pos_logical[(size_t) i] = i;
+        pos_rope[(size_t) i] = i;
+    }
+    const float* act_current = reinterpret_cast<const float*>(acts.data());
+    const float* act_previous = act_current + size_t(geometry.tokens) * 4 * 2560;
+
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) {
+        error = "eager loop stream allocation failed";
+        return false;
+    }
+    auto final_stream = [&]() { (void) cudaStreamDestroy(stream); };
+    const auto plan = strata::kernels::build_loop_schedule(model_geometry.n_layers,
+                                                           model_geometry.qsa_interval,
+                                                           16, 32, false);
+    strata::kernels::LoopRangeContext ctx;
+    ctx.stream = stream;
+    ctx.state = &state.state;
+    ctx.act_current = act_current;
+    ctx.act_previous = act_previous;
+    ctx.pos_logical = pos_logical.data();
+    ctx.pos_rope = pos_rope.data();
+    ctx.pass = 2;
+    ctx.lo = 16;
+    ctx.hi = 32;
+    ctx.tokens = geometry.tokens;
+    auto pre = [&](size_t sidx, int) {
+        const auto& step = plan[sidx];
+        if (step.run_workspace_entry)
+            strata::kernels::loop_workspace_entry(act_current, act_previous,
+                                                  const_cast<float*>(act_current),
+                                                  step.pass - 1, geometry.tokens, stream);
+        if (step.run_cross_pass_mixer)
+            strata::kernels::loop_cross_pass_mixer(act_current, act_previous,
+                                                   const_cast<float*>(act_current),
+                                                   step.pass - 1, step.core_step,
+                                                   geometry.tokens, stream);
+        return true;
+    };
+    auto post = [&](size_t, int) { return true; };
+    std::string traverse_error;
+    const bool traversed = strata::kernels::loop_range_traverse(ctx, plan, 1, pre, post,
+                                                                traverse_error);
+    if (!traversed) {
+        error = traverse_error;
+        final_stream();
+        return false;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        error = "eager loop completion fence failed";
+        final_stream();
+        return false;
+    }
+
+    std::vector<uint8_t> lpb1;
+    if (!encode_lpb1(geometry.generation, 2, uint16_t(geometry.tokens),
+                     reinterpret_cast<const uint8_t*>(act_current),
+                     size_t(geometry.tokens) * 4 * 2560 * 4,
+                     lpb1, error)) {
+        final_stream();
+        return false;
+    }
+    std::vector<uint8_t> stage_records(size_t(plan.size()) * 16);
+    for (size_t i = 0; i < plan.size(); ++i) {
+        uint8_t* r = stage_records.data() + i * 16;
+        std::memset(r, 0, 16);
+        r[0] = static_cast<uint8_t>(plan[i].pass);
+        std::memcpy(r + 2, &plan[i].layer, 8);
+    }
+    std::vector<uint8_t> stg1;
+    if (!encode_stg1(geometry.generation, 2, uint16_t(plan.size()),
+                     stage_records.data(), stage_records.size(), stg1, error)) {
+        final_stream();
+        return false;
+    }
+    const bool wrote_lpb1 = write_file(dir / "pass1.bin", lpb1.data(), lpb1.size(), error);
+    const bool wrote_stg1 = wrote_lpb1 &&
+        write_file(dir / "stages.bin", stg1.data(), stg1.size(), error);
+    final_stream();
+    if (!wrote_stg1) return false;
     return true;
 }
 
