@@ -99,6 +99,24 @@ int main() {
     check(gdn_data.front() == 0x31 && gdn_data.back() == 0x31 &&
           qsa_data.front() == 0x72 && qsa_data.back() == 0x72,
           "restore reconstructs both GDN and QSA engine state byte-for-byte");
+    ModelGeometry wrong_geometry = geometry;
+    wrong_geometry.ssm_d_conv = 3;
+    error.clear();
+    check(!loop_state_serialize(wrong_geometry, session, 41, 1, image.data(), image.size(), nullptr,
+                                copy_bytes, error) && !error.empty(),
+          "serializer rejects a different GDN convolution stride");
+    wrong_geometry = geometry;
+    wrong_geometry.head_dim = 128;
+    error.clear();
+    check(!loop_state_restore(wrong_geometry, session, 41, 1, image.data(), image.size(), nullptr,
+                              copy_bytes, error) && !error.empty(),
+          "restore rejects an incompatible QSA pool shape");
+    session.layer_hi = 40;
+    error.clear();
+    check(!loop_state_serialize(geometry, session, 41, 1, image.data(), image.size(), nullptr,
+                                copy_bytes, error) && !error.empty(),
+          "serializer rejects split-stage extra-slot ordinals");
+    session.layer_hi = 48;
     LoopStateRecord bad{};
     std::memcpy(&bad, image.data() + sizeof(manifest), sizeof(bad));
     bad.layer = 17;

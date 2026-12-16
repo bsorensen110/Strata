@@ -59,8 +59,10 @@ struct StateRef {
 inline bool supported_geometry(const ModelGeometry& g, const SessionState& ss, std::string& error) {
     if (g.n_layers != 48 || g.qsa_interval != 4 || g.n_embd != 2560 || g.hc != 4 ||
         g.ssm_state_size != 128 || g.ssm_v_heads != 48 || g.ssm_conv_channels != 10240 ||
-        ss.max_cells != 16384 || ss.layer_lo > 16 || ss.layer_hi < 32 || ss.gdn_defer != nullptr) {
-        error = "loop state bridge requires full Qwen3.8 geometry, 16384 cells, full [16,32) state and non-deferred GDN";
+        g.ssm_d_conv != 4 || g.n_head_kv != 2 || g.head_dim != 256 ||
+        g.idx_key_dim != 128 || g.idx_block != 4 || ss.max_cells != 16384 ||
+        ss.layer_lo != 0 || ss.layer_hi != g.n_layers || ss.gdn_defer != nullptr) {
+        error = "loop state bridge requires full Qwen3.8 geometry, 16384 cells, an unsplit session and non-deferred GDN";
         return false;
     }
     return true;
