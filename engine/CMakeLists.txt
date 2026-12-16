@@ -350,6 +350,9 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(decode_shared_helper_test PRIVATE cxx_std_20)
   add_test(NAME decode_shared_helper_test COMMAND decode_shared_helper_test)
 
+  add_executable(loop_bench_lpb1_test tests/core/loop_bench_lpb1_test.cpp)
+  add_test(NAME loop_bench_lpb1_test COMMAND loop_bench_lpb1_test)
+
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_commit_map_host_test src/kernels/loop_commit_map_host_test.cpp)
     target_include_directories(loop_commit_map_host_test PRIVATE include)
