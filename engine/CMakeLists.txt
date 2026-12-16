@@ -353,6 +353,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(loop_bench_lpb1_test tests/core/loop_bench_lpb1_test.cpp)
   add_test(NAME loop_bench_lpb1_test COMMAND loop_bench_lpb1_test)
 
+  add_executable(loop_traversal_mock_test tests/core/loop_traversal_mock_test.cpp)
+  target_include_directories(loop_traversal_mock_test PRIVATE include)
+  target_compile_features(loop_traversal_mock_test PRIVATE cxx_std_20)
+  add_test(NAME loop_traversal_mock_test COMMAND loop_traversal_mock_test)
+
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_commit_map_host_test src/kernels/loop_commit_map_host_test.cpp)
     target_include_directories(loop_commit_map_host_test PRIVATE include)
