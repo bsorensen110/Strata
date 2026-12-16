@@ -5504,6 +5504,78 @@ void Verifier::refresh_ar() {
     }
 }
 
+bool Verifier::run_loop_pass(int lo, int hi, int T, void* state, const float* act_cur, const float* act_prev,
+                             const int32_t* pos_logical, const int32_t* pos_rope, void* stream,
+                             std::string& err) {
+    (void) state;
+    if (g_ == nullptr) {
+        err = "loop eager: verifier geometry is unavailable";
+        return false;
+    }
+    if (T < 1 || T > strata::kernels::kVerifyMaxT) {
+        err = "loop eager: window size out of range";
+        return false;
+    }
+    if (lo < 0 || hi < lo || act_cur == nullptr || act_prev == nullptr ||
+        pos_logical == nullptr || pos_rope == nullptr || stream == nullptr) {
+        err = "loop eager: invalid range, activation, position or stream";
+        return false;
+    }
+    const ModelGeometry& g = *g_;
+#ifdef STRATA_WITH_LOOP
+    const bool bypass = bypass_loaded_;
+    const auto plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lo, hi, bypass);
+#else
+    std::vector<LoopStep> plan;
+    for (int64_t l = lo; l < hi; ++l) {
+        strata::kernels::LoopStep step;
+        step.layer = l;
+        step.pass = 0;
+        plan.push_back(step);
+    }
+#endif
+    strata::kernels::LoopRangeContext ctx;
+    ctx.stream = stream;
+    ctx.state = state;
+    ctx.act_current = act_cur;
+    ctx.act_previous = act_prev;
+    ctx.pos_logical = pos_logical;
+    ctx.pos_rope = pos_rope;
+    ctx.pass = strata::kernels::loop_adapter().loaded() ? strata::kernels::loop_adapter().num_passes : 1;
+    ctx.lo = lo;
+    ctx.hi = hi;
+    ctx.tokens = T;
+    auto pre = [&](size_t sidx, int /*group*/) {
+#ifdef STRATA_WITH_LOOP
+        const strata::kernels::LoopStep& step = plan[sidx];
+        if (step.run_workspace_entry)
+            strata::kernels::loop_workspace_entry(act_cur, act_prev,
+                                                  const_cast<float*>(act_cur), step.pass - 1, T, stream);
+        if (step.run_cross_pass_mixer)
+            strata::kernels::loop_cross_pass_mixer(act_cur, act_prev,
+                                                   const_cast<float*>(act_cur), step.pass - 1, step.core_step, T, stream);
+#else
+        (void) sidx;
+#endif
+        return true;
+    };
+    auto post = [&](size_t sidx, int /*group*/) {
+        (void) sidx;
+        return true;
+    };
+    if (!strata::kernels::loop_range_traverse(ctx, plan, 1, pre, post, err)) return false;
+
+    // Host expert misses are served only by Verifier::run's existing post-router
+    // pool/publication/wait path at verify.cpp:6402-6555.  Capture never enters
+    // this eager arm and never pre-raises the stale-expert doorbell.
+    const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    if (se != cudaSuccess) {
+        err = std::string("loop eager: completion fence: ") + cudaGetErrorString(se);
+        return false;
+    }
+    return true;
+}
+
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
     const bool is_tree = active_tree_ != nullptr;

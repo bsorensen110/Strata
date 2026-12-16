@@ -817,6 +817,10 @@ private:
     bool capture_commit(std::string& err);
     bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err, uint64_t* sh_offload_mask_out = nullptr);
+    /// Shared eager [lo,hi) loop-range primitive.  It uses the same traversal
+    /// schedule as capture, but takes a raw stream and no graph object.
+    bool run_loop_pass(int lo, int hi, int T, void* state, const float* act_cur, const float* act_prev,
+                       const int32_t* pos_logical, const int32_t* pos_rope, void* stream, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
