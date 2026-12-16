@@ -55,6 +55,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/loop_traversal.hpp"
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -5134,23 +5135,38 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, uint64_t*
         return true;
     };
 
-    for (int grp = 0; grp < G; ++grp)
+    LoopRangeContext range_ctx;
+    range_ctx.stream = cs;
+    range_ctx.state = ss_;
+    range_ctx.act_current = R_;
+    range_ctx.act_previous = R_mprev_;
+    range_ctx.pass = loop_on ? loop_adapter().num_passes : 0;
+    range_ctx.lo = lb_;
+    range_ctx.hi = le_;
+    range_ctx.tokens = T;
 #ifdef STRATA_WITH_LOOP
-        if (!pre(0, grp)) return false;
-    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
+    const std::vector<LoopStep>& range_plan = loop_plan;
 #else
-        if (!pre(lb_, grp)) return false;
-    for (int64_t l = lb_; l < le_; ++l)
+    std::vector<LoopStep> range_plan;
+    range_plan.reserve((size_t) (le_ - lb_));
+    for (int64_t l = lb_; l < le_; ++l) {
+        LoopStep step;
+        step.layer = l;
+        range_plan.push_back(step);
+    }
 #endif
-        for (int grp = 0; grp < G; ++grp) {
+    if (!loop_range_traverse(
+            range_ctx,
+            range_plan,
+            G,
 #ifdef STRATA_WITH_LOOP
-            if (!post(sidx, grp)) return false;
-            if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
+            [&](size_t sidx, int grp) { return pre(sidx, grp); },
+            [&](size_t sidx, int grp) { return post(sidx, grp); },
 #else
-            if (!post(l, grp)) return false;
-            if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+            [&](size_t sidx, int grp) { return pre(lb_ + (int64_t) sidx, grp); },
+            [&](size_t sidx, int grp) { return post(lb_ + (int64_t) sidx, grp); },
 #endif
-        }
+            err)) return false;
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
         float* hout = cyc_out_[(size_t) cyc_visit_];
