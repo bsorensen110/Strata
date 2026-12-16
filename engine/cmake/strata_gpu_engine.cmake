@@ -420,7 +420,25 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(NOT WIN32)
     add_executable(loop_state_bridge_test tests/core/loop_state_bridge_test.cpp)
     target_link_libraries(loop_state_bridge_test PRIVATE strata_engine)
-    add_test(NAME loop_state_bridge_test COMMAND loop_state_bridge_test)
+    if(STRATA_SEABRAID_SOURCE_DIR AND
+       EXISTS "${STRATA_SEABRAID_SOURCE_DIR}/compat/strata/strata-ext/src/loop_session.hpp")
+      set(_loop_helper_src "${STRATA_SEABRAID_SOURCE_DIR}/compat/strata/strata-ext/src")
+      file(STRINGS "${_loop_helper_src}/loop_session.hpp" _loop_helper_v2 REGEX "loop_parse_bootstrap_v2")
+      if(_loop_helper_v2)
+        target_sources(loop_state_bridge_test PRIVATE "${_loop_helper_src}/loop_session.cpp")
+        target_include_directories(loop_state_bridge_test PRIVATE "${_loop_helper_src}")
+        target_compile_definitions(loop_state_bridge_test PRIVATE STRATA_E3B_PARSER_TEST=1)
+      else()
+        message(STATUS "loop bridge: helper v2 parser not available; cross-parser test not registered")
+      endif()
+    else()
+      message(STATUS "loop bridge: helper source not configured; cross-parser test not registered")
+    endif()
+    set(_loop_v2_fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/data/e3b_v2_wire_golden.txt")
+    add_test(NAME loop_v2_fixture_hash
+             COMMAND "${CMAKE_COMMAND}" "-DFIXTURE=${_loop_v2_fixture}"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_loop_v2_fixture.cmake")
+    add_test(NAME loop_state_bridge_test COMMAND loop_state_bridge_test "${_loop_v2_fixture}")
     set_tests_properties(loop_state_bridge_test PROPERTIES TIMEOUT 60)
     # --remote-expert-opt across a seabraid helper process: per-token weighted sums against an in-process fake helper on a
     # real shm channel.  CPU only (RemoteExpertOpt::init_host_only): no GPU, no CUDA context, no model.

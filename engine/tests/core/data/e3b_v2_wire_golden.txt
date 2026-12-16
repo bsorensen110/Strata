@@ -1,0 +1,8 @@
+# E3b protocol golden (little-endian), representative n_rot=64/max_cells=16384.
+# LSB2 envelope (24 bytes), then existing 181908024-byte LST1 image,
+# then RCP1 block (32 bytes). Position image is separately the fixed-offset
+# LPH2 header followed by one or more 16-byte {logical_cell, position_base} records.
+LSB2: 4c 53 42 32 02 00 18 00 38 b2 d7 0a 00 00 00 00 01 00 00 00 70 b2 d7 0a
+RCP1: 52 43 50 31 01 00 20 00 00 00 00 00 d0 12 63 41 40 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00
+LPH2: 4c 50 48 32 02 00 20 00 10 00 01 00 01 00 00 00 00 00 00 00 01 00 00 00 30 00 00 00 00 00 00 00
+LPH2-record (logical cell 7, position base 100): 07 00 00 00 00 00 00 00 64 00 00 00 00 00 00 00
